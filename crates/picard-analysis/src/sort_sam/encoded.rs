@@ -715,7 +715,8 @@ pub fn read_in_parallel(
 /// `write` makes of the record they were encoded from.
 pub struct EncodedBamWriter<W: Write> {
     bgzf: BgzfWriter<W>,
-    reference_lengths: Vec<i32>,
+    /// For the record a refused index entry names.
+    reference_names: Vec<String>,
     indexer: Option<BamIndexer>,
 }
 
@@ -730,8 +731,8 @@ impl<W: Write> EncodedBamWriter<W> {
         let reference_lengths: Vec<i32> = header.sequences.iter().map(|s| s.length).collect();
         Ok(EncodedBamWriter {
             bgzf,
-            indexer: index.then(|| BamIndexer::new(reference_lengths.clone())),
-            reference_lengths,
+            indexer: index.then(|| BamIndexer::new(reference_lengths)),
+            reference_names: header.sequences.iter().map(|s| s.name.clone()).collect(),
         })
     }
 
@@ -744,22 +745,25 @@ impl<W: Write> EncodedBamWriter<W> {
         let start = self.bgzf.file_pointer()?;
         self.bgzf.write_all(record.bytes)?;
         let stop = self.bgzf.file_pointer()?;
-        let (reference, alignment_start) = (record.reference_index(), record.alignment_start());
-        let index_bin = if bin_zero(&self.reference_lengths, reference)
-            || alignment_start == bin::NO_ALIGNMENT_START
-        {
-            0
-        } else {
-            bin::compute_indexing_bin(alignment_start, record.end).unwrap_or(0)
-        };
-        indexer.process(
-            reference,
-            alignment_start,
+        let indexed = indexer.process(
+            record.reference_index(),
+            record.alignment_start(),
             record.end,
-            index_bin,
             record.has(READ_UNMAPPED),
             Chunk { start, end: stop },
         );
+        if indexed.is_err() {
+            // `BAMFileWriter.writeAlignment`: the record is in the stream, the indexer is dropped.
+            self.indexer = None;
+            let line = BamRecord::decode(record.bytes)
+                .ok()
+                .flatten()
+                .map(|(r, _)| htsjdk_bam::text::sam_string(&r, &self.reference_names))
+                .unwrap_or_default();
+            return Err(io::Error::other(format!(
+                "Exception when processing alignment for BAM index {line}"
+            )));
+        }
         Ok(())
     }
 
@@ -939,13 +943,31 @@ mod tests {
                 "{name}\t{flag}\t{rname}\t{pos}\t{mq}\t{cigar}\t{mref}\t{mpos}\t{tlen}\tACGT\tIIII\tXI:i:{i}{hi}\n"
             ));
         }
+        // Every pair, rather than one sorted result: the queryname comparator is not transitive
+        // over these flags (a record flagged both first and second of pair is less and greater
+        // than its mate), and what a sort makes of that depends on the size of what it moves.
+        let (_, records) = read_sam(&sam).unwrap();
         for order in [SortOrder::Coordinate, SortOrder::Queryname] {
-            let whole = sorted_names(&sam, order, DEFAULT_MAX_RECORDS_IN_RAM).0;
-            assert_eq!(whole, sorted_decoded(&sam, order), "{order:?}");
+            let mut sorting =
+                SortingCollection::new(order, DEFAULT_MAX_RECORDS_IN_RAM, std::env::temp_dir());
+            for record in &records {
+                sorting.add(record, false).unwrap();
+            }
+            let encoded: Vec<Encoded> = sorting
+                .entries
+                .iter()
+                .map(|e| view(&sorting.arenas, e))
+                .collect();
+            for (a, ea) in records.iter().zip(&encoded) {
+                for (b, eb) in records.iter().zip(&encoded) {
+                    let want = order.comparator()(a, b);
+                    assert_eq!(order.encoded_comparator()(ea, eb), want, "{order:?}");
+                }
+            }
         }
-        // The queryname comparator is not transitive over these flags (a record flagged both first
-        // and second of pair is less and greater than its mate), so merged runs order as the merge
-        // decides; the coordinate one is a total preorder, and spilling changes nothing.
+        // The coordinate one is a total preorder, so merged runs order as one sort does.
+        let whole = sorted_names(&sam, SortOrder::Coordinate, DEFAULT_MAX_RECORDS_IN_RAM).0;
+        assert_eq!(whole, sorted_decoded(&sam, SortOrder::Coordinate));
         let spilled = sorted_names(&sam, SortOrder::Coordinate, 13).0;
         assert_eq!(spilled, sorted_decoded(&sam, SortOrder::Coordinate));
     }
