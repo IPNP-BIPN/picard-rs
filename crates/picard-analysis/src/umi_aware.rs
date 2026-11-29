@@ -31,13 +31,15 @@
 //! htsjdk 4.2.0.
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 
 use htsjdk_metrics::file::{MetricBean, Value};
 
-use crate::duplicate_set::{compare, duplicate_sets, library_ids};
+use crate::duplicate_set::{
+    compare, duplicate_sets, library_ids, read_coordinate, track_set, SetMarking,
+};
 use crate::java_hash_map::JavaHashMap;
-use crate::mark_duplicates::{Options, Record, ScoringStrategy};
+use crate::mark_duplicates::{Options, Record, ScoringStrategy, Tally};
 
 /// `UmiUtil.ALLOWED_UMI`: `^[ATCGNatcgn-]*$`.
 fn allowed_umi(umi: &str) -> bool {
@@ -347,6 +349,38 @@ fn sort_and_flag(
     Ok(sorted)
 }
 
+/// The UMI metrics `run` keeps across sets, filled in the order the sets come.
+#[derive(Default)]
+pub struct UmiTally {
+    /// The metrics map, filled by `computeIfAbsent`.
+    metrics_order: JavaHashMap<usize>,
+    metrics_index: HashMap<String, usize>,
+    metrics: Vec<UmiMetrics>,
+    have_we_seen_first_read: bool,
+}
+
+impl UmiTally {
+    /// One row per library, in the order the reference's map iterates them.
+    pub fn finish(mut self) -> Vec<UmiMetrics> {
+        for metric in &mut self.metrics {
+            metric.calculate_derived_fields();
+        }
+        self.metrics_order
+            .iter()
+            .map(|(_, &at)| self.metrics[at].clone())
+            .collect()
+    }
+}
+
+/// What [`mark_sets`] answers per record, indexed as the records it was given.
+pub struct SetAnswers {
+    pub duplicate: Vec<bool>,
+    pub molecular_identifier: Vec<Option<String>>,
+    pub umi_removed: Vec<bool>,
+    /// The sets the iterator yielded, in order, each in the order its records are returned.
+    pub sets: Vec<Vec<usize>>,
+}
+
 /// The whole of it. `umis[i]` is record `i`'s UMI tag; `contigs` names the reference sequences.
 pub fn run(
     records: &[Record],
@@ -354,18 +388,38 @@ pub fn run(
     contigs: &[String],
     options: &UmiAwareOptions,
 ) -> Result<UmiAwareResult, String> {
+    let mut tally = UmiTally::default();
+    let answers = mark_sets(records, umis, contigs, options, &mut tally)?;
+    Ok(UmiAwareResult {
+        duplicate: answers.duplicate,
+        molecular_identifier: answers.molecular_identifier,
+        umi_removed: answers.umi_removed,
+        sets: answers.sets,
+        metrics: tally.finish(),
+    })
+}
+
+/// [`run`] over the duplicate sets `records` hold, the metrics kept in `tally`: the sets of a
+/// whole file, or of every position of one (a set never spans two), given in the iterator's order.
+pub fn mark_sets(
+    records: &[Record],
+    umis: &[Option<String>],
+    contigs: &[String],
+    options: &UmiAwareOptions,
+    tally: &mut UmiTally,
+) -> Result<SetAnswers, String> {
     let library_of = library_ids(records);
     let mut duplicate: Vec<bool> = records.iter().map(|r| r.flags & 0x400 != 0).collect();
     let mut molecular_identifier: Vec<Option<String>> = vec![None; records.len()];
     let mut umi_removed = vec![false; records.len()];
     let mut inferred: Vec<Option<String>> = vec![None; records.len()];
     let mut out_sets: Vec<Vec<usize>> = Vec::new();
-
-    // The metrics map, filled by `computeIfAbsent`.
-    let mut metrics_order: JavaHashMap<usize> = JavaHashMap::new();
-    let mut metrics_index: HashMap<String, usize> = HashMap::new();
-    let mut metrics: Vec<UmiMetrics> = Vec::new();
-    let mut have_we_seen_first_read = false;
+    let UmiTally {
+        metrics_order,
+        metrics_index,
+        metrics,
+        have_we_seen_first_read,
+    } = tally;
 
     for original in duplicate_sets(records, &options.base) {
         // `new DuplicateSet(comparator)`: the representative is the first of the sorted set,
@@ -594,9 +648,9 @@ pub fn run(
                     metric.observed_umi_with_ns += 1;
                 } else {
                     let length = umi_length(current) as f64;
-                    if !have_we_seen_first_read {
+                    if !*have_we_seen_first_read {
                         metric.mean_umi_length = length;
-                        have_we_seen_first_read = true;
+                        *have_we_seen_first_read = true;
                     } else if metric.mean_umi_length != length {
                         return Err(
                             "picard.PicardException: UMIs of differing lengths were found."
@@ -615,20 +669,247 @@ pub fn run(
         out_sets.extend(subsets);
     }
 
-    for metric in &mut metrics {
-        metric.calculate_derived_fields();
-    }
-    let ordered: Vec<UmiMetrics> = metrics_order
-        .iter()
-        .map(|(_, &at)| metrics[at].clone())
-        .collect();
-    Ok(UmiAwareResult {
+    Ok(SetAnswers {
         duplicate,
         molecular_identifier,
         umi_removed,
         sets: out_sets,
-        metrics: ordered,
     })
+}
+
+/// One record's answer, as the writer needs it.
+pub struct Answer {
+    pub duplicate: bool,
+    pub molecular_identifier: Option<String>,
+    pub umi_removed: bool,
+    /// Where the reference wrote it: its sets are written one after another, each in its own
+    /// order, and the writer's sort keeps that order between records it calls equal.
+    pub written: (Bucket, u64),
+}
+
+/// `(library rank, reference, read coordinate)`: the duplicate comparator's major keys, which a
+/// set never crosses. The reference of an unplaced read sorts last, as it does in htsjdk.
+pub type Bucket = (usize, i32, i32);
+
+/// [`run`] over a coordinate-sorted file as it is read, holding a window instead of the file.
+///
+/// The iterator re-sorts the whole file by the duplicate comparator, whose major keys are the
+/// library, the reference and the UNCLIPPED 5' coordinate. A set never crosses one of those
+/// [`Bucket`]s, so the sets of one come out whole once every record that could still land in it
+/// has been read, and the buckets are taken in key order, which is the iterator's order: what the
+/// metrics count and which refusal is thrown first come out as they do over the whole file.
+///
+/// `reach` bounds how far below its alignment start a record's read coordinate can lie (its
+/// leading clip), measured over the file beforehand. `None` takes nothing before the end: the
+/// shape for a file whose order or libraries the window cannot follow, which holds the file.
+///
+/// The window decides a [`decided_alone`] read as it is read, so it counts that read's UMI out
+/// of the iterator's order: a caller that gets a refusal back must ask the whole file which
+/// refusal comes first.
+pub struct UmiWindow<'a, T> {
+    contigs: &'a [String],
+    options: &'a UmiAwareOptions,
+    /// The library names, sorted: a library's rank is its id in the comparator.
+    libraries: &'a [String],
+    reach: Option<i32>,
+    base: usize,
+    pending: VecDeque<(T, Option<Answer>)>,
+    buckets: BTreeMap<Bucket, Vec<(usize, Record, Option<String>)>>,
+    umi_tally: UmiTally,
+    tally: Tally,
+    tracked: SetMarking,
+    written: u64,
+}
+
+/// A read the window decides the moment it is read: an unmapped read on the reverse strand,
+/// placed beside its mate. Its read coordinate is its alignment END, which htsjdk puts at 0, so the
+/// comparator files it at the head of the reference, far behind where it lies. It is a set of its
+/// own there: an unmapped read cuts its set off, and the only mapped reads at coordinate 0 point
+/// forward, which no reverse read joins. Its answer depends on nothing else, only the order its
+/// UMI is counted in does, and that order shows only in which of two refusals is thrown.
+pub fn decided_alone(record: &Record) -> bool {
+    record.unmapped()
+        && record.reverse_strand()
+        && record.reference_index >= 0
+        && read_coordinate(record) == 0
+}
+
+fn reference_key(record: &Record) -> i32 {
+    if record.reference_index < 0 {
+        i32::MAX
+    } else {
+        record.reference_index
+    }
+}
+
+impl<'a, T> UmiWindow<'a, T> {
+    pub fn new(
+        contigs: &'a [String],
+        options: &'a UmiAwareOptions,
+        libraries: &'a [String],
+        reach: Option<i32>,
+    ) -> Self {
+        UmiWindow {
+            contigs,
+            options,
+            libraries,
+            reach,
+            base: 0,
+            pending: VecDeque::new(),
+            buckets: BTreeMap::new(),
+            umi_tally: UmiTally::default(),
+            tally: Tally::simple(),
+            tracked: SetMarking {
+                duplicate: Vec::new(),
+                optical: Vec::new(),
+                all_sets: Vec::new(),
+                optical_sets: Vec::new(),
+                non_optical_sets: Vec::new(),
+                optical_pairs: Vec::new(),
+            },
+            written: 0,
+        }
+    }
+
+    /// How many records are held.
+    pub fn held(&self) -> usize {
+        self.pending.len()
+    }
+
+    /// The next record of the file, with its UMI tag.
+    pub fn push(&mut self, record: Record, umi: Option<String>, payload: T) -> Result<(), String> {
+        let index = self.base + self.pending.len();
+        let rank = self
+            .libraries
+            .binary_search_by(|name| name.as_str().cmp(&record.library))
+            .unwrap_or(0);
+        let at = (rank, reference_key(&record), read_coordinate(&record));
+        let (reference, start) = (reference_key(&record), record.alignment_start);
+        self.pending.push_back((payload, None));
+        let Some(reach) = self.reach else {
+            self.buckets
+                .entry(at)
+                .or_default()
+                .push((index, record, umi));
+            return Ok(());
+        };
+        if decided_alone(&record) {
+            return self.mark(at, vec![(index, record, umi)]);
+        }
+        self.buckets
+            .entry(at)
+            .or_default()
+            .push((index, record, umi));
+        // Every later record lies at or after this one, so its read coordinate is at least
+        // `start - reach`; an unplaced read can land anywhere among the unplaced.
+        while let Some((&(_, bucket_reference, coordinate), _)) = self.buckets.first_key_value() {
+            let behind = bucket_reference < reference
+                || (bucket_reference == reference
+                    && reference != i32::MAX
+                    && i64::from(coordinate) < i64::from(start) - i64::from(reach));
+            if !behind {
+                break;
+            }
+            let (at, entries) = self.buckets.pop_first().expect("a first bucket");
+            self.mark(at, entries)?;
+        }
+        Ok(())
+    }
+
+    /// End of file: every bucket left.
+    pub fn finish(&mut self) -> Result<(), String> {
+        while let Some((at, entries)) = self.buckets.pop_first() {
+            self.mark(at, entries)?;
+        }
+        Ok(())
+    }
+
+    /// The oldest record, once its bucket has been marked.
+    pub fn pop(&mut self) -> Option<(T, Answer)> {
+        self.pending.front()?.1.as_ref()?;
+        let (payload, answer) = self.pending.pop_front().expect("a front");
+        self.base += 1;
+        Some((payload, answer.expect("marked")))
+    }
+
+    /// The UMI metrics, the duplication metrics and their set-size histograms.
+    pub fn into_metrics(
+        self,
+    ) -> (
+        Vec<UmiMetrics>,
+        Vec<crate::mark_duplicates::Metrics>,
+        SetMarking,
+    ) {
+        let metrics = self.tally.finish(Some(&self.tracked.optical_pairs));
+        (self.umi_tally.finish(), metrics, self.tracked)
+    }
+
+    fn mark(
+        &mut self,
+        at: Bucket,
+        entries: Vec<(usize, Record, Option<String>)>,
+    ) -> Result<(), String> {
+        let mut indices = Vec::with_capacity(entries.len());
+        let mut records = Vec::with_capacity(entries.len());
+        let mut umis = Vec::with_capacity(entries.len());
+        for (index, record, umi) in entries {
+            indices.push(index);
+            records.push(record);
+            umis.push(umi);
+        }
+        let answers = mark_sets(
+            &records,
+            &umis,
+            self.contigs,
+            self.options,
+            &mut self.umi_tally,
+        )?;
+        // The optical flags only feed counters that the per-library optical count replaces, so
+        // a set's mates are not looked up.
+        let no_mates = HashMap::new();
+        self.tracked.optical = vec![false; records.len()];
+        for set in answers.sets.iter().filter(|set| !set.is_empty()) {
+            track_set(
+                set,
+                set[0],
+                &records,
+                &self.options.base,
+                &no_mates,
+                &mut self.tracked,
+            );
+        }
+        let mut written = vec![0u64; records.len()];
+        for &position in answers.sets.iter().flatten() {
+            written[position] = self.written;
+            self.written += 1;
+        }
+        let SetAnswers {
+            duplicate,
+            molecular_identifier,
+            umi_removed,
+            ..
+        } = answers;
+        for (position, ((index, molecular_identifier), umi_removed)) in indices
+            .into_iter()
+            .zip(molecular_identifier)
+            .zip(umi_removed)
+            .enumerate()
+        {
+            self.tally.add(
+                &records[position],
+                &self.options.base,
+                duplicate[position],
+                false,
+            );
+            self.pending[index - self.base].1 = Some(Answer {
+                duplicate: duplicate[position],
+                molecular_identifier,
+                umi_removed,
+                written: (at, written[position]),
+            });
+        }
+        Ok(())
+    }
 }
 
 impl MetricBean for UmiMetrics {
@@ -664,5 +945,72 @@ impl MetricBean for UmiMetrics {
             Value::Double(self.umi_base_qualities),
             Value::Double(self.pct_umi_with_n),
         ]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The window marking a sorted file a position at a time, and deciding its reverse unmapped
+    /// reads as they come, answers what the iterator's sort of the whole file answers.
+    #[test]
+    fn the_window_marks_as_the_whole_file_does() {
+        let records = crate::mate_cigar_iterator::tests::piled_up_file(6_000);
+        let umis: Vec<Option<String>> = (0..records.len())
+            .map(|i| Some(["ACGT", "ACGA", "TTGC", "ACNT"][i % 4].to_string()))
+            .collect();
+        let options = UmiAwareOptions {
+            base: Options {
+                assume_mate_cigar: true,
+                ..Options::default()
+            },
+            max_edit_distance_to_join: 1,
+            molecular_identifier_tag: true,
+            allow_missing_umis: true,
+            duplex_umi: false,
+        };
+        let contigs = vec!["chr1".to_string()];
+        let whole = run(&records, &umis, &contigs, &options).expect("marked");
+        let duplicates = whole.duplicate.iter().filter(|d| **d).count();
+        assert!(duplicates > records.len() / 10, "{duplicates}");
+        assert!(records.iter().any(decided_alone));
+
+        let reach = records
+            .iter()
+            .filter(|r| r.reference_index >= 0 && !decided_alone(r))
+            .map(|r| r.alignment_start - read_coordinate(r))
+            .max()
+            .unwrap_or(0)
+            .max(0);
+        let libraries = vec!["lib".to_string()];
+        let mut window = UmiWindow::new(&contigs, &options, &libraries, Some(reach));
+        let (mut answers, mut most) = (Vec::new(), 0);
+        for (record, umi) in records.iter().zip(&umis) {
+            window
+                .push(record.clone(), umi.clone(), ())
+                .expect("marked");
+            most = most.max(window.held());
+            while let Some((_, answer)) = window.pop() {
+                answers.push(answer);
+            }
+        }
+        window.finish().expect("marked");
+        while let Some((_, answer)) = window.pop() {
+            answers.push(answer);
+        }
+        assert!(
+            most * 20 < records.len(),
+            "held {most} of {}",
+            records.len()
+        );
+        assert_eq!(answers.len(), records.len());
+        for (i, answer) in answers.iter().enumerate() {
+            assert_eq!(answer.duplicate, whole.duplicate[i], "record {i}");
+            assert_eq!(answer.umi_removed, whole.umi_removed[i], "record {i}");
+            assert_eq!(answer.molecular_identifier, whole.molecular_identifier[i]);
+        }
+        let (metrics, _, _) = window.into_metrics();
+        assert_eq!(format!("{metrics:?}"), format!("{:?}", whole.metrics));
     }
 }

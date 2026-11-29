@@ -2046,6 +2046,14 @@ pub struct Tally {
 }
 
 impl Tally {
+    /// The tally [`simple_marking_from`] counts with.
+    pub fn simple() -> Tally {
+        Tally {
+            simple: true,
+            ..Tally::default()
+        }
+    }
+
     /// Counts `record`, and returns the `DT` tag it ends up with and whether it is written.
     pub fn add(
         &mut self,

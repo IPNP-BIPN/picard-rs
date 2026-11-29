@@ -46,7 +46,7 @@ fn has_mapped_end(record: &Record) -> bool {
 }
 
 /// `Attr.ReadCoordinate`: the unclipped end the strand points away from.
-fn read_coordinate(record: &Record) -> i32 {
+pub(crate) fn read_coordinate(record: &Record) -> i32 {
     if record.reverse_strand() {
         record.unclipped_end()
     } else {
@@ -333,7 +333,7 @@ pub fn mark_duplicate_sets(records: &[Record], options: &Options) -> Vec<bool> {
 /// The optical tracking of one closed set, as `doWork` runs it: only when the read name regex is
 /// on and the representative is the first end of a mapped pair, over the first record seen of
 /// each mapped pair, the keeper being the first of them, and only for a set of more than one.
-fn track_set(
+pub(crate) fn track_set(
     sorted: &[usize],
     representative: usize,
     records: &[Record],
