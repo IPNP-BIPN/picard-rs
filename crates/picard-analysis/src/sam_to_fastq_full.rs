@@ -163,7 +163,7 @@ impl Outputs {
         let sink = match File::create(&path) {
             Ok(file) => {
                 crate::stream_output::track(&path);
-                let file = BufWriter::new(file);
+                let file = BufWriter::with_capacity(crate::java_writer::BUFFER_SIZE, file);
                 if path.ends_with(".gz") {
                     Sink::Gzip(Box::new(crate::output::bgzf_writer(file)))
                 } else {
