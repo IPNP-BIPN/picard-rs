@@ -1264,6 +1264,27 @@ mod tests {
     }
 
     #[test]
+    fn a_read_past_the_bai_span_drops_the_index_as_bam_file_writer_does() {
+        // Past 2^29 a BAI has no bin: `BAMFileWriter.writeAlignment` writes the record, drops the
+        // indexer and throws, naming the record.
+        let sam = "@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:chr1\tLN:1000000000\n\
+                   r0\t0\tchr1\t600000000\t60\t4M\t*\t0\t0\tACGT\tIIII\n";
+        let (header, records) = read_sam(sam).unwrap();
+        let mut writer = EncodedBamWriter::new(Vec::new(), &header, true).unwrap();
+        match writer.write_record(&records[0]) {
+            Err(WriteError::Io(e)) => assert!(
+                e.to_string().starts_with(
+                    "Exception when processing alignment for BAM index r0\t0\tchr1\t600000000"
+                ),
+                "{e}"
+            ),
+            other => panic!("{other:?}"),
+        }
+        let (_, index) = writer.finish().unwrap();
+        assert!(index.is_none());
+    }
+
+    #[test]
     fn the_index_is_the_one_a_pointer_per_record_gives() {
         let header_text = "@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:chr1\tLN:200000000\n";
         let (header, _) = read_sam(header_text).unwrap();

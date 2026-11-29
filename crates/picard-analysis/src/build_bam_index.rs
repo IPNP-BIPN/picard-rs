@@ -8,7 +8,6 @@
 //! unit tests only, no new Picard oracle. CRAM inputs and the sort-order assertion (the primitive
 //! already produces the correct index for a coordinate-sorted BAM) are out of scope here.
 
-use htsjdk_bam::bin::{compute_indexing_bin, BIN_GENOMIC_SPAN, NO_ALIGNMENT_START};
 use htsjdk_bam::build_index::BuildIndexError;
 use htsjdk_bam::index::{BamIndexer, Chunk};
 use htsjdk_bam::record::BamRecord;
@@ -26,8 +25,8 @@ pub fn build_bam_index(bam: &[u8]) -> Result<Vec<u8>, BuildIndexError> {
 /// record's bytes go through one buffer reused from record to record.
 pub fn build_bam_index_from(bam: impl Read) -> Result<Vec<u8>, BuildIndexError> {
     let mut reader = BgzfReader::new(bam);
-    let reference_lengths = consume_header(&mut reader)?;
-    let mut indexer = BamIndexer::new(reference_lengths.clone());
+    let (reference_names, reference_lengths) = consume_header(&mut reader)?;
+    let mut indexer = BamIndexer::new(reference_lengths);
     let mut full = Vec::new();
     loop {
         let start_offset = reader.virtual_pos();
@@ -44,18 +43,25 @@ pub fn build_bam_index_from(bam: impl Read) -> Result<Vec<u8>, BuildIndexError> 
             .map_err(|_| BuildIndexError::Truncated)?;
         let stop_offset = reader.virtual_pos();
         let (record, _) = BamRecord::decode(&full)?.ok_or(BuildIndexError::Truncated)?;
-        let index_bin = index_bin_for(&record, &reference_lengths);
-        indexer.process(
-            record.reference_index,
-            record.alignment_start,
-            record.alignment_end(),
-            index_bin,
-            record.read_unmapped(),
-            Chunk {
-                start: start_offset,
-                end: stop_offset,
-            },
-        );
+        indexer
+            .process(
+                record.reference_index,
+                record.alignment_start,
+                record.alignment_end(),
+                record.read_unmapped(),
+                Chunk {
+                    start: start_offset,
+                    end: stop_offset,
+                },
+            )
+            // As htsjdk-rs's `build_bam_index` words it: `BAMIndexer` refuses a read past
+            // `BIN_GENOMIC_SPAN`, and the message names the record.
+            .map_err(|_| {
+                BuildIndexError::Index(format!(
+                    "Exception creating BAM index for record {}",
+                    htsjdk_bam::text::sam_string(&record, &reference_names)
+                ))
+            })?;
     }
     Ok(indexer.finish())
 }
@@ -79,8 +85,11 @@ fn read_i32<R: Read>(r: &mut R) -> Result<i32, BuildIndexError> {
     Ok(i32::from_le_bytes(b))
 }
 
-/// The header's binary part skipped, its reference lengths kept, as htsjdk-rs's `consume_header`.
-fn consume_header<R: Read>(reader: &mut BgzfReader<R>) -> Result<Vec<i32>, BuildIndexError> {
+/// The header's binary part skipped, its reference names and lengths kept, as htsjdk-rs's
+/// `consume_header`.
+fn consume_header<R: Read>(
+    reader: &mut BgzfReader<R>,
+) -> Result<(Vec<String>, Vec<i32>), BuildIndexError> {
     let mut magic = [0u8; 4];
     reader
         .read_exact(&mut magic)
@@ -95,26 +104,22 @@ fn consume_header<R: Read>(reader: &mut BgzfReader<R>) -> Result<Vec<i32>, Build
     let l_text = read_i32(reader)?;
     skip(reader, l_text)?;
     let n_ref = read_i32(reader)?;
+    let mut names = Vec::with_capacity(n_ref.max(0) as usize);
     let mut lengths = Vec::with_capacity(n_ref.max(0) as usize);
     for _ in 0..n_ref {
         let l_name = read_i32(reader)?;
-        skip(reader, l_name)?;
+        let mut name = Vec::new();
+        reader
+            .by_ref()
+            .take(l_name as u64)
+            .read_to_end(&mut name)
+            .map_err(|_| BuildIndexError::Truncated)?;
+        // `l_name` counts the NUL terminator.
+        name.pop();
+        names.push(String::from_utf8_lossy(&name).into_owned());
         lengths.push(read_i32(reader)?);
     }
-    Ok(lengths)
-}
-
-/// The indexing bin `BAMFileWriter` would record, as htsjdk-rs's `index_bin_for`.
-fn index_bin_for(record: &BamRecord, reference_lengths: &[i32]) -> i32 {
-    let too_large = record.reference_index >= 0
-        && reference_lengths
-            .get(record.reference_index as usize)
-            .is_some_and(|&len| len > BIN_GENOMIC_SPAN);
-    if too_large || record.alignment_start == NO_ALIGNMENT_START {
-        0
-    } else {
-        compute_indexing_bin(record.alignment_start, record.alignment_end()).unwrap_or(0)
-    }
+    Ok((names, lengths))
 }
 
 #[cfg(test)]
