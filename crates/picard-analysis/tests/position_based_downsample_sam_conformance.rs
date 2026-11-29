@@ -133,6 +133,44 @@ fn every_case_keeps_the_same_reads() {
     }
 }
 
+/// The binary, which folds the tile extents as it reads rather than holding every read, keeps
+/// the same reads in every case, STOP_AFTER included.
+#[test]
+fn the_binary_keeps_the_same_reads() {
+    let text = corpus();
+    let dir = std::env::temp_dir().join(format!("pbds-bin-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for (case, fraction, stop_after) in CASES {
+        let sam = dir.join(format!("{case}.sam"));
+        let bam = dir.join(format!("{case}.bam"));
+        let records = field(&text, "sam", case).expect("an input");
+        std::fs::write(
+            &sam,
+            format!(
+                "@HD\tVN:1.6\tSO:unsorted\n@SQ\tSN:chr1\tLN:100000\n@RG\tID:rg1\tSM:s\n{records}"
+            ),
+        )
+        .unwrap();
+        let mut command =
+            std::process::Command::new(env!("CARGO_BIN_EXE_PositionBasedDownsampleSam"));
+        command
+            .arg(format!("I={}", sam.display()))
+            .arg(format!("O={}", bam.display()))
+            .arg(format!("FRACTION={fraction}"));
+        if let Some(n) = stop_after {
+            command.arg(format!("STOP_AFTER={n}"));
+        }
+        assert!(command.status().unwrap().success(), "{case}");
+        let plain = htsjdk_bgzf::decompress_all(&std::fs::read(&bam).unwrap()).unwrap();
+        let kept: Vec<String> = htsjdk_bam::reader::BamReader::new(&plain)
+            .unwrap()
+            .map(|record| record.unwrap().read_name)
+            .collect();
+        assert_eq!(kept, kept_names(&text, case), "{case}");
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 /// The selection carries no randomness: the same input at the same fraction keeps the same reads.
 #[test]
 fn the_selection_carries_no_randomness() {
