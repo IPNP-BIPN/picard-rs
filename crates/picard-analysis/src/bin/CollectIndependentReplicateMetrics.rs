@@ -262,12 +262,31 @@ struct Vcf {
     text: String,
 }
 
+/// The header alone: doWork's checks need nothing else and refuse before a site is read, so the
+/// text is read whole only by [`Vcf::read_sites`], once they have passed.
 fn read_vcf(path: &str) -> Vcf {
-    let text =
-        picard_analysis::vcf_io::read_to_string(path).unwrap_or_else(|e| fail(&format!("{e}")));
+    use std::io::{BufRead, BufReader};
+    let mut file =
+        BufReader::new(std::fs::File::open(path).unwrap_or_else(|e| fail(&format!("{e}"))));
+    let gzip = file.fill_buf().is_ok_and(|b| b.starts_with(&[0x1f, 0x8b]));
+    let mut reader: Box<dyn BufRead> = if gzip {
+        Box::new(BufReader::new(flate2::bufread::MultiGzDecoder::new(file)))
+    } else {
+        Box::new(file)
+    };
     let mut contigs = Vec::new();
     let mut samples = Vec::new();
-    for line in text.lines() {
+    let mut bytes = Vec::new();
+    loop {
+        bytes.clear();
+        if reader.read_until(b'\n', &mut bytes).unwrap_or(0) == 0 {
+            break;
+        }
+        let text = String::from_utf8_lossy(&bytes);
+        let line = text.trim_end_matches(['\n', '\r']);
+        if !line.starts_with('#') {
+            break;
+        }
         if let Some(rest) = line.strip_prefix("##contig=<") {
             let rest = rest.trim_end_matches('>');
             let mut id = String::new();
@@ -287,16 +306,22 @@ fn read_vcf(path: &str) -> Vcf {
         }
         if let Some(rest) = line.strip_prefix('#') {
             samples = rest.split('\t').skip(9).map(str::to_string).collect();
+            break;
         }
     }
     Vcf {
         contigs,
         samples,
-        text,
+        text: String::new(),
     }
 }
 
 impl Vcf {
+    fn read_sites(&mut self, path: &str) {
+        self.text =
+            picard_analysis::vcf_io::read_to_string(path).unwrap_or_else(|e| fail(&format!("{e}")));
+    }
+
     /// The data lines, each parsed as it is reached.
     fn sites(&self) -> impl Iterator<Item = Site> + '_ {
         self.text
@@ -443,7 +468,7 @@ fn main() {
     if !has_index(&input, raw_is_bam) {
         thrown("picard.PicardException: INPUT file must have an index.");
     }
-    let vcf = read_vcf(&vcf_path);
+    let mut vcf = read_vcf(&vcf_path);
     if !vcf.contigs.is_empty() {
         let ours: Vec<(String, i64)> = header
             .sequences
@@ -488,6 +513,7 @@ fn main() {
 
     // getQueryIntervalsMap: SNP, passing, GQ, het, in that order; a TreeMap on the interval.
     let mut sites: BTreeMap<QueryInterval, Vec<String>> = BTreeMap::new();
+    vcf.read_sites(&vcf_path);
     for site in vcf.sites() {
         if !site.snp || site.filtered {
             continue;
