@@ -6,12 +6,14 @@
 //! decoded collection in the parent module encodes it again for every run it goes to and for the
 //! output. The other tools that sort keep that collection, with its comparators on decoded records.
 
+use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::collections::binary_heap::PeekMut;
-use std::collections::BinaryHeap;
+use std::collections::{BinaryHeap, VecDeque};
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 use htsjdk_bam::bin;
 use htsjdk_bam::header::SamHeader;
@@ -19,10 +21,11 @@ use htsjdk_bam::index::{BamIndexer, Chunk};
 use htsjdk_bam::record::{BamRecord, EncodeError};
 use htsjdk_bam::tag::{Tag, TagValue};
 use htsjdk_bam::writer::WriteError;
-use htsjdk_bgzf::BgzfWriter;
+use htsjdk_bgzf::vfp::make_file_pointer;
+use htsjdk_bgzf::{BgzfWriter, DEFAULT_UNCOMPRESSED_BLOCK_SIZE};
 use rayon::prelude::*;
 
-use super::{SortOrder, MAX_OPEN_RUNS};
+use super::{carry, SortOrder};
 
 const READ_PAIRED: u16 = 0x1;
 const READ_UNMAPPED: u16 = 0x4;
@@ -237,7 +240,8 @@ pub struct SortingCollection {
     /// [`EncodedBatch`] added.
     arenas: Vec<Vec<u8>>,
     entries: Vec<Entry>,
-    runs: Vec<File>,
+    /// The runs on disk, in input order, each with how many merges it has been through.
+    runs: Vec<(u32, File)>,
     /// The last batch spilled, still being written on its own thread while the next one fills.
     writing: Option<std::thread::JoinHandle<io::Result<File>>>,
 }
@@ -329,22 +333,22 @@ impl SortingCollection {
             }
             run.finish()
         }));
-        if self.runs.len() + 1 == MAX_OPEN_RUNS {
-            self.wait_for_run()?;
-            let runs = std::mem::take(&mut self.runs).into_iter().map(Run::file);
-            let mut merged = Merge::new(self.compare, self.parallel, runs.collect())?;
-            let mut run = RunWriter::create(&self.tmp_dir)?;
+        // The run just written joined the runs at the top of this spill.
+        let (compare, parallel, tmp_dir) = (self.compare, self.parallel, &self.tmp_dir);
+        carry(&mut self.runs, |runs| {
+            let mut merged =
+                Merge::new(compare, parallel, runs.into_iter().map(Run::file).collect())?;
+            let mut run = RunWriter::create(tmp_dir)?;
             merged.for_each(|record| run.push(record))?;
-            self.runs.push(run.finish()?);
-        }
-        Ok(())
+            run.finish()
+        })
     }
 
     /// Adds the run being written to the runs, once it is written.
     fn wait_for_run(&mut self) -> io::Result<()> {
         if let Some(writing) = self.writing.take() {
             let run = writing.join().expect("the run writer does not panic")?;
-            self.runs.push(run);
+            self.runs.push((0, run));
         }
         Ok(())
     }
@@ -365,7 +369,11 @@ impl SortingCollection {
         // The last batch is merged from RAM, as the run it would have been spilled to: the last.
         self.sort();
         self.wait_for_run()?;
-        let mut runs: Vec<Run> = self.runs.into_iter().map(Run::file).collect();
+        let mut runs: Vec<Run> = self
+            .runs
+            .into_iter()
+            .map(|(_, file)| Run::file(file))
+            .collect();
         if !self.entries.is_empty() {
             runs.push(Run::Ram {
                 arenas: self.arenas,
@@ -482,9 +490,8 @@ impl Owned {
 /// How many leading bytes `a` and `b` have in common, eight at a time: this is asked once a record.
 fn shared_prefix(a: &[u8], b: &[u8]) -> usize {
     let mut shared = 0;
-    for (x, y) in a.chunks_exact(8).zip(b.chunks_exact(8)) {
-        let difference =
-            u64::from_le_bytes(x.try_into().unwrap()) ^ u64::from_le_bytes(y.try_into().unwrap());
+    for (x, y) in a.as_chunks::<8>().0.iter().zip(b.as_chunks::<8>().0) {
+        let difference = u64::from_le_bytes(*x) ^ u64::from_le_bytes(*y);
         if difference != 0 {
             return shared + (difference.trailing_zeros() / 8) as usize;
         }
@@ -715,9 +722,29 @@ pub fn read_in_parallel(
 /// [`crate::output::bam_writer`] writes, and each record's bytes and index entry are what its
 /// `write` makes of the record they were encoded from.
 pub struct EncodedBamWriter<W: Write> {
-    bgzf: BgzfWriter<W>,
+    bgzf: BgzfWriter<Logged<W>>,
     reference_lengths: Vec<i32>,
+    /// For the record a refused index entry names.
+    reference_names: Vec<String>,
     indexer: Option<BamIndexer>,
+    /// Where each block reached the file, read off the stream under the writer.
+    addresses: Rc<RefCell<Addresses>>,
+    /// Inflated bytes written so far, header included.
+    written: u64,
+    /// Records written whose index entry waits for the address of a block still being deflated.
+    pending: VecDeque<Pending>,
+    /// The bytes of the record [`Self::write_record`] encodes, reused.
+    scratch: Vec<u8>,
+}
+
+/// What [`BamIndexer::process`] takes for one record, its chunk as inflated positions.
+struct Pending {
+    reference: i32,
+    alignment_start: i32,
+    end: i32,
+    unmapped: bool,
+    from: u64,
+    to: u64,
 }
 
 impl<W: Write> EncodedBamWriter<W> {
@@ -726,48 +753,210 @@ impl<W: Write> EncodedBamWriter<W> {
         let block = crate::output::bam_writer(Vec::new(), header)?.finish()?;
         let text =
             crate::bgzf::decompress_owned(block).map_err(|e| io::Error::other(format!("{e:?}")))?;
-        let mut bgzf = crate::output::bgzf_writer(inner);
+        let addresses = Rc::new(RefCell::new(Addresses::default()));
+        let mut bgzf = crate::output::bgzf_writer(Logged {
+            inner,
+            // Only an index needs them.
+            addresses: index.then(|| Rc::clone(&addresses)),
+        });
         bgzf.write_all(&text)?;
         let reference_lengths: Vec<i32> = header.sequences.iter().map(|s| s.length).collect();
         Ok(EncodedBamWriter {
             bgzf,
             indexer: index.then(|| BamIndexer::new(reference_lengths.clone())),
             reference_lengths,
+            reference_names: header.sequences.iter().map(|s| s.name.clone()).collect(),
+            addresses,
+            written: text.len() as u64,
+            pending: VecDeque::new(),
+            scratch: Vec::new(),
         })
     }
 
     /// `BamWriter::write`, from the record's bytes.
     pub fn write(&mut self, record: Encoded) -> io::Result<()> {
-        // Only an indexing writer asks for pointers, which wait for every block in flight.
-        let Some(indexer) = &mut self.indexer else {
-            return self.bgzf.write_all(record.bytes);
-        };
-        let start = self.bgzf.file_pointer()?;
         self.bgzf.write_all(record.bytes)?;
-        let stop = self.bgzf.file_pointer()?;
+        let from = self.written;
+        self.written += record.bytes.len() as u64;
+        if self.indexer.is_none() {
+            return Ok(());
+        }
         let (reference, alignment_start) = (record.reference_index(), record.alignment_start());
-        let index_bin = if bin_zero(&self.reference_lengths, reference)
-            || alignment_start == bin::NO_ALIGNMENT_START
+        // `BamIndexer::process` refuses only a bin past `BIN_GENOMIC_SPAN`; it is asked here, as
+        // the record is written, because the entry itself waits for its blocks.
+        if alignment_start != bin::NO_ALIGNMENT_START
+            && bin::compute_indexing_bin(alignment_start, record.end).is_err()
         {
-            0
-        } else {
-            bin::compute_indexing_bin(alignment_start, record.end).unwrap_or(0)
-        };
-        indexer.process(
+            // `BAMFileWriter.writeAlignment`: the record is in the stream, the indexer is dropped.
+            self.indexer = None;
+            self.pending.clear();
+            let line = BamRecord::decode(record.bytes)
+                .ok()
+                .flatten()
+                .map(|(r, _)| htsjdk_bam::text::sam_string(&r, &self.reference_names))
+                .unwrap_or_default();
+            return Err(io::Error::other(format!(
+                "Exception when processing alignment for BAM index {line}"
+            )));
+        }
+        // `file_pointer` before and after the record would wait for every block in flight, so
+        // the chunk is kept as inflated positions until the blocks they fall in are written.
+        self.pending.push_back(Pending {
             reference,
             alignment_start,
-            record.end,
-            index_bin,
-            record.has(READ_UNMAPPED),
-            Chunk { start, end: stop },
-        );
+            end: record.end,
+            unmapped: record.has(READ_UNMAPPED),
+            from,
+            to: self.written,
+        });
+        self.replay();
         Ok(())
     }
 
+    /// Hands the indexer, in order, every waiting record whose blocks have been written.
+    fn replay(&mut self) {
+        let Some(indexer) = &mut self.indexer else {
+            return;
+        };
+        let mut addresses = self.addresses.borrow_mut();
+        while let Some(next) = self.pending.front() {
+            let (Some(start), Some(end)) =
+                (addresses.pointer(next.from), addresses.pointer(next.to))
+            else {
+                break;
+            };
+            indexer
+                .process(
+                    next.reference,
+                    next.alignment_start,
+                    next.end,
+                    next.unmapped,
+                    Chunk { start, end },
+                )
+                .expect("its bin was checked as the record was written");
+            self.pending.pop_front();
+        }
+        addresses.forget_before(self.pending.front().map_or(self.written, |p| p.from));
+    }
+
+    /// `BamWriter::write`, from the record: its bytes, its index entry and its error.
+    pub fn write_record(&mut self, record: &BamRecord) -> Result<(), WriteError> {
+        let mut bytes = std::mem::take(&mut self.scratch);
+        bytes.clear();
+        let zero = bin_zero(&self.reference_lengths, record.reference_index);
+        let written = match push_encoded(record, zero, &mut bytes) {
+            Ok(entry) => self
+                .write(Encoded {
+                    bytes: &bytes,
+                    hit: entry.hit,
+                    end: entry.end,
+                })
+                .map_err(WriteError::Io),
+            Err(error) => Err(WriteError::Encode(error)),
+        };
+        self.scratch = bytes;
+        written
+    }
+
     /// Closes the stream with its terminator block, and the BAI when one was built.
-    pub fn finish(self) -> io::Result<(W, Option<Vec<u8>>)> {
+    pub fn finish(mut self) -> io::Result<(W, Option<Vec<u8>>)> {
+        self.bgzf.finish()?;
+        self.replay();
+        assert!(self.pending.is_empty(), "every block is written");
         let index = self.indexer.map(BamIndexer::finish);
-        Ok((self.bgzf.into_inner()?, index))
+        Ok((self.bgzf.into_inner()?.inner, index))
+    }
+}
+
+/// The stream under a [`BgzfWriter`], noting where each block starts as its header goes by.
+struct Logged<W> {
+    inner: W,
+    addresses: Option<Rc<RefCell<Addresses>>>,
+}
+
+impl<W: Write> Write for Logged<W> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let n = self.inner.write(bytes)?;
+        if let Some(addresses) = &self.addresses {
+            addresses.borrow_mut().saw(&bytes[..n]);
+        }
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+/// The compressed address of each block from `first` on, read from the block headers: blocks
+/// are cut every [`DEFAULT_UNCOMPRESSED_BLOCK_SIZE`] inflated bytes, nothing flushing between, so
+/// an inflated position names its block, and the block's address is what `file_pointer` gives.
+struct Addresses {
+    /// The address of block `first + i`; the last is that of the block whose header is next.
+    known: VecDeque<u64>,
+    first: u64,
+    /// Compressed bytes seen, where the block they are in starts, and its header so far.
+    at: u64,
+    block: u64,
+    header: [u8; BGZF_HEADER],
+}
+
+/// A BGZF block header's length; the block's own length, less one, is in its last two bytes.
+const BGZF_HEADER: usize = 18;
+
+impl Default for Addresses {
+    fn default() -> Self {
+        Addresses {
+            known: VecDeque::from([0]),
+            first: 0,
+            at: 0,
+            block: 0,
+            header: [0; BGZF_HEADER],
+        }
+    }
+}
+
+impl Addresses {
+    fn saw(&mut self, mut bytes: &[u8]) {
+        while !bytes.is_empty() {
+            let into = (self.at - self.block) as usize;
+            let n = if into < BGZF_HEADER {
+                let n = (BGZF_HEADER - into).min(bytes.len());
+                self.header[into..into + n].copy_from_slice(&bytes[..n]);
+                if into + n == BGZF_HEADER {
+                    let length = u16::from_le_bytes([self.header[16], self.header[17]]) as u64 + 1;
+                    self.known.push_back(self.block + length);
+                }
+                n
+            } else {
+                let next = *self.known.back().expect("never empty");
+                ((next - self.at) as usize).min(bytes.len())
+            };
+            self.at += n as u64;
+            bytes = &bytes[n..];
+            if Some(&self.at) == self.known.back() && self.at - self.block > BGZF_HEADER as u64 {
+                self.block = self.at;
+            }
+        }
+    }
+
+    /// `file_pointer` at inflated position `at`, once the address of its block is known.
+    fn pointer(&self, at: u64) -> Option<u64> {
+        let block = at / DEFAULT_UNCOMPRESSED_BLOCK_SIZE as u64;
+        let address = *self
+            .known
+            .get(usize::try_from(block.checked_sub(self.first)?).ok()?)?;
+        let offset = (at % DEFAULT_UNCOMPRESSED_BLOCK_SIZE as u64) as u32;
+        Some(make_file_pointer(address, offset).expect("a BAM's addresses fit"))
+    }
+
+    /// Drops the addresses of blocks before the one inflated position `at` falls in.
+    fn forget_before(&mut self, at: u64) {
+        let block = at / DEFAULT_UNCOMPRESSED_BLOCK_SIZE as u64;
+        while self.first < block && self.known.len() > 1 {
+            self.known.pop_front();
+            self.first += 1;
+        }
     }
 }
 
@@ -783,7 +972,7 @@ pub fn bin_zero(reference_lengths: &[i32], reference_index: i32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sort_sam::DEFAULT_MAX_RECORDS_IN_RAM;
+    use crate::sort_sam::{DEFAULT_MAX_RECORDS_IN_RAM, MAX_OPEN_RUNS};
     use htsjdk_bam::sam_file::read_sam;
 
     /// Sorts through a collection holding `max` records at most.
@@ -940,13 +1129,31 @@ mod tests {
                 "{name}\t{flag}\t{rname}\t{pos}\t{mq}\t{cigar}\t{mref}\t{mpos}\t{tlen}\tACGT\tIIII\tXI:i:{i}{hi}\n"
             ));
         }
+        // Every pair, rather than one sorted result: the queryname comparator is not transitive
+        // over these flags (a record flagged both first and second of pair is less and greater
+        // than its mate), and what a sort makes of that depends on the size of what it moves.
+        let (_, records) = read_sam(&sam).unwrap();
         for order in [SortOrder::Coordinate, SortOrder::Queryname] {
-            let whole = sorted_names(&sam, order, DEFAULT_MAX_RECORDS_IN_RAM).0;
-            assert_eq!(whole, sorted_decoded(&sam, order), "{order:?}");
+            let mut sorting =
+                SortingCollection::new(order, DEFAULT_MAX_RECORDS_IN_RAM, std::env::temp_dir());
+            for record in &records {
+                sorting.add(record, false).unwrap();
+            }
+            let encoded: Vec<Encoded> = sorting
+                .entries
+                .iter()
+                .map(|e| view(&sorting.arenas, e))
+                .collect();
+            for (a, ea) in records.iter().zip(&encoded) {
+                for (b, eb) in records.iter().zip(&encoded) {
+                    let want = order.comparator()(a, b);
+                    assert_eq!(order.encoded_comparator()(ea, eb), want, "{order:?}");
+                }
+            }
         }
-        // The queryname comparator is not transitive over these flags (a record flagged both first
-        // and second of pair is less and greater than its mate), so merged runs order as the merge
-        // decides; the coordinate one is a total preorder, and spilling changes nothing.
+        // The coordinate one is a total preorder, so merged runs order as one sort does.
+        let whole = sorted_names(&sam, SortOrder::Coordinate, DEFAULT_MAX_RECORDS_IN_RAM).0;
+        assert_eq!(whole, sorted_decoded(&sam, SortOrder::Coordinate));
         let spilled = sorted_names(&sam, SortOrder::Coordinate, 13).0;
         assert_eq!(spilled, sorted_decoded(&sam, SortOrder::Coordinate));
     }
@@ -1054,5 +1261,114 @@ mod tests {
         }
         let (spilled, _) = sorted_names(&sam, SortOrder::Coordinate, 1);
         assert_eq!(spilled, sorted_decoded(&sam, SortOrder::Coordinate));
+    }
+
+    #[test]
+    fn a_read_past_the_bai_span_drops_the_index_as_bam_file_writer_does() {
+        // Past 2^29 a BAI has no bin: `BAMFileWriter.writeAlignment` writes the record, drops the
+        // indexer and throws, naming the record.
+        let sam = "@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:chr1\tLN:1000000000\n\
+                   r0\t0\tchr1\t600000000\t60\t4M\t*\t0\t0\tACGT\tIIII\n";
+        let (header, records) = read_sam(sam).unwrap();
+        let mut writer = EncodedBamWriter::new(Vec::new(), &header, true).unwrap();
+        match writer.write_record(&records[0]) {
+            Err(WriteError::Io(e)) => assert!(
+                e.to_string().starts_with(
+                    "Exception when processing alignment for BAM index r0\t0\tchr1\t600000000"
+                ),
+                "{e}"
+            ),
+            other => panic!("{other:?}"),
+        }
+        let (_, index) = writer.finish().unwrap();
+        assert!(index.is_none());
+    }
+
+    #[test]
+    fn the_index_is_the_one_a_pointer_per_record_gives() {
+        let header_text = "@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:chr1\tLN:200000000\n";
+        let (header, _) = read_sam(header_text).unwrap();
+        let line = |i: usize, pad: usize| {
+            format!(
+                "r{i}\t0\tchr1\t{}\t60\t10M\t*\t0\t0\tACGTACGTAC\tIIIIIIIIII\tZZ:Z:{}\n",
+                // A linear-index window each, so every start reaches the index as it is.
+                1 + i * 20_000,
+                "x".repeat(pad)
+            )
+        };
+        let size = |i: usize, pad: usize| {
+            let (_, records) = read_sam(&format!("{header_text}{}", line(i, pad))).unwrap();
+            records[0].encode().unwrap().len()
+        };
+        // The header's inflated bytes come first; then records, some of them sized to end exactly
+        // where a block is cut, and the last ending mid-block.
+        let block = crate::output::bam_writer(Vec::new(), &header)
+            .unwrap()
+            .finish()
+            .unwrap();
+        let mut at = crate::bgzf::decompress_owned(block).unwrap().len();
+        let mut sam = String::from(header_text);
+        let mut on_boundary = 0;
+        for i in 0..6000 {
+            let base = size(i, 0);
+            let to_cut = DEFAULT_UNCOMPRESSED_BLOCK_SIZE - at % DEFAULT_UNCOMPRESSED_BLOCK_SIZE;
+            let pad = if i % 3 == 0 && (base..base + 400).contains(&to_cut) {
+                on_boundary += 1;
+                to_cut - base
+            } else {
+                (i * 37) % 300
+            };
+            at += size(i, pad);
+            sam.push_str(&line(i, pad));
+        }
+        assert!(on_boundary >= 5, "{on_boundary}");
+        assert_ne!(at % DEFAULT_UNCOMPRESSED_BLOCK_SIZE, 0);
+        assert!(at > 10 * DEFAULT_UNCOMPRESSED_BLOCK_SIZE, "several blocks");
+        // Blocks in flight, which a pointer per record would have waited for.
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .unwrap();
+        pool.install(|| {
+            let (_, records) = read_sam(&sam).unwrap();
+            let mut sorting =
+                SortingCollection::new(SortOrder::Coordinate, 1 << 20, std::env::temp_dir());
+            for record in &records {
+                sorting.add(record, false).unwrap();
+            }
+            let mut ours = EncodedBamWriter::new(Vec::new(), &header, true).unwrap();
+            let mut cut_after = 0;
+            sorting
+                .for_each_sorted(|encoded| {
+                    ours.write(encoded)?;
+                    cut_after +=
+                        (ours.written % DEFAULT_UNCOMPRESSED_BLOCK_SIZE as u64 == 0) as usize;
+                    Ok::<(), io::Error>(())
+                })
+                .unwrap();
+            assert_eq!(cut_after, on_boundary);
+            assert_eq!(ours.written as usize, at);
+            let (bam, index) = ours.finish().unwrap();
+
+            let mut theirs = crate::output::bam_writer(Vec::new(), &header)
+                .unwrap()
+                .with_index();
+            for record in &records {
+                theirs.write(record).unwrap();
+            }
+            let (their_bam, their_index) = theirs.finish_with_index().unwrap();
+            assert_eq!(bam, their_bam);
+            let index = index.unwrap();
+            assert_eq!(index, their_index);
+
+            // The same from decoded records, as `StreamOutput` writes them.
+            let mut decoded = EncodedBamWriter::new(Vec::new(), &header, true).unwrap();
+            for record in &records {
+                decoded.write_record(record).unwrap();
+            }
+            let (decoded_bam, decoded_index) = decoded.finish().unwrap();
+            assert_eq!(decoded_bam, bam);
+            assert_eq!(decoded_index.unwrap(), index);
+        });
     }
 }
