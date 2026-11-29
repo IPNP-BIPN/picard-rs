@@ -370,16 +370,19 @@ pub fn read_group_id(
     record: &htsjdk_bam::record::BamRecord,
     known: &[Arc<str>],
 ) -> Option<Arc<str>> {
-    match record.tags.get(htsjdk_bam::tag::Tag::new(b"RG")) {
-        Some(htsjdk_bam::tag::TagValue::Str(id)) => Some(
-            known
-                .iter()
-                .find(|k| ***k == **id)
-                .cloned()
-                .unwrap_or_else(|| Arc::from(id.as_str())),
-        ),
-        _ => None,
-    }
+    // `with_str` reads the block as it is, where `get` would decode every tag of the record.
+    record
+        .tags
+        .with_str(htsjdk_bam::tag::Tag::new(b"RG"), |id| {
+            let id = id?;
+            Some(
+                known
+                    .iter()
+                    .find(|k| ***k == *id)
+                    .cloned()
+                    .unwrap_or_else(|| Arc::from(id)),
+            )
+        })
 }
 
 /// `SAMUtils.getCanonicalRecordName`: `RG:name`, or the name where there is no `RG`.
