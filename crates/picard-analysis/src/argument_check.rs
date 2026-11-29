@@ -480,7 +480,8 @@ fn validate(tool: &str, args: &[String]) -> Option<Answer> {
             )
         } else {
             let missing = match set(name) {
-                None => !collection || starts_empty,
+                // `starts_empty`: the value is null (a scalar) or empty (a collection) before parsing.
+                None => starts_empty,
                 Some((_, emptied)) => collection && *emptied,
             };
             if optional || !missing || !provided.is_empty() {
@@ -536,5 +537,12 @@ mod tests {
             .expect("refused")
             .stderr
             .contains("cannot be used in conjunction with"));
+    }
+
+    #[test]
+    fn a_required_argument_with_a_default_is_not_missing() {
+        // ViewSam's ALIGNMENT_STATUS and PF_STATUS are required but default to All: Picard runs.
+        assert!(validate("ViewSam", &words(&["INPUT=in.bam"])).is_none());
+        assert!(validate("ViewSam", &words(&["PF_STATUS=PF"])).is_some());
     }
 }
