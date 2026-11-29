@@ -576,7 +576,7 @@ fn main() {
                 read_group,
                 barcode: None,
                 existing_dt: None,
-                read_group_id: picard_analysis::mark_duplicates::read_group_id(record),
+                read_group_id: picard_analysis::mark_duplicates::read_group_id(record, &[]),
                 mate_span: match record.tags.get(Tag::new(b"MC")) {
                     Some(TagValue::Str(text)) => htsjdk_bam::text_parse::parse_cigar(text)
                         .ok()

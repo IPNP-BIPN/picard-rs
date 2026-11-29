@@ -357,15 +357,15 @@ fn a_secondary_alignment_drains_the_window() {
     );
 }
 
-/// The three cases below were run through Picard 3.5.0 (both tools) and are its answers.
+/// The cases below were run through Picard 3.5.0 and are its answers. This is the simple tool at
+/// its own default, `SUM_OF_BASE_QUALITIES`.
 fn simple(input: &[Record]) -> picard_analysis::mark_duplicates::Marking {
-    simple_mark_with_mate_cigar(
-        input,
-        SortOrder::Coordinate,
-        &Options::default(),
-        &contigs(),
-    )
-    .expect("a coordinate-sorted file")
+    let options = Options {
+        scoring: picard_analysis::mark_duplicates::ScoringStrategy::SumOfBaseQualities,
+        ..Options::default()
+    };
+    simple_mark_with_mate_cigar(input, SortOrder::Coordinate, &options, &contigs())
+        .expect("a coordinate-sorted file")
 }
 
 /// `DuplicateScoringStrategy.compare` breaks a score tie on `getCanonicalRecordName`, which is
@@ -479,4 +479,42 @@ fn a_pair_with_both_ends_at_one_position_is_counted_as_a_set() {
         .expect("a coordinate-sorted file");
     assert_eq!(marking.all_sets, [(1.0, 1.0)]);
     assert_eq!(marking.non_optical_sets, [(1.0, 1.0)]);
+}
+
+/// The simple tool's optical count is each set's, summed, not the records flagged optical halved:
+/// the second pair is optical in both FF sets, so Picard 3.5.0 reports 4 for three pairs.
+#[test]
+fn the_simple_tool_counts_optical_duplicates_per_set() {
+    let pair = [
+        "r:1:fc:1:1101:1000:1000",
+        "r:1:fc:1:1101:1010:1010",
+        "r:1:fc:1:1101:1020:1020",
+    ];
+    let end = |name: &str, flags: u16, pos: i32, mate: i32, quality: char| {
+        format!(
+            "{}\tMC:Z:100M",
+            line(name, flags, pos, "100M", ("=", mate), quality)
+        )
+    };
+    let input: Vec<Record> = [
+        end(pair[0], 65, 1000, 1500, 'I'),
+        end(pair[1], 129, 1000, 1500, '5'),
+        end(pair[2], 129, 1000, 1500, '5'),
+        end(pair[0], 129, 1500, 1000, '5'),
+        end(pair[1], 65, 1500, 1000, '5'),
+        end(pair[2], 65, 1500, 1000, 'I'),
+    ]
+    .iter()
+    .map(|l| record(l))
+    .collect();
+    let marking = simple(&input);
+    let metrics = &marking.metrics[0];
+    assert_eq!(
+        (
+            metrics.read_pair_duplicates,
+            metrics.read_pair_optical_duplicates
+        ),
+        (2, 4)
+    );
+    assert_eq!(marking.optical_sets, [(3.0, 2.0)]);
 }

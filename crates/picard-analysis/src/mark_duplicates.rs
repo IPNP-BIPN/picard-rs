@@ -362,12 +362,31 @@ pub fn duplicate_score_with(
     score
 }
 
-/// A record's `RG` value, for [`Record::read_group_id`].
-pub fn read_group_id(record: &htsjdk_bam::record::BamRecord) -> Option<Arc<str>> {
+/// A record's `RG` value, for [`Record::read_group_id`]: the shared copy from `known` (the
+/// header's ids) where there is one, so a file of records holds one string per read group.
+pub fn read_group_id(
+    record: &htsjdk_bam::record::BamRecord,
+    known: &[Arc<str>],
+) -> Option<Arc<str>> {
     match record.tags.get(htsjdk_bam::tag::Tag::new(b"RG")) {
-        Some(htsjdk_bam::tag::TagValue::Str(id)) => Some(Arc::from(id.as_str())),
+        Some(htsjdk_bam::tag::TagValue::Str(id)) => Some(
+            known
+                .iter()
+                .find(|k| ***k == **id)
+                .cloned()
+                .unwrap_or_else(|| Arc::from(id.as_str())),
+        ),
         _ => None,
     }
+}
+
+/// `SAMUtils.getCanonicalRecordName`: `RG:name`, or the name where there is no `RG`.
+pub fn canonical_name(record: &Record) -> impl Iterator<Item = u8> + '_ {
+    let rg = record.read_group_id.as_deref().map(str::as_bytes);
+    rg.into_iter()
+        .flat_map(|rg| rg.iter().chain(b":"))
+        .chain(record.name.as_bytes())
+        .copied()
 }
 
 /// `DuplicateScoringStrategy.compare(rec1, rec2, strategy, assumeMateCigar)`: paired first, the
@@ -378,14 +397,6 @@ pub fn duplicate_score_compare(
     strategy: ScoringStrategy,
     assume_mate_cigar: bool,
 ) -> std::cmp::Ordering {
-    let canonical = |r: &Record| {
-        let rg = r.read_group_id.as_deref().map(str::as_bytes);
-        rg.into_iter()
-            .flat_map(|rg| rg.iter().chain(b":"))
-            .chain(r.name.as_bytes())
-            .copied()
-            .collect::<Vec<u8>>()
-    };
     right
         .paired()
         .cmp(&left.paired())
@@ -396,7 +407,7 @@ pub fn duplicate_score_compare(
                 assume_mate_cigar,
             ))
         })
-        .then_with(|| canonical(left).cmp(&canonical(right)))
+        .then_with(|| canonical_name(left).cmp(canonical_name(right)))
 }
 
 /// `ReadEnds.getOrientationByte`, whose four values order a pair's two strands.

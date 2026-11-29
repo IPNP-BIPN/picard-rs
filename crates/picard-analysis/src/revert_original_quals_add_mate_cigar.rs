@@ -399,7 +399,7 @@ pub fn sort_by_duplicate_order(header: &htsjdk_bam::header::SamHeader, records: 
             read_group,
             barcode: None,
             existing_dt: None,
-            read_group_id: crate::mark_duplicates::read_group_id(record),
+            read_group_id: crate::mark_duplicates::read_group_id(record, &[]),
             mate_span: match record.tags.get(Tag::new(b"MC")) {
                 Some(TagValue::Str(text)) => htsjdk_bam::text_parse::parse_cigar(text)
                     .ok()

@@ -154,6 +154,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // the header, which is what `closeEnough` compares. One shared string per read group, so the
     // records of a library hold a pointer each rather than a copy.
     let unknown_library: Arc<str> = Arc::from("Unknown Library");
+    let group_ids: Vec<Arc<str>> = header
+        .read_groups
+        .iter()
+        .map(|group| Arc::from(group.id.as_str()))
+        .collect();
     let libraries: Vec<Arc<str>> = header
         .read_groups
         .iter()
@@ -198,7 +203,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }),
                 existing_dt: string_tag(record, b"DT"),
-                read_group_id: picard_analysis::mark_duplicates::read_group_id(record),
+                read_group_id: picard_analysis::mark_duplicates::read_group_id(record, &group_ids),
                 mate_span: match record.tags.get(Tag::new(b"MC")) {
                     Some(TagValue::Str(text)) => htsjdk_bam::text_parse::parse_cigar(text)
                         .ok()

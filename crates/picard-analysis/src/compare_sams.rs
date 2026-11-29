@@ -538,7 +538,7 @@ fn duplicate_record(header: &SamHeader, rec: &BamRecord) -> crate::mark_duplicat
         read_group: group.map_or(-1, |index| index as i32),
         barcode: None,
         existing_dt: None,
-        read_group_id: crate::mark_duplicates::read_group_id(rec),
+        read_group_id: crate::mark_duplicates::read_group_id(rec, &[]),
         mate_span: match rec.tags.get(Tag::new(b"MC")) {
             Some(TagValue::Str(text)) => htsjdk_bam::text_parse::parse_cigar(text)
                 .ok()

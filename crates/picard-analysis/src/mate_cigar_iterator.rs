@@ -332,6 +332,7 @@ pub fn mark_with_queue(records: &[Record], options: &Options, skipped: &[usize])
             &mut location_sets,
             &mut duplicate,
             &better,
+            records,
             current,
         );
     }
@@ -442,6 +443,7 @@ fn add(
     location_sets: &mut Vec<LocationSet>,
     duplicate: &mut [bool],
     better: &dyn Fn(&End, &End) -> Ordering,
+    records: &[Record],
     mut other: End,
 ) {
     let mut location_set: Option<usize> = None;
@@ -451,7 +453,10 @@ fn add(
     if let Some(current) = non_duplicate.get(&other).cloned() {
         // The position is taken. Which of the two ends keeps it is the fine comparator's verdict.
         let comparison = better(&current, &other);
-        if current.name == other.name {
+        // `getCanonicalRecordName` on both sides: the same name under two read groups is two pairs.
+        if records[current.index].read_group_id == records[other.index].read_group_id
+            && current.name == other.name
+        {
             // The two ends of one pair at one position: keep the better, remember the other.
             if comparison == Ordering::Greater {
                 non_duplicate.remove(&current);
