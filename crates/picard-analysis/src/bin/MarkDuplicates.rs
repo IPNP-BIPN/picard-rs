@@ -22,7 +22,7 @@ use picard_analysis::args::arg;
 use picard_analysis::bam_stream::{Input, Records};
 use picard_analysis::mark_duplicates::{
     barcode_key, base_quality_score, Flags, Options, ReadEndsBuilder, Record, ScoringStrategy,
-    Span, TaggingPolicy, Tally,
+    Span, Spill, TaggingPolicy, Tally,
 };
 use picard_analysis::metrics_cli::string_tag;
 use picard_analysis::stream_output::Output;
@@ -365,7 +365,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         marked
     };
-    let mut ends = ReadEndsBuilder::new(&options, header_order == "queryname");
+    // `buildSortedReadEndLists`' `maxInMemory`: the ratio of the heap, in read ends. The heap is
+    // the one a JVM would get here; an end is the 64 bytes the pass keeps of it.
+    let ratio = arg(&args, "SORTING_COLLECTION_SIZE_RATIO=")
+        .map(|v| v.parse::<f64>())
+        .transpose()?
+        .unwrap_or(0.25);
+    let max_memory = picard_analysis::command_line::container_max_memory().unwrap_or(i64::MAX);
+    let max_in_ram = ((max_memory as f64 * ratio) / 64.0).min(f64::from(i32::MAX - 32)) as usize;
+    // shortcut: the first TMP_DIR only, as SortSam's collection takes it.
+    let tmp_dir = arg(&args, "TMP_DIR=")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    // `CommandLineProgram` makes each missing TMP_DIR, and goes on if it can't.
+    let _ = std::fs::create_dir_all(&tmp_dir);
+    let mut ends = ReadEndsBuilder::new(&options, header_order == "queryname").spilling(Spill {
+        max_in_ram,
+        tmp_dir,
+    });
     for record in records {
         let id = string_tag(&record, b"PG");
         if !seen.contains(&id) {
@@ -385,9 +402,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 );
             std::process::exit(1);
         }
-        ends.push(&summary(&record));
+        ends.push(&summary(&record))?;
     }
-    let mut decisions = ends.decide();
+    let mut decisions = ends.decide()?;
 
     // `createOutHeader`: assuming queryname says the file is queryname GROUPED, which is not a
     // sort order, so the output says so.
@@ -424,7 +441,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut previous: Option<(i32, i32)> = None;
 
     // Picard's writer is opened before the second pass, and a failure in it leaves no file.
-    let mut writer = Output::bam(&output, &out_header, false)?;
+    let mut writer = Output::create(&output, &out_header, false)?;
     let optical_pairs = std::mem::take(&mut decisions.optical_pairs);
     let all_sets = std::mem::take(&mut decisions.all_sets);
     let optical_sets = std::mem::take(&mut decisions.optical_sets);
