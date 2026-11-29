@@ -228,6 +228,9 @@ pub struct Record {
     pub library: Arc<str>,
     /// The nth read group of the header, which is what `closeEnough` compares.
     pub read_group: i32,
+    /// The record's own `RG` value, which `SAMUtils.getCanonicalRecordName` prefixes the name with
+    /// to break a duplicate-score tie.
+    pub read_group_id: Option<Arc<str>>,
     /// The value of `BARCODE_TAG`, where the record carries one; with
     /// [`Options::read_barcodes`], a [`barcode_key`].
     pub barcode: Option<String>,
@@ -275,7 +278,11 @@ impl Record {
     }
 
     /// `SAMRecord.getUnclippedEnd`: the alignment end walked forward over the trailing clips.
+    /// An unmapped read's alignment end is `NO_ALIGNMENT_START` (0), whatever its position.
     pub fn unclipped_end(&self) -> i32 {
+        if self.unmapped() {
+            return self.span.trailing_clip;
+        }
         self.span.unclipped_end(self.alignment_start)
     }
 
@@ -355,6 +362,54 @@ pub fn duplicate_score_with(
         score = score.wrapping_add(i16::MIN / 2);
     }
     score
+}
+
+/// A record's `RG` value, for [`Record::read_group_id`]: the shared copy from `known` (the
+/// header's ids) where there is one, so a file of records holds one string per read group.
+pub fn read_group_id(
+    record: &htsjdk_bam::record::BamRecord,
+    known: &[Arc<str>],
+) -> Option<Arc<str>> {
+    match record.tags.get(htsjdk_bam::tag::Tag::new(b"RG")) {
+        Some(htsjdk_bam::tag::TagValue::Str(id)) => Some(
+            known
+                .iter()
+                .find(|k| ***k == **id)
+                .cloned()
+                .unwrap_or_else(|| Arc::from(id.as_str())),
+        ),
+        _ => None,
+    }
+}
+
+/// `SAMUtils.getCanonicalRecordName`: `RG:name`, or the name where there is no `RG`.
+pub fn canonical_name(record: &Record) -> impl Iterator<Item = u8> + '_ {
+    let rg = record.read_group_id.as_deref().map(str::as_bytes);
+    rg.into_iter()
+        .flat_map(|rg| rg.iter().chain(b":"))
+        .chain(record.name.as_bytes())
+        .copied()
+}
+
+/// `DuplicateScoringStrategy.compare(rec1, rec2, strategy, assumeMateCigar)`: paired first, the
+/// HIGHER score first, then `getCanonicalRecordName` (`RG:name`, or the name with no `RG`).
+pub fn duplicate_score_compare(
+    left: &Record,
+    right: &Record,
+    strategy: ScoringStrategy,
+    assume_mate_cigar: bool,
+) -> std::cmp::Ordering {
+    right
+        .paired()
+        .cmp(&left.paired())
+        .then_with(|| {
+            duplicate_score_with(right, strategy, assume_mate_cigar).cmp(&duplicate_score_with(
+                left,
+                strategy,
+                assume_mate_cigar,
+            ))
+        })
+        .then_with(|| canonical_name(left).cmp(canonical_name(right)))
 }
 
 /// `ReadEnds.getOrientationByte`, whose four values order a pair's two strands.
@@ -914,7 +969,14 @@ pub fn mark_sorted(records: &[Record], options: &Options, queryname: bool) -> Ma
         optical.push(o);
         duplicate_set.push(set);
     }
-    let mut marking = write(records, options, &duplicate, &optical, Some(&optical_pairs));
+    let mut marking = write(
+        Tally::default(),
+        records,
+        options,
+        &duplicate,
+        &optical,
+        Some(&optical_pairs),
+    );
     marking.all_sets = all_sets;
     marking.optical_sets = optical_sets;
     marking.non_optical_sets = non_optical_sets;
@@ -1907,19 +1969,50 @@ pub fn marking_from(
     optical: &[bool],
     optical_pairs: Option<&[(String, i64)]>,
 ) -> Marking {
-    write(records, options, duplicate, optical, optical_pairs)
+    write(
+        Tally::default(),
+        records,
+        options,
+        duplicate,
+        optical,
+        optical_pairs,
+    )
+}
+
+/// [`marking_from`] counted as `SimpleMarkDuplicatesWithMateCigar.doWork` counts, which its UMI
+/// subclass inherits: a secondary record is counted as one before it is looked at as unmapped,
+/// and the duplicate flag is counted on every primary record, an unmapped one included.
+pub fn simple_marking_from(
+    records: &[Record],
+    options: &Options,
+    duplicate: &[bool],
+    optical: &[bool],
+    optical_pairs: &[(String, i64)],
+) -> Marking {
+    let tally = Tally {
+        simple: true,
+        ..Tally::default()
+    };
+    write(
+        tally,
+        records,
+        options,
+        duplicate,
+        optical,
+        Some(optical_pairs),
+    )
 }
 
 /// `optical_pairs` is `MarkDuplicates`' own optical count per library, in pairs; without it the
 /// count is the records flagged optical, halved.
 fn write(
+    mut tally: Tally,
     records: &[Record],
     options: &Options,
     duplicate: &[bool],
     optical: &[bool],
     optical_pairs: Option<&[(String, i64)]>,
 ) -> Marking {
-    let mut tally = Tally::default();
     let mut duplicate_type: Vec<Option<String>> = Vec::with_capacity(records.len());
     let mut written = Vec::with_capacity(records.len());
     for (index, record) in records.iter().enumerate() {
@@ -1946,9 +2039,19 @@ fn write(
 pub struct Tally {
     /// One row per library, in the order the libraries were first seen.
     metrics: Vec<Metrics>,
+    /// See [`simple_marking_from`].
+    simple: bool,
 }
 
 impl Tally {
+    /// The tally [`simple_marking_from`] counts with.
+    pub fn simple() -> Tally {
+        Tally {
+            simple: true,
+            ..Tally::default()
+        }
+    }
+
     /// Counts `record`, and returns the `DT` tag it ends up with and whether it is written.
     pub fn add(
         &mut self,
@@ -1973,7 +2076,7 @@ impl Tally {
         };
         let row = &mut self.metrics[position];
         // `addReadToLibraryMetrics`, whose four cases are exclusive and in this order.
-        if record.unmapped() {
+        if record.unmapped() && !(self.simple && record.secondary_or_supplementary()) {
             row.unmapped_reads += 1;
         } else if record.secondary_or_supplementary() {
             row.secondary_or_supplementary += 1;
@@ -1983,7 +2086,8 @@ impl Tally {
             row.read_pairs_examined += 1;
         }
 
-        if duplicate && !record.secondary_or_supplementary() && !record.unmapped() {
+        if duplicate && !record.secondary_or_supplementary() && (self.simple || !record.unmapped())
+        {
             if !record.paired() || record.mate_unmapped() {
                 row.unpaired_read_duplicates += 1;
             } else {
@@ -2192,6 +2296,7 @@ mod tests {
             read_group: 0,
             barcode: None,
             existing_dt: None,
+            read_group_id: None,
             mate_span: None,
             mate_alignment_start: 0,
         }

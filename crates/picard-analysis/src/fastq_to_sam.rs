@@ -209,7 +209,10 @@ pub fn fastq_to_bam_full(
     opts: &FullOptions,
 ) -> Result<Vec<u8>, String> {
     let header = full_header(opts);
-    let mut records = fastq_records(fastq1, fastq2, opts)?.collect::<Result<Vec<_>, _>>()?;
+    let fastq1 = FastqSource::Text(fastq1.to_string());
+    let fastq2 = fastq2.map(|text| FastqSource::Text(text.to_string()));
+    let mut records =
+        fastq_records(&fastq1, fastq2.as_ref(), opts)?.collect::<Result<Vec<_>, _>>()?;
     if opts.sort_order == "queryname" {
         records.sort_by(query_name::compare);
     }
@@ -278,7 +281,7 @@ impl<'a> ReadAhead<'a> {
 }
 
 /// `QualityEncodingDetector.DEFAULT_MAX_RECORDS_TO_ITERATE`.
-const MAX_RECORDS_TO_ITERATE: usize = 10_000;
+pub const MAX_RECORDS_TO_ITERATE: usize = 10_000;
 
 /// `FastqToSam.determineQualityFormat`: the quality characters of the first 10000 records, the
 /// readers taken in turn, and `generateBestGuess(FASTQ, expected)` over them. A record the
@@ -376,34 +379,137 @@ pub fn read_fastq(path: &str) -> std::io::Result<String> {
     Ok(text)
 }
 
+/// The opened FASTQ, gunzipped when its name says so, as [`read_fastq`] reads it.
+fn open_fastq(path: &str) -> std::io::Result<Box<dyn std::io::BufRead>> {
+    let file = std::fs::File::open(path)?;
+    Ok(
+        if [".gz", ".gzip", ".bfq"].iter().any(|e| path.ends_with(e)) {
+            Box::new(std::io::BufReader::with_capacity(
+                1 << 20,
+                flate2::read::MultiGzDecoder::new(file),
+            ))
+        } else {
+            Box::new(std::io::BufReader::with_capacity(1 << 20, file))
+        },
+    )
+}
+
+/// Up to `lines` lines of `reader`, each with its line end, as one string; empty at the end.
+fn read_lines(reader: &mut dyn std::io::BufRead, lines: usize) -> std::io::Result<String> {
+    let mut text = String::new();
+    for _ in 0..lines {
+        if reader.read_line(&mut text)? == 0 {
+            break;
+        }
+    }
+    Ok(text)
+}
+
+/// The records of a FASTQ, read again each time they are asked for: from the text held whole, or
+/// from the file, four lines a record and a run of them at a time.
+///
+/// A run of whole records parses as the same records the whole text does, because every record
+/// is exactly four lines when blank lines are not skipped; when they are, the text is held whole.
+pub enum FastqSource {
+    Text(String),
+    File(String),
+}
+
+/// How many records of a [`FastqSource::File`] are held at once.
+const RUN: usize = 1 << 16;
+
+impl FastqSource {
+    /// The text of the first `records` four-line records and the line after, as [`read_fastq`]
+    /// would have begun it: enough for a [`ReadAhead`] to read `records` and know what follows.
+    pub fn head(&self, records: usize) -> std::io::Result<std::borrow::Cow<'_, str>> {
+        Ok(match self {
+            FastqSource::Text(text) => std::borrow::Cow::Borrowed(text),
+            FastqSource::File(path) => {
+                std::borrow::Cow::Owned(read_lines(&mut *open_fastq(path)?, 4 * records + 1)?)
+            }
+        })
+    }
+
+    /// The `FastqReader` records, in order, ending at the first it refuses.
+    fn records<'a>(
+        &'a self,
+        skip_blank_lines: bool,
+    ) -> Box<dyn Iterator<Item = Result<htsjdk_bam::fastq::FastqRecord, FastqError>> + 'a> {
+        use htsjdk_bam::fastq::FastqReader;
+        match self {
+            FastqSource::Text(text) => {
+                let mut reader = FastqReader::new(text, skip_blank_lines);
+                let mut refused = false;
+                Box::new(std::iter::from_fn(move || {
+                    let next = (!refused).then(|| reader.next_record().transpose())??;
+                    refused = next.is_err();
+                    Some(next)
+                }))
+            }
+            FastqSource::File(path) => {
+                // shortcut: an unreadable or non-UTF-8 run is refused as a FASTQ parse failure at
+                // that record, where reading the file whole refused it before any record.
+                let mut file = Some(open_fastq(path));
+                let mut run = std::collections::VecDeque::new();
+                Box::new(std::iter::from_fn(move || {
+                    if run.is_empty() {
+                        let reader = match file.take()? {
+                            Ok(reader) => reader,
+                            Err(e) => return Some(Err(FastqError(e.to_string()))),
+                        };
+                        let mut reader = reader;
+                        let text = match read_lines(&mut *reader, 4 * RUN) {
+                            Ok(text) => text,
+                            Err(e) => return Some(Err(FastqError(e.to_string()))),
+                        };
+                        let mut parser = FastqReader::new(&text, false);
+                        loop {
+                            match parser.next_record() {
+                                Ok(Some(record)) => run.push_back(Ok(record)),
+                                Ok(None) => break,
+                                Err(e) => {
+                                    run.push_back(Err(e));
+                                    break;
+                                }
+                            }
+                        }
+                        let refused = run.back().is_some_and(|r| r.is_err());
+                        if !run.is_empty() && !refused {
+                            file = Some(Ok(reader));
+                        }
+                    }
+                    run.pop_front()
+                }))
+            }
+        }
+    }
+}
+
 /// [`fastq_to_bam_full`]'s records in the order the FASTQs give them, built one at a time. Each
 /// file is parsed through first, so a parse failure anywhere outranks a record's, as reading them
 /// whole did.
 pub fn fastq_records<'a>(
-    fastq1: &'a str,
-    fastq2: Option<&'a str>,
+    fastq1: &'a FastqSource,
+    fastq2: Option<&'a FastqSource>,
     opts: &'a FullOptions,
 ) -> Result<impl Iterator<Item = Result<BamRecord, String>> + 'a, String> {
-    use htsjdk_bam::fastq::{get_sam_read_name_from_fastq_header, FastqReader};
+    use htsjdk_bam::fastq::get_sam_read_name_from_fastq_header;
 
-    let reader = move |text: &'a str| FastqReader::new(text, opts.allow_and_ignore_empty_lines);
-    let count = |text: &'a str| -> Result<usize, String> {
-        let mut reader = reader(text);
+    let skip = opts.allow_and_ignore_empty_lines;
+    let count = |source: &'a FastqSource| -> Result<usize, String> {
         let mut count = 0;
-        while reader
-            .next_record()
-            .map_err(|e| fastq_exception(&e, 1 + 4 * count))?
-            .is_some()
-        {
+        for record in source.records(skip) {
+            record.map_err(|e| fastq_exception(&e, 1 + 4 * count))?;
             count += 1;
         }
         Ok(count)
     };
     let count1 = count(fastq1)?;
     let count2 = fastq2.map(count).transpose()?;
-    let records = move |text: &'a str| {
-        let mut reader = reader(text);
-        std::iter::from_fn(move || reader.next_record().expect("parsed once already"))
+    let records = move |source: &'a FastqSource| {
+        source
+            .records(skip)
+            .map(|record| record.expect("parsed once already"))
     };
     let make = move |frec: &htsjdk_bam::fastq::FastqRecord,
                      name: String|
@@ -491,6 +597,34 @@ pub fn fastq_records<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A FASTQ read from its file a run at a time gives the records, and the refusal, the text
+    /// held whole gives, across the runs' seams.
+    #[test]
+    fn a_file_read_in_runs_is_the_text_read_whole() {
+        let dir = std::env::temp_dir().join(format!("fastq-runs-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut text: String = (0..2 * RUN + 3)
+            .map(|i| format!("@r{i}\nACGT\n+\nIIII\n"))
+            .collect();
+        for (name, tail) in [
+            ("clean.fq", ""),
+            ("broken.fq", "@bad\nACGT\n+\nIII\n@after\n"),
+        ] {
+            text.push_str(tail);
+            let path = dir.join(name);
+            std::fs::write(&path, &text).unwrap();
+            let file = FastqSource::File(path.display().to_string());
+            let whole = FastqSource::Text(text.clone());
+            let records = |source: &FastqSource| source.records(false).collect::<Vec<_>>();
+            assert!(records(&file) == records(&whole), "{name}");
+            assert_eq!(
+                file.head(3).unwrap(),
+                whole.head(3).unwrap()[..file.head(3).unwrap().len()]
+            );
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
 
     fn guess(qualities: &str, expected: Option<&str>) -> Result<&'static str, String> {
         let text = format!("@r\n{}\n+\n{qualities}\n", "A".repeat(qualities.len()));
