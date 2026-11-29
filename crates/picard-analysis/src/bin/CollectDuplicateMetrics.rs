@@ -43,7 +43,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    let (header, records) = picard_analysis::bam_stream::Input::open(&input)?.into_parts();
+    let (header, records) = picard_analysis::bam_stream::Input::open(&input)?
+        .keeping_tags(&[])
+        .into_parts();
 
     // `makeItSo` stops once `STOP_AFTER` records have been handed over, and asks the reference
     // walker for each one first, so the first `STOP_AFTER` records are the whole run.
