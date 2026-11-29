@@ -349,6 +349,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             read_group,
             barcode,
             existing_dt: string_tag(record, b"DT"),
+            read_group_id: picard_analysis::mark_duplicates::read_group_id(record),
             mate_span: None,
             mate_alignment_start: record.mate_alignment_start,
         };

@@ -211,6 +211,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }),
                 existing_dt: string_tag(record, b"DT"),
+                read_group_id: picard_analysis::mark_duplicates::read_group_id(record),
                 mate_span: match record.tags.get(Tag::new(b"MC")) {
                     Some(TagValue::Str(text)) => htsjdk_bam::text_parse::parse_cigar(text)
                         .ok()

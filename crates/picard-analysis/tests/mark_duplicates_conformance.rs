@@ -87,6 +87,7 @@ fn record(line: &str) -> Record {
         read_group: 0,
         barcode: tag("RX"),
         existing_dt: tag("DT"),
+        read_group_id: None,
         // `MarkDuplicates` does not read the mate's cigar; the two tools that do have their own
         // suite, and this fixture carries the tag only where they need it.
         mate_span: tag("MC").map(|text| Span::of(&parse_cigar(&text).expect("the mate cigar"))),
