@@ -44,6 +44,14 @@ fn max_hash_value(probability: f64) -> i32 {
     i32::MIN.wrapping_add(rounded as i32) // (int) cast truncates, the + wraps
 }
 
+/// `ConstantMemoryDownsamplingIterator`'s decision for one read name: its hash at or below the
+/// threshold `proportion` sets.
+pub fn keeps(proportion: f64, seed: i32) -> impl Fn(&str) -> bool {
+    let hasher = Murmur3::new(seed);
+    let max_hash = max_hash_value(proportion);
+    move |name| hasher.hash_unencoded_chars(name) <= max_hash
+}
+
 /// `DownsampleSam` with the `ConstantMemory` strategy, for SAM input and output.
 ///
 /// `probability` is `PROBABILITY` (0..=1); `seed` is `RANDOM_SEED` ([`DEFAULT_SEED`]).
@@ -242,12 +250,8 @@ pub fn keep_flags(
     seed: i32,
 ) -> Result<Vec<bool>, String> {
     let hashed = |p: f64| {
-        let hasher = Murmur3::new(seed);
-        let max_hash = max_hash_value(p);
-        names
-            .iter()
-            .map(|n| hasher.hash_unencoded_chars(n) <= max_hash)
-            .collect::<Vec<bool>>()
+        let keep = keeps(p, seed);
+        names.iter().map(|n| keep(n)).collect::<Vec<bool>>()
     };
     if strategy == Strategy::ConstantMemory {
         return Ok(hashed(proportion));
