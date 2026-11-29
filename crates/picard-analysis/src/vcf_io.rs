@@ -520,7 +520,91 @@ enum Sink {
         out: JavaBuffered,
         writer: Box<htsjdk_vcf::bcf2::writer::Bcf2Writer>,
         at: u64,
+        /// The INFO fields written as a list of integers: see [`refuse_null_in_integer_list`].
+        integer_lists: std::collections::HashSet<String>,
     },
+}
+
+/// The INFO ids `BCF2FieldWriterManager` gives a `GenericInts` encoder: Integer, not `Number=1`,
+/// by the first line of each id.
+fn integer_list_fields(header: &VcfHeader) -> std::collections::HashSet<String> {
+    use htsjdk_vcf::header::{Cardinality, LineType};
+    let index = htsjdk_vcf::bcf2::decode::FieldIndex::new(header);
+    header
+        .lines
+        .iter()
+        .filter_map(|line| match line {
+            HeaderLine::Compound { key, id, .. } if key == "INFO" => {
+                index.compound(header, "INFO", id)
+            }
+            _ => None,
+        })
+        .filter(|c| c.line_type == LineType::Integer && c.number != Cardinality::Fixed(1))
+        .map(|c| c.id.to_string())
+        .collect()
+}
+
+/// Picard 3.5.0 runs htsjdk 5.0.0, whose `BCF2FieldEncoder.GenericInts.getType` unboxes every
+/// element of an Integer INFO list (`for (final int value : values)`), and the VCF codec decodes a
+/// `.` among the values to null: `AC=1,.` throws this `NullPointerException` and the tool stops,
+/// its output cut before the record. htsjdk-rs writes the record since its #295, as htsjdk 6.0.0
+/// does (samtools/htsjdk #1828), so the refusal Picard 3.5.0 makes is made here, at the write.
+///
+/// What the encoder refuses before it reaches the list still comes first: a sites-only writer is
+/// asked for the attributes up to the list, and when it refuses, the caller's own encode gives
+/// that refusal.
+// shortcut: only a record read from VCF text is checked. A BCF input's MISSING inside a vector,
+// which 5.0.0's reader dropped and htsjdk-rs #295 keeps, is still written in its place; matching
+// that needs htsjdk-rs to read and write as 5.0.0 does.
+fn refuse_null_in_integer_list(
+    writer: &htsjdk_vcf::bcf2::writer::Bcf2Writer,
+    integer_lists: &std::collections::HashSet<String>,
+    variant: &VariantContext,
+) -> Result<(), WriteError> {
+    use htsjdk_vcf::bcf2::writer::{Bcf2Writer, Origin};
+    use htsjdk_vcf::variant::Value;
+    // The common record has no such list: nothing is decoded for it.
+    let dotted = |value: &Value| match value {
+        Value::Str(text) => text.contains(',') && text.split(',').any(|piece| piece == "."),
+        Value::List(items) => items.iter().any(|item| {
+            matches!(item, Value::Missing) || matches!(item, Value::Str(s) if s == ".")
+        }),
+        _ => false,
+    };
+    if !variant
+        .attributes
+        .iter()
+        .any(|(field, value)| integer_lists.contains(field) && dotted(value))
+    {
+        return Ok(());
+    }
+    // A record `fullyDecode` refuses is refused by the encode that follows, in its own words.
+    let Ok(decoded) = htsjdk_vcf::bcf2::decode::fully_decode(variant, writer.header()) else {
+        return Ok(());
+    };
+    let Some(list) = decoded.attributes.iter().position(|(field, value)| {
+        integer_lists.contains(field)
+            && matches!(value, Value::List(items) if items.contains(&Value::Missing))
+    }) else {
+        return Ok(());
+    };
+    let up_to_the_list = VariantContext {
+        attributes: decoded.attributes[..=list].to_vec(),
+        ..decoded
+    };
+    if Bcf2Writer::new(writer.header(), true)
+        .and_then(|mut sites_only| sites_only.encode(&up_to_the_list, Origin::Bcf2Codec))
+        .is_err()
+    {
+        return Ok(());
+    }
+    Err(WriteError::Exception(
+        htsjdk_vcf::bcf2::Bcf2Error::null_pointer(
+            "Cannot invoke \"java.lang.Integer.intValue()\" because the return value of \
+             \"java.util.Iterator.next()\" is null",
+        )
+        .to_string(),
+    ))
 }
 
 enum Index {
@@ -582,6 +666,7 @@ impl VcfWriter {
             }
             Sink::Bcf {
                 out,
+                integer_lists: integer_list_fields(writer.header()),
                 writer: Box::new(writer),
                 at: at as u64,
             }
@@ -690,11 +775,17 @@ impl VcfWriter {
                 self.encoders.encode(record, &mut self.line)?;
                 std::io::Write::write_all(bgzf, &latin1(&self.line))?;
             }
-            Sink::Bcf { out, writer, at } => {
+            Sink::Bcf {
+                out,
+                writer,
+                at,
+                integer_lists,
+            } => {
                 use htsjdk_vcf::bcf2::writer::Origin;
                 let origin = if record.fully_decoded {
                     Origin::Bcf2Codec
                 } else {
+                    refuse_null_in_integer_list(writer, integer_lists, &record.variant)?;
                     Origin::VcfCodec
                 };
                 let encoded = writer
