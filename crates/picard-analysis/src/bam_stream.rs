@@ -553,8 +553,9 @@ impl Batches {
 }
 
 /// Whether every block of the BAM at `path` passes the checks htsjdk's reader makes, read without
-/// inflating anything; `None` when the file cannot be read.
-fn structure_clean(path: &str) -> Option<bool> {
+/// inflating anything; `None` when the file cannot be read. `Some(false)` is a file that
+/// [`Input::open`] refuses.
+pub fn structure_clean(path: &str) -> Option<bool> {
     let file = File::open(path).ok()?;
     let metadata = file.metadata().ok()?;
     if !metadata.is_file() {
@@ -716,6 +717,17 @@ pub fn clean_header(path: &str) -> Option<SamHeader> {
     let mut blocks = inflater.inner.finish().ok()?;
     io::copy(&mut blocks, &mut io::sink()).ok()?;
     (!blocks.damaged && blocks.declared == inflated).then_some(header)
+}
+
+/// The header of a BAM, read from its first blocks alone, the way `SamReader.getFileHeader` reads
+/// it: a damaged or truncated block after the header changes nothing, as it changes nothing for
+/// htsjdk. `None` when the header itself does not read, for the caller's whole-file read to give
+/// the refusal it gave.
+pub fn header_only(path: &str) -> Option<SamHeader> {
+    let file = File::open(path).ok()?;
+    RecordStream::new(htsjdk_bgzf::BgzfReader::new(BufReader::new(file)))
+        .header()
+        .ok()
 }
 
 /// A BAM decoded in one pass, for a tool that can throw away what it made of the records: the
@@ -1155,6 +1167,31 @@ mod tests {
 
     fn block_end(file: &[u8], at: usize) -> usize {
         at + u16::from_le_bytes([file[at + 16], file[at + 17]]) as usize + 1
+    }
+
+    /// The header alone is read, so a damaged or truncated block after it changes nothing, and a
+    /// file whose header does not read is left to the caller.
+    #[test]
+    fn the_header_alone_reads_past_damage_after_it() {
+        let (plain, _) = plain_bam(20_000);
+        let file = bgzf(&plain);
+        let second = block_end(&file, 0);
+        let mut flipped = file.clone();
+        flipped[block_end(&file, second) + 40] ^= 0xff;
+        let truncated = file[..block_end(&file, second) + 40].to_vec();
+        let expected = BamReader::new(&plain).unwrap().header.text.clone();
+        let path = std::env::temp_dir().join(format!("header_only.{}.bam", std::process::id()));
+        let path_str = path.to_str().unwrap();
+        for case in [&file, &flipped, &truncated] {
+            std::fs::write(&path, case).unwrap();
+            assert_eq!(
+                header_only(path_str).map(|h| h.encode()),
+                Some(expected.encode())
+            );
+        }
+        std::fs::write(&path, &file[..20]).unwrap();
+        assert!(header_only(path_str).is_none());
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[test]
