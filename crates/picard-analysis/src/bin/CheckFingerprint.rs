@@ -19,7 +19,7 @@ use picard_analysis::fingerprint::{
 };
 use picard_analysis::metrics_cli::{refuse_validation, thrown, Args};
 use picard_analysis::theoretical_sensitivity::JavaRandom;
-use picard_analysis::vcf_io::VcfReader;
+use picard_analysis::vcf_io::{header_dictionary, is_same_sequence, Sequence, VcfReader};
 
 const TOOL: &str = "CheckFingerprint";
 
@@ -203,12 +203,45 @@ fn main() {
 
     let map = HaplotypeMap::load(&map_path).unwrap_or_else(|e| thrown(&e));
 
+    // `doWork` asserts the INPUT's dictionary against the GENOTYPES', then against the map's, each
+    // with `checkPrefixOnly`: over the shorter one, and not at all when either has none.
+    let mut sam = reads.then(|| picard_analysis::metrics_cli::open_input(&input).keeping_tags(&[]));
+    let input_dictionary = match &sam {
+        Some(opened) => Some(sam_dictionary(&opened.header)),
+        None => vcf_dictionary(&input),
+    };
+    let map_dictionary: Vec<Sequence> = map
+        .dictionary
+        .iter()
+        .map(|s| Sequence {
+            name: s.name.clone(),
+            length: s.length,
+            assembly: None,
+            md5: s.md5.clone(),
+        })
+        .collect();
+    for (theirs, name) in [
+        (vcf_dictionary(&genotypes), &genotypes),
+        (Some(map_dictionary), &map_path),
+    ] {
+        if let (Some(ours), Some(theirs)) = (&input_dictionary, theirs) {
+            let n = ours.len().min(theirs.len());
+            if n == 0
+                || !ours[..n]
+                    .iter()
+                    .zip(&theirs[..n])
+                    .all(|(a, b)| is_same_sequence(a, b))
+            {
+                thrown(&format!(
+                    "picard.PicardException: Dictionary in {input} does not match dictionary in {name}"
+                ));
+            }
+        }
+    }
+
     // `extractObservedSampleName`.
-    let mut sam = None;
-    let observed_sample: Option<String> = if reads {
-        let opened = picard_analysis::metrics_cli::open_input(&input).keeping_tags(&[]);
+    let observed_sample: Option<String> = if let Some(opened) = &sam {
         let header = opened.header.clone();
-        sam = Some(opened);
         let mut observed: Option<String> = None;
         for rg in &header.read_groups {
             let sample = rg.attributes.get("SM").map(str::to_string);
@@ -386,4 +419,28 @@ fn main() {
         eprintln!("ERROR\t{TOOL}\tNo non-zero results found. This is likely an error. Probable cause: EXPECTED_SAMPLE (if provided) or the sample name from INPUT (if EXPECTED_SAMPLE isn't provided)isn't a sample in GENOTYPES file.");
         std::process::exit(no_valid_code);
     }
+}
+
+/// `SAMSequenceDictionaryExtractor.extractDictionary` of a SAM/BAM/CRAM: its `@SQ` lines.
+fn sam_dictionary(header: &htsjdk_bam::header::SamHeader) -> Vec<Sequence> {
+    header
+        .sequences
+        .iter()
+        .map(|s| Sequence {
+            name: s.name.clone(),
+            length: i64::from(s.length),
+            assembly: None,
+            md5: s.attributes.get("M5").map(str::to_string),
+        })
+        .collect()
+}
+
+/// `SAMSequenceDictionaryExtractor.extractDictionary` of a VCF: its contig lines, if any.
+fn vcf_dictionary(path: &str) -> Option<Vec<Sequence>> {
+    header_dictionary(
+        &VcfReader::open(path)
+            .unwrap_or_else(|e| thrown(&e))
+            .file
+            .header,
+    )
 }
