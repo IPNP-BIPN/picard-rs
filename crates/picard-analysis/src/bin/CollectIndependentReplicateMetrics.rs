@@ -431,7 +431,15 @@ fn main() {
             Some(magic == [0x1f, 0x8b])
         })
         .unwrap_or(false);
-    let (header, records) = open_input(&input).into_parts();
+    // Only the tags read below are decoded on the records held: RG, MC and the two barcode tags.
+    let keep: Vec<&'static [u8; 2]> = ["RG", "MC", barcode_tag.as_str(), barcode_bq.as_str()]
+        .iter()
+        .filter_map(|name| <[u8; 2]>::try_from(name.as_bytes()).ok())
+        .map(|tag| &*Box::leak(Box::new(tag)))
+        .collect();
+    let (header, records) = open_input(&input)
+        .keeping_tags(Vec::leak(keep))
+        .into_parts();
     if !has_index(&input, raw_is_bam) {
         thrown("picard.PicardException: INPUT file must have an index.");
     }
@@ -521,28 +529,26 @@ fn main() {
             .keys()
             .map(|q| (q.reference, i64::from(q.start), i64::from(q.end))),
     );
-    let kept: Vec<BamRecord> = records
-        .filter(|r| {
-            if r.reference_index < 0 {
-                return false;
-            }
-            let end = if r.flags & UNMAPPED != 0 {
-                r.alignment_start
-            } else {
-                r.alignment_end()
-            };
-            spans.overlaps(
-                &r.reference_index,
-                i64::from(r.alignment_start),
-                i64::from(end),
-            )
-        })
-        .filter(|r| r.flags & UNMAPPED == 0)
-        .filter(|r| r.flags & (SECONDARY | SUPPLEMENTARY) == 0)
-        .filter(|r| i32::from(r.mapping_quality) >= minimum_mq)
-        // `CountingPairedFilter`: unpaired, or paired with an unmapped mate.
-        .filter(|r| !filter_unpaired || (r.flags & PAIRED != 0 && r.flags & MATE_UNMAPPED == 0))
-        .collect();
+    let wanted = |r: &BamRecord| {
+        if r.reference_index < 0 {
+            return false;
+        }
+        let end = if r.flags & UNMAPPED != 0 {
+            r.alignment_start
+        } else {
+            r.alignment_end()
+        };
+        spans.overlaps(
+            &r.reference_index,
+            i64::from(r.alignment_start),
+            i64::from(end),
+        ) && r.flags & UNMAPPED == 0
+            && r.flags & (SECONDARY | SUPPLEMENTARY) == 0
+            && i32::from(r.mapping_quality) >= minimum_mq
+            // `CountingPairedFilter`: unpaired, or paired with an unmapped mate.
+            && (!filter_unpaired || (r.flags & PAIRED != 0 && r.flags & MATE_UNMAPPED == 0))
+    };
+    let kept: Vec<BamRecord> = records.filter(|r| wanted(r)).collect();
     let set_records: Vec<SetRecord> = kept
         .iter()
         .map(|record| {
@@ -603,9 +609,15 @@ fn main() {
                 && r.flags & (UNMAPPED | MATE_UNMAPPED) == 0
                 && r.tags.get(Tag::new(b"MC")).is_none()
         }) {
+            // The record as SAM, every tag included: read again whole, as the held one is not.
+            let whole = open_input(&input)
+                .into_iter()
+                .filter(|r| wanted(r))
+                .nth(at)
+                .expect("the same records");
             thrown(&format!(
                 "htsjdk.samtools.SAMException: Mate CIGAR (Tag MC) not found: {}",
-                picard_analysis::view_sam::sam_string(&header, &kept[at])
+                picard_analysis::view_sam::sam_string(&header, &whole)
             ));
         }
     }
