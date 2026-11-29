@@ -25,7 +25,7 @@ use htsjdk_bgzf::vfp::make_file_pointer;
 use htsjdk_bgzf::{BgzfWriter, DEFAULT_UNCOMPRESSED_BLOCK_SIZE};
 use rayon::prelude::*;
 
-use super::{SortOrder, MAX_OPEN_RUNS};
+use super::{carry, SortOrder};
 
 const READ_PAIRED: u16 = 0x1;
 const READ_UNMAPPED: u16 = 0x4;
@@ -240,7 +240,8 @@ pub struct SortingCollection {
     /// [`EncodedBatch`] added.
     arenas: Vec<Vec<u8>>,
     entries: Vec<Entry>,
-    runs: Vec<File>,
+    /// The runs on disk, in input order, each with how many merges it has been through.
+    runs: Vec<(u32, File)>,
     /// The last batch spilled, still being written on its own thread while the next one fills.
     writing: Option<std::thread::JoinHandle<io::Result<File>>>,
 }
@@ -332,22 +333,22 @@ impl SortingCollection {
             }
             run.finish()
         }));
-        if self.runs.len() + 1 == MAX_OPEN_RUNS {
-            self.wait_for_run()?;
-            let runs = std::mem::take(&mut self.runs).into_iter().map(Run::file);
-            let mut merged = Merge::new(self.compare, self.parallel, runs.collect())?;
-            let mut run = RunWriter::create(&self.tmp_dir)?;
+        // The run just written joined the runs at the top of this spill.
+        let (compare, parallel, tmp_dir) = (self.compare, self.parallel, &self.tmp_dir);
+        carry(&mut self.runs, |runs| {
+            let mut merged =
+                Merge::new(compare, parallel, runs.into_iter().map(Run::file).collect())?;
+            let mut run = RunWriter::create(tmp_dir)?;
             merged.for_each(|record| run.push(record))?;
-            self.runs.push(run.finish()?);
-        }
-        Ok(())
+            run.finish()
+        })
     }
 
     /// Adds the run being written to the runs, once it is written.
     fn wait_for_run(&mut self) -> io::Result<()> {
         if let Some(writing) = self.writing.take() {
             let run = writing.join().expect("the run writer does not panic")?;
-            self.runs.push(run);
+            self.runs.push((0, run));
         }
         Ok(())
     }
@@ -368,7 +369,11 @@ impl SortingCollection {
         // The last batch is merged from RAM, as the run it would have been spilled to: the last.
         self.sort();
         self.wait_for_run()?;
-        let mut runs: Vec<Run> = self.runs.into_iter().map(Run::file).collect();
+        let mut runs: Vec<Run> = self
+            .runs
+            .into_iter()
+            .map(|(_, file)| Run::file(file))
+            .collect();
         if !self.entries.is_empty() {
             runs.push(Run::Ram {
                 arenas: self.arenas,
@@ -719,6 +724,8 @@ pub fn read_in_parallel(
 pub struct EncodedBamWriter<W: Write> {
     bgzf: BgzfWriter<Logged<W>>,
     reference_lengths: Vec<i32>,
+    /// For the record a refused index entry names.
+    reference_names: Vec<String>,
     indexer: Option<BamIndexer>,
     /// Where each block reached the file, read off the stream under the writer.
     addresses: Rc<RefCell<Addresses>>,
@@ -735,7 +742,6 @@ struct Pending {
     reference: i32,
     alignment_start: i32,
     end: i32,
-    index_bin: i32,
     unmapped: bool,
     from: u64,
     to: u64,
@@ -759,6 +765,7 @@ impl<W: Write> EncodedBamWriter<W> {
             bgzf,
             indexer: index.then(|| BamIndexer::new(reference_lengths.clone())),
             reference_lengths,
+            reference_names: header.sequences.iter().map(|s| s.name.clone()).collect(),
             addresses,
             written: text.len() as u64,
             pending: VecDeque::new(),
@@ -774,21 +781,30 @@ impl<W: Write> EncodedBamWriter<W> {
         if self.indexer.is_none() {
             return Ok(());
         }
+        let (reference, alignment_start) = (record.reference_index(), record.alignment_start());
+        // `BamIndexer::process` refuses only a bin past `BIN_GENOMIC_SPAN`; it is asked here, as
+        // the record is written, because the entry itself waits for its blocks.
+        if alignment_start != bin::NO_ALIGNMENT_START
+            && bin::compute_indexing_bin(alignment_start, record.end).is_err()
+        {
+            // `BAMFileWriter.writeAlignment`: the record is in the stream, the indexer is dropped.
+            self.indexer = None;
+            self.pending.clear();
+            let line = BamRecord::decode(record.bytes)
+                .ok()
+                .flatten()
+                .map(|(r, _)| htsjdk_bam::text::sam_string(&r, &self.reference_names))
+                .unwrap_or_default();
+            return Err(io::Error::other(format!(
+                "Exception when processing alignment for BAM index {line}"
+            )));
+        }
         // `file_pointer` before and after the record would wait for every block in flight, so
         // the chunk is kept as inflated positions until the blocks they fall in are written.
-        let (reference, alignment_start) = (record.reference_index(), record.alignment_start());
-        let index_bin = if bin_zero(&self.reference_lengths, reference)
-            || alignment_start == bin::NO_ALIGNMENT_START
-        {
-            0
-        } else {
-            bin::compute_indexing_bin(alignment_start, record.end).unwrap_or(0)
-        };
         self.pending.push_back(Pending {
             reference,
             alignment_start,
             end: record.end,
-            index_bin,
             unmapped: record.has(READ_UNMAPPED),
             from,
             to: self.written,
@@ -809,14 +825,15 @@ impl<W: Write> EncodedBamWriter<W> {
             else {
                 break;
             };
-            indexer.process(
-                next.reference,
-                next.alignment_start,
-                next.end,
-                next.index_bin,
-                next.unmapped,
-                Chunk { start, end },
-            );
+            indexer
+                .process(
+                    next.reference,
+                    next.alignment_start,
+                    next.end,
+                    next.unmapped,
+                    Chunk { start, end },
+                )
+                .expect("its bin was checked as the record was written");
             self.pending.pop_front();
         }
         addresses.forget_before(self.pending.front().map_or(self.written, |p| p.from));
@@ -955,7 +972,7 @@ pub fn bin_zero(reference_lengths: &[i32], reference_index: i32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sort_sam::DEFAULT_MAX_RECORDS_IN_RAM;
+    use crate::sort_sam::{DEFAULT_MAX_RECORDS_IN_RAM, MAX_OPEN_RUNS};
     use htsjdk_bam::sam_file::read_sam;
 
     /// Sorts through a collection holding `max` records at most.
@@ -1112,13 +1129,31 @@ mod tests {
                 "{name}\t{flag}\t{rname}\t{pos}\t{mq}\t{cigar}\t{mref}\t{mpos}\t{tlen}\tACGT\tIIII\tXI:i:{i}{hi}\n"
             ));
         }
+        // Every pair, rather than one sorted result: the queryname comparator is not transitive
+        // over these flags (a record flagged both first and second of pair is less and greater
+        // than its mate), and what a sort makes of that depends on the size of what it moves.
+        let (_, records) = read_sam(&sam).unwrap();
         for order in [SortOrder::Coordinate, SortOrder::Queryname] {
-            let whole = sorted_names(&sam, order, DEFAULT_MAX_RECORDS_IN_RAM).0;
-            assert_eq!(whole, sorted_decoded(&sam, order), "{order:?}");
+            let mut sorting =
+                SortingCollection::new(order, DEFAULT_MAX_RECORDS_IN_RAM, std::env::temp_dir());
+            for record in &records {
+                sorting.add(record, false).unwrap();
+            }
+            let encoded: Vec<Encoded> = sorting
+                .entries
+                .iter()
+                .map(|e| view(&sorting.arenas, e))
+                .collect();
+            for (a, ea) in records.iter().zip(&encoded) {
+                for (b, eb) in records.iter().zip(&encoded) {
+                    let want = order.comparator()(a, b);
+                    assert_eq!(order.encoded_comparator()(ea, eb), want, "{order:?}");
+                }
+            }
         }
-        // The queryname comparator is not transitive over these flags (a record flagged both first
-        // and second of pair is less and greater than its mate), so merged runs order as the merge
-        // decides; the coordinate one is a total preorder, and spilling changes nothing.
+        // The coordinate one is a total preorder, so merged runs order as one sort does.
+        let whole = sorted_names(&sam, SortOrder::Coordinate, DEFAULT_MAX_RECORDS_IN_RAM).0;
+        assert_eq!(whole, sorted_decoded(&sam, SortOrder::Coordinate));
         let spilled = sorted_names(&sam, SortOrder::Coordinate, 13).0;
         assert_eq!(spilled, sorted_decoded(&sam, SortOrder::Coordinate));
     }
@@ -1226,6 +1261,27 @@ mod tests {
         }
         let (spilled, _) = sorted_names(&sam, SortOrder::Coordinate, 1);
         assert_eq!(spilled, sorted_decoded(&sam, SortOrder::Coordinate));
+    }
+
+    #[test]
+    fn a_read_past_the_bai_span_drops_the_index_as_bam_file_writer_does() {
+        // Past 2^29 a BAI has no bin: `BAMFileWriter.writeAlignment` writes the record, drops the
+        // indexer and throws, naming the record.
+        let sam = "@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:chr1\tLN:1000000000\n\
+                   r0\t0\tchr1\t600000000\t60\t4M\t*\t0\t0\tACGT\tIIII\n";
+        let (header, records) = read_sam(sam).unwrap();
+        let mut writer = EncodedBamWriter::new(Vec::new(), &header, true).unwrap();
+        match writer.write_record(&records[0]) {
+            Err(WriteError::Io(e)) => assert!(
+                e.to_string().starts_with(
+                    "Exception when processing alignment for BAM index r0\t0\tchr1\t600000000"
+                ),
+                "{e}"
+            ),
+            other => panic!("{other:?}"),
+        }
+        let (_, index) = writer.finish().unwrap();
+        assert!(index.is_none());
     }
 
     #[test]

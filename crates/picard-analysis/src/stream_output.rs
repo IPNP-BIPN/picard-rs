@@ -9,7 +9,7 @@ use std::fs::File;
 use std::io::{self, BufWriter, Write};
 use std::sync::Mutex;
 
-use htsjdk_bam::build_index::build_bam_index;
+use crate::build_bam_index::build_bam_index_from;
 use htsjdk_bam::header::SamHeader;
 use htsjdk_bam::record::BamRecord;
 use htsjdk_bam::writer::BamWriter;
@@ -207,24 +207,18 @@ impl Checker {
 }
 
 impl Output {
-    /// Opens `path` for `header`. `opened_first` says whether the tool's whole-file writer had
-    /// already created the file when a record failed, so a failure leaves it empty, not absent.
+    /// Opens `path` for `header`, as `SAMFileWriterFactory.makeWriter` picks the format: `.sam`
+    /// is SAM text, `.cram` CRAM, any other name BAM. `opened_first` says whether the tool's
+    /// whole-file writer had already created the file when a record failed, so a failure leaves
+    /// it empty, not absent.
     pub fn create(path: &str, header: &SamHeader, opened_first: bool) -> io::Result<Output> {
-        Output::open(path, header, opened_first, path.ends_with(".sam"))
-    }
-
-    /// [`Self::create`] for a tool that writes a BAM whatever the name, a CRAM name aside.
-    pub fn bam(path: &str, header: &SamHeader, opened_first: bool) -> io::Result<Output> {
-        Output::open(path, header, opened_first, false)
-    }
-
-    fn open(path: &str, header: &SamHeader, opened_first: bool, sam: bool) -> io::Result<Output> {
+        let sam = path.ends_with(".sam");
         let coordinate = header.attributes.get("SO") == Some("coordinate");
         let sink = if crate::cram_output::is_cram(path) {
             Sink::Cram(crate::cram_output::CramFile::create(path, header)?)
         } else if sam {
             let mut out = BufWriter::new(File::create(path)?);
-            let text = header.encode();
+            let text = header.encode_replacing_version();
             out.write_all(text.as_bytes())?;
             Sink::Sam(out, header.clone(), text.len())
         } else {
@@ -342,8 +336,7 @@ impl Output {
             }
             Sink::Bam(writer) => {
                 writer.finish()?.flush()?;
-                let finished = std::fs::read(&self.path)?;
-                std::fs::write(&self.path, java_writer::bam_on_disk(&finished))
+                java_writer::cut_bam_on_disk(&self.path)
             }
             Sink::IndexedBam(writer) => {
                 writer.finish()?.0.flush()?;
@@ -385,9 +378,10 @@ impl Output {
             Sink::Bam(writer) => {
                 writer.finish()?.flush()?;
                 if index_bam {
-                    // A tool that indexes a BAM whose header is not coordinate: read back.
-                    let bam = std::fs::read(&self.path)?;
-                    let index = build_bam_index(&bam).map_err(|e| format!("{e:?}"))?;
+                    // A tool that indexes a BAM whose header is not coordinate: read back, a
+                    // block at a time.
+                    let bam = io::BufReader::with_capacity(1 << 20, File::open(&self.path)?);
+                    let index = build_bam_index_from(bam).map_err(|e| format!("{e:?}"))?;
                     std::fs::write(index_path(&self.path), index)?;
                 }
             }
@@ -463,6 +457,24 @@ mod tests {
         let mut out = Output::create(&path, &header, false).unwrap();
         out.write(&records[0]).unwrap();
         out.abandon_unclosed().unwrap();
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), header.encode());
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            header.encode_replacing_version()
+        );
+    }
+
+    /// `SAMTextWriter` encodes the header with `keepExistingVersionNumber = false`: a `VN:1.0`
+    /// input comes out as `VN:1.6`, as CleanSamTest's outputs do.
+    #[test]
+    fn a_sam_gets_the_current_version() {
+        let (header, _) = read_sam(&SAM.replace("VN:1.6", "VN:1.0")).unwrap();
+        let path = scratch("version.sam");
+        Output::create(&path, &header, false)
+            .unwrap()
+            .finish(false, false)
+            .unwrap();
+        assert!(std::fs::read_to_string(&path)
+            .unwrap()
+            .starts_with("@HD\tVN:1.6\tSO:coordinate\n"));
     }
 }
