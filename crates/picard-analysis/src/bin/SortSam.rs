@@ -132,6 +132,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
 
+    if picard_analysis::cram_output::is_cram(&output) {
+        // Before the sort, not after it: the BAM the CRAM is written from is about the input's size.
+        let length = std::fs::metadata(&input)?.len();
+        let per_byte = picard_analysis::cram_output::PER_BAM_BYTE_OUT;
+        picard_analysis::cram_output::refuse_past_the_cram_limit("INPUT", length, per_byte);
+    }
     let mut head = Vec::new();
     std::fs::File::open(&input)?
         .take(4)
@@ -179,10 +185,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     if picard_analysis::cram_output::is_cram(&output) {
-        let mut writer = EncodedBamWriter::new(Vec::new(), &header, false)?;
+        let buffer = picard_analysis::cram_output::CramBuffer::default();
+        let mut writer = EncodedBamWriter::new(buffer, &header, false)?;
         sorting.for_each_sorted(|encoded| write(&mut writer, encoded))?;
         let (bam, _) = writer.finish()?;
-        picard_analysis::cram_output::write_from_bam(&output, &bam, create_index)?;
+        picard_analysis::cram_output::write_from_bam(&output, &bam.0, create_index)?;
         return Ok(());
     }
 
@@ -220,16 +227,23 @@ fn read_serially(
         SamHeader,
         Box<dyn Iterator<Item = Result<BamRecord, String>>>,
     ) = if picard_analysis::cram_input::is_cram(head) {
-        // shortcut: a CRAM is decoded whole, then validated as the BAM it decodes to.
-        let raw = picard_analysis::cram_input::uncram(std::fs::read(input)?);
-        let plain = picard_analysis::bgzf::decompress_owned(raw).map_err(|e| format!("{e:?}"))?;
-        let reader =
-            picard_analysis::record_validation::reader(&plain).map_err(|e| format!("{e:?}"))?;
-        let header = reader.header.text.clone();
-        let records = reader
-            .map(|r| r.map_err(|e| format!("{e:?}")))
-            .collect::<Vec<_>>();
-        (header, Box::new(records.into_iter()))
+        // A CRAM is decoded a container at a time and validated as the BAM it decodes to, whose
+        // binary dictionary is the header's.
+        let (header, cram) = picard_analysis::cram_input::stream(std::fs::read(input)?);
+        let dictionary: Vec<(String, i32)> = header
+            .sequences
+            .iter()
+            .map(|s| (s.name.clone(), s.length))
+            .collect();
+        let mut validator =
+            picard_analysis::record_validation::Validator::new(&header, &dictionary);
+        let records = cram.map(move |record| {
+            if let Err(message) = validator.check(&record) {
+                picard_analysis::metrics_cli::thrown(&message);
+            }
+            Ok(record)
+        });
+        (header, Box::new(records))
     } else if head.starts_with(&[0x1f, 0x8b]) {
         // A clean BAM streams through the shared reader, inflating on every core. Its first pass
         // lets a BGZF error outrank a record that fails validation earlier, which this stream does
