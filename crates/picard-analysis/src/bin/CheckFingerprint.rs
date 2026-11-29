@@ -206,7 +206,7 @@ fn main() {
     // `extractObservedSampleName`.
     let mut sam = None;
     let observed_sample: Option<String> = if reads {
-        let opened = picard_analysis::metrics_cli::open_input(&input);
+        let opened = picard_analysis::metrics_cli::open_input(&input).keeping_tags(&[]);
         let header = opened.header.clone();
         sam = Some(opened);
         let mut observed: Option<String> = None;
