@@ -143,6 +143,10 @@ struct Base {
 
 const NO_READ_GROUP: u16 = u16::MAX;
 
+/// Loci per pileup entry: one map entry per base was most of the walk.
+const CHUNK: usize = 64;
+type Chunk = Box<[Vec<Base>; CHUNK]>;
+
 fn main() {
     picard_analysis::argument_check::check("CollectOxoGMetrics");
     picard_analysis::output::install();
@@ -284,9 +288,28 @@ fn main() {
     let insert_filter = minimum_insert > 0 || maximum_insert > 0;
     assert!(header.read_groups.len() < usize::from(NO_READ_GROUP));
     // One locus, counted into `calculators`: whether it was a site.
+    // Each context's place in `calculators`, and the calculator of each read group's library in
+    // every list (lists share the library order), so a pile is not matched by String per read.
+    let context_index: foldhash::HashMap<Vec<u8>, usize> = calculators
+        .iter()
+        .enumerate()
+        .map(|(i, (context, _))| (context.as_bytes().to_vec(), i))
+        .collect();
+    let group_library: Vec<Option<usize>> = header
+        .read_groups
+        .iter()
+        .map(|group| {
+            let library = library_of(Some(group));
+            calculators
+                .first()
+                .and_then(|(_, list)| list.iter().position(|c| c.library == library))
+        })
+        .collect();
     let count = |calculators: &mut Vec<(String, Vec<Calculator>)>,
                  (sequence, position): (i32, i32),
-                 pile: &[Base]|
+                 pile: &[Base],
+                 context: &mut Vec<u8>,
+                 counts: &mut Vec<[i64; 4]>|
      -> bool {
         if let Some(m) = &mask {
             if !m.get(sequence, position) {
@@ -309,58 +332,80 @@ fn main() {
         if base != b'C' && base != b'G' {
             return false;
         }
-        let window: Vec<u8> = bases[index - context_size..=index + context_size]
-            .iter()
-            .map(|b| b.to_ascii_uppercase())
-            .collect();
-        let context = if base == b'C' {
-            window
+        let window = &bases[index - context_size..=index + context_size];
+        if base == b'C' {
+            context.clear();
+            context.extend(window.iter().map(|b| b.to_ascii_uppercase()));
         } else {
-            reverse_complement(&window)
+            *context = reverse_complement(window);
+        }
+        // A window that is not ASCII is looked up as the String it decodes to.
+        let found = if context.is_ascii() {
+            context_index.get(context.as_slice())
+        } else {
+            context_index.get(String::from_utf8_lossy(&context[..]).as_bytes())
         };
-        let context = String::from_utf8_lossy(&context).to_string();
-        let Some((_, list)) = calculators.iter_mut().find(|(c, _)| *c == context) else {
+        let Some(&found) = found else {
             return false;
         };
-        for calculator in list.iter_mut() {
-            // computeAlleleFraction.
-            let mut counts = [0i64; 4]; // controlA, oxidatedA, controlC, oxidatedC
-            let alternate = if base == b'C' { b'A' } else { b'T' };
-            for read in pile {
-                let quality = read.quality.expect("a quality for every aligned base");
-                if i64::from(quality as i8) < minimum_quality {
-                    continue;
+        let list = &mut calculators[found].1;
+        if list.is_empty() {
+            return true;
+        }
+        // computeAlleleFraction, every library's calculator in one pass over the pile:
+        // controlA, oxidatedA, controlC, oxidatedC by library.
+        counts.clear();
+        counts.resize(list.len(), [0i64; 4]);
+        let alternate = if base == b'C' { b'A' } else { b'T' };
+        // A missing base the Java only meets in a later library's pass.
+        let mut missing_base = false;
+        for read in pile {
+            let quality = read.quality.expect("a quality for every aligned base");
+            if i64::from(quality as i8) < minimum_quality {
+                continue;
+            }
+            let library = match group_library.get(usize::from(read.read_group)) {
+                Some(&library) => library,
+                None => {
+                    library_of(None);
+                    unreachable!()
                 }
-                if calculator.library
-                    != library_of(header.read_groups.get(usize::from(read.read_group)))
-                {
-                    continue;
+            };
+            let Some(library) = library else { continue };
+            let Some(read_base) = read.read_base else {
+                if library == 0 {
+                    panic!("a base for every aligned base");
                 }
-                let read_base = read.read_base.expect("a base for every aligned base");
-                let as_read = if read.flags & REVERSE != 0 {
-                    htsjdk_bam::sequence::complement(read_base)
-                } else {
-                    read_base
-                };
-                let end = if read.flags & PAIRED != 0 && read.flags & SECOND != 0 {
-                    2
-                } else {
-                    1
-                };
-                if read_base == base {
-                    match (as_read, end) {
-                        (b'G', 1) | (b'C', 2) => counts[3] += 1,
-                        (b'G', 2) | (b'C', 1) => counts[2] += 1,
-                        _ => {}
-                    }
-                } else if read_base == alternate {
-                    match (as_read, end) {
-                        (b'T', 1) | (b'A', 2) => counts[1] += 1,
-                        (b'T', 2) | (b'A', 1) => counts[0] += 1,
-                        _ => {}
-                    }
+                missing_base = true;
+                continue;
+            };
+            let as_read = if read.flags & REVERSE != 0 {
+                htsjdk_bam::sequence::complement(read_base)
+            } else {
+                read_base
+            };
+            let end = if read.flags & PAIRED != 0 && read.flags & SECOND != 0 {
+                2
+            } else {
+                1
+            };
+            let counts = &mut counts[library];
+            if read_base == base {
+                match (as_read, end) {
+                    (b'G', 1) | (b'C', 2) => counts[3] += 1,
+                    (b'G', 2) | (b'C', 1) => counts[2] += 1,
+                    _ => {}
+                }
+            } else if read_base == alternate {
+                match (as_read, end) {
+                    (b'T', 1) | (b'A', 2) => counts[1] += 1,
+                    (b'T', 2) | (b'A', 1) => counts[0] += 1,
+                    _ => {}
                 }
             }
+        }
+        assert!(!missing_base, "a base for every aligned base");
+        for (calculator, counts) in list.iter_mut().zip(counts.iter()) {
             if counts.iter().sum::<i64>() > 0 {
                 calculator.sites += 1;
                 let c = &mut calculator.counts;
@@ -384,23 +429,37 @@ fn main() {
     let walk = |records: picard_analysis::bam_stream::Records, as_read: bool| {
         let mut calculators = calculators.clone();
         let mut sites = 0i64;
-        let mut pileups: BTreeMap<(i32, i32), Vec<Base>> = BTreeMap::new();
+        // The piles by (sequence, position / CHUNK), a chunk of loci per entry.
+        let mut pileups: BTreeMap<(i32, i32), Chunk> = BTreeMap::new();
+        let (mut context, mut counts) = (Vec::new(), Vec::new());
         // Counts the loci before `until`; whether STOP_AFTER was reached.
-        let flush = |pileups: &mut BTreeMap<(i32, i32), Vec<Base>>,
-                     calculators: &mut Vec<(String, Vec<Calculator>)>,
-                     sites: &mut i64,
-                     until: (i32, i32)| {
-            while let Some(entry) = pileups.first_entry() {
-                if *entry.key() >= until {
+        let mut flush = |pileups: &mut BTreeMap<(i32, i32), Chunk>,
+                         calculators: &mut Vec<(String, Vec<Calculator>)>,
+                         sites: &mut i64,
+                         until: (i32, i32)| {
+            while let Some(mut entry) = pileups.first_entry() {
+                let (sequence, chunk) = *entry.key();
+                let first = chunk * CHUNK as i32;
+                if (sequence, first) >= until {
                     break;
                 }
-                let (locus, pile) = entry.remove_entry();
-                if count(calculators, locus, &pile) {
-                    *sites += 1;
-                    if *sites >= stop_after {
-                        return true;
+                for (i, pile) in entry.get_mut().iter_mut().enumerate() {
+                    let locus = (sequence, first + i as i32);
+                    if locus >= until {
+                        return false;
+                    }
+                    if pile.is_empty() {
+                        continue;
+                    }
+                    let pile = std::mem::take(pile);
+                    if count(calculators, locus, &pile, &mut context, &mut counts) {
+                        *sites += 1;
+                        if *sites >= stop_after {
+                            return true;
+                        }
                     }
                 }
+                entry.remove();
             }
             false
         };
@@ -463,9 +522,11 @@ fn main() {
                                 Some(original) => original.get(offset).copied(),
                                 None => Some(quality),
                             });
+                    let position = block.reference_start + i;
                     pileups
-                        .entry((record.reference_index, block.reference_start + i))
-                        .or_default()
+                        .entry((record.reference_index, position.div_euclid(CHUNK as i32)))
+                        .or_insert_with(|| Box::new(std::array::from_fn(|_| Vec::new())))
+                        [position.rem_euclid(CHUNK as i32) as usize]
                         .push(Base {
                             quality,
                             read_base: record.read_bases.get(offset).copied(),
