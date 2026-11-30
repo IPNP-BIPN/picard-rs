@@ -60,6 +60,9 @@ jobs:
           # Pinned; must match rust-toolchain.toml. 1.99 and 1.100 miscompile release builds.
           toolchain: "1.98.0"
           targets: ${{ matrix.target }}
+          # The components rust-toolchain.toml lists; installed later by rustup, rustfmt clashed
+          # with the runner's own bin/cargo-fmt (run 46341987744).
+          components: rustfmt, clippy
 
       # isal-sys builds ISA-L with autotools: nasm for its x86-64 assembly (the v0.2.0 run failed
       # without it), and on macOS a current LLVM, whose assembler accepts ISA-L's ARM `movk ... lsl`
