@@ -1,8 +1,10 @@
 //! The `NAME=value` words a tool reads, under the rules Picard's legacy parser applies to them.
 //!
 //! A command line written `NAME=value` goes through Barclay's `LegacyCommandLineArgumentParser`,
-//! which builds each value with the option type's `String` constructor. These helpers are the
-//! ones every binary shares, so one rule holds for every tool.
+//! which builds each value with the option type's `String` constructor. One written in Picard's
+//! new syntax, `--INPUT x` or `-I x`, goes through Barclay's own parser; [`raw`] rewrites its words
+//! as `NAME=value`, so both syntaxes reach a tool as the same words. These helpers are the ones
+//! every binary shares, so one rule holds for every tool.
 
 static TOOL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
@@ -20,11 +22,63 @@ pub fn process() -> Vec<String> {
     let Some(tool) = TOOL.get() else {
         return std::env::args().collect();
     };
-    joined(std::env::args().collect())
+    joined(raw())
         .into_iter()
         .enumerate()
         .map(|(i, word)| if i == 0 { word } else { canonical(tool, &word) })
         .collect()
+}
+
+/// The process's arguments, the first word the program, with any new-syntax words written as
+/// `NAME=value` ([`from_barclay`]). A legacy command line is returned as it was typed.
+pub fn raw() -> Vec<String> {
+    let mut words: Vec<String> = std::env::args().collect();
+    if let Some(tool) = TOOL.get() {
+        let rest = from_barclay(tool, &words[1.min(words.len())..]);
+        words.truncate(1);
+        words.extend(rest);
+    }
+    words
+}
+
+/// Barclay's arguments are help, not options, and every tool has them.
+const BARCLAY_COMMON: [&str; 5] = ["h", "help", "version", "showHidden", "arguments_file"];
+
+/// `--NAME value` and `-SHORT value` words as `NAME=value` and `SHORT=value`, for the names `tool`
+/// declares. A `Boolean` option takes the next word only when it is `true` or `false`, in any case;
+/// alone it is true, as Barclay reads a flag. A word that is not a declared option (`-h`, a name
+/// the tool lacks, `--X=1`) is left as it is, for `argument_check` to answer.
+pub fn from_barclay(tool: &str, words: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(words.len());
+    let mut words = words.iter().peekable();
+    while let Some(word) = words.next() {
+        let name = word.trim_start_matches('-');
+        let full = (word.starts_with('-') && !name.is_empty() && !name.contains('='))
+            .then_some(name)
+            .filter(|name| !BARCLAY_COMMON.contains(name))
+            .and_then(|name| crate::argument_check::full_name(tool, &name.to_uppercase()));
+        let Some(full) = full else {
+            out.push(word.clone());
+            continue;
+        };
+        let value = if crate::argument_check::is_boolean(tool, full) {
+            match words.peek() {
+                Some(next)
+                    if next.eq_ignore_ascii_case("true") || next.eq_ignore_ascii_case("false") =>
+                {
+                    words.next().cloned()
+                }
+                _ => Some("true".to_string()),
+            }
+        } else {
+            words.next().cloned()
+        };
+        match value {
+            Some(value) => out.push(format!("{name}={value}")),
+            None => out.push(word.clone()),
+        }
+    }
+    out
 }
 
 /// Each `NAME=` word, after the program, joined with the word after it: `I= x.bam` is `I=x.bam`.
@@ -120,6 +174,33 @@ mod tests {
 
     fn words(line: &str) -> Vec<String> {
         line.split(' ').map(str::to_string).collect()
+    }
+
+    #[test]
+    fn the_new_syntax_reads_as_name_value() {
+        assert_eq!(
+            from_barclay(
+                "SortSam",
+                &words(
+                    "--INPUT in.bam -O out.bam --SORT_ORDER coordinate --CREATE_INDEX -R ref.fa"
+                )
+            ),
+            words("INPUT=in.bam O=out.bam SORT_ORDER=coordinate CREATE_INDEX=true R=ref.fa")
+        );
+        assert_eq!(
+            from_barclay("SortSam", &words("--CREATE_INDEX false --QUIET TRUE -I x")),
+            words("CREATE_INDEX=false QUIET=TRUE I=x")
+        );
+        // Help, an undeclared name and an embedded `=` are left for argument_check to answer.
+        assert_eq!(
+            from_barclay("SortSam", &words("-h --NOPE 1 --INPUT=x")),
+            words("-h --NOPE 1 --INPUT=x")
+        );
+        // A legacy line is untouched.
+        assert_eq!(
+            from_barclay("SortSam", &words("I=in.bam O=out.bam")),
+            words("I=in.bam O=out.bam")
+        );
     }
 
     #[test]
