@@ -23,6 +23,7 @@ requirements:
     - {{ compiler('cxx') }}
     # Exactly 1.98.0: rustc 1.99 and 1.100 miscompile release builds.
     - rust ==1.98.0
+    - cargo-bundle-licenses
     - cmake
     - make
     - autoconf
@@ -45,6 +46,8 @@ about:
     - LICENSE
     - NOTICE
     - THIRD-PARTY-NOTICES
+    # Every linked crate's licence, written by build.sh.
+    - THIRDPARTY.yml
   summary: A Rust port of Picard 3.5.0 whose outputs are content-identical to Picard's
   description: |
     picard-rs is a reimplementation of Picard in Rust, not the official Picard. It installs one
