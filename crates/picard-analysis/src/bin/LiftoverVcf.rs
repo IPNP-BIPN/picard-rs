@@ -493,6 +493,7 @@ impl LineEncoder {
             variant: decoded.variant,
             lazy_genotypes: decoded.genotype_block,
             fully_decoded: false,
+            raw_sites: None,
         }
     }
 }
@@ -888,6 +889,7 @@ fn main() {
                         variant: swap_ref_alt(&vc, &tags_to_reverse, &tags_to_drop),
                         lazy_genotypes: None,
                         fully_decoded: false,
+                        raw_sites: None,
                     },
                     &mut line,
                 );
@@ -931,6 +933,7 @@ fn main() {
                     variant: vc,
                     lazy_genotypes,
                     fully_decoded: false,
+                    raw_sites: None,
                 },
                 &mut line,
             );

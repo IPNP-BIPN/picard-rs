@@ -72,6 +72,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let mut out = render_header(&dictionary);
     let mut merger = Merger::new(include_filtered, concatenate_ids);
+    // CHROM, POS, ID, FILTER and END are all a raw site needs: END is its stop.
+    vcf.raw_sites();
     while let Some(record) = vcf.try_next() {
         let record = record.unwrap_or_else(|exception| fail(&exception));
         let variant = &record.variant;

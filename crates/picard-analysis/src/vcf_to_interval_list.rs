@@ -159,7 +159,7 @@ pub struct Merger {
     start: i64,
     names: Vec<String>,
     /// `names` as a set: a long run of sites would make `contains` quadratic.
-    seen: std::collections::HashSet<String>,
+    seen: foldhash::HashSet<String>,
 }
 
 impl Merger {
@@ -171,7 +171,7 @@ impl Merger {
             building: None,
             start: 0,
             names: Vec::new(),
-            seen: std::collections::HashSet::new(),
+            seen: foldhash::HashSet::default(),
         }
     }
 
@@ -203,9 +203,12 @@ impl Merger {
         }
         let done = self.take();
         self.start = next.start;
-        self.names = vec![next.name.clone()];
-        self.seen.clear();
-        self.seen.insert(next.name.clone());
+        // The names are only read to concatenate them.
+        if self.concatenate_names {
+            self.names = vec![next.name.clone()];
+            self.seen.clear();
+            self.seen.insert(next.name.clone());
+        }
         self.building = Some(next);
         done
     }
