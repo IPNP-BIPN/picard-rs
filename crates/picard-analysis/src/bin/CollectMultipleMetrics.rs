@@ -460,6 +460,7 @@ fn main() {
 
     // makeItSo's shared refusal: the sort check.
     let (header, records) = open_input(&input).into_parts();
+    picard_analysis::metrics_cli::check_reference_dictionary(&input, &header, reference.as_deref());
     check_coordinate_sorted(&input, &header, assume_sorted);
 
     // The programs with a collector here take the records of this one pass; the others, and any

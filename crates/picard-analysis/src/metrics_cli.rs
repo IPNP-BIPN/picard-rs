@@ -222,6 +222,55 @@ pub fn check_coordinate_sorted(input: &str, header: &SamHeader, assume_sorted: b
     }
 }
 
+/// `SinglePassSamProgram.makeItSo`'s dictionary check, made before the sort check: with a
+/// reference whose `.dict` holds sequences, an input with any `@SQ` must have the same ones
+/// (`SequenceUtil.assertSequenceDictionariesEqual`). No `.dict` means no check, as in htsjdk.
+pub fn check_reference_dictionary(input: &str, header: &SamHeader, reference: Option<&str>) {
+    let Some(reference) = reference else {
+        return;
+    };
+    if header.sequences.is_empty() {
+        return;
+    }
+    let Some(dictionary) = reference_dictionary(reference) else {
+        return;
+    };
+    if !crate::merge_sam_files::dictionaries_equal(&header.sequences, &dictionary) {
+        thrown(&format!(
+            "picard.PicardException: Sequence dictionary for ({}) does not match sequence \
+             dictionary for ({})",
+            absolute(input),
+            absolute(reference)
+        ));
+    }
+}
+
+/// `AbstractFastaSequenceFile.findSequenceDictionary` then `loadDictionary`: the `.dict` that
+/// replaces the FASTA extension, else the one appended to the whole name; `None` when neither
+/// exists or it has no `@SQ`.
+fn reference_dictionary(reference: &str) -> Option<Vec<htsjdk_bam::header::SequenceRecord>> {
+    const FASTA: [&str; 10] = [
+        ".fasta.gz",
+        ".fasta",
+        ".fas.gz",
+        ".fas",
+        ".fa.gz",
+        ".fa",
+        ".fna.gz",
+        ".fna",
+        ".txt.gz",
+        ".txt",
+    ];
+    let stem = FASTA
+        .iter()
+        .find_map(|extension| reference.strip_suffix(extension));
+    let text = stem
+        .and_then(|stem| std::fs::read_to_string(format!("{stem}.dict")).ok())
+        .or_else(|| std::fs::read_to_string(format!("{reference}.dict")).ok())?;
+    let (header, _) = read_sam(&text).unwrap_or_else(|e| fail(&format!("{e:?}")));
+    (!header.sequences.is_empty()).then_some(header.sequences)
+}
+
 /// `File.getAbsolutePath()`.
 pub fn absolute(path: &str) -> String {
     if path.starts_with('/') {
@@ -372,5 +421,40 @@ impl DbSnpMask {
         self.sites
             .get(contig)
             .is_some_and(|spans| spans.iter().any(|&(s, e)| s <= position && position <= e))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_reference_dictionary_is_found_as_htsjdk_finds_it() {
+        let dir = std::env::temp_dir().join(format!("refdict-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fasta = dir.join("ref.fasta").display().to_string();
+        let sq = |name: &str| format!("@HD\tVN:1.6\n@SQ\tSN:{name}\tLN:10\n");
+        assert!(reference_dictionary(&fasta).is_none(), "no .dict, no check");
+        std::fs::write(dir.join("ref.fasta.dict"), sq("appended")).unwrap();
+        assert_eq!(reference_dictionary(&fasta).unwrap()[0].name, "appended");
+        std::fs::write(dir.join("ref.dict"), sq("replaced")).unwrap();
+        assert_eq!(reference_dictionary(&fasta).unwrap()[0].name, "replaced");
+        std::fs::write(dir.join("ref.dict"), "@HD\tVN:1.6\n").unwrap();
+        assert!(
+            reference_dictionary(&fasta).is_none(),
+            "an empty .dict is null"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_alternative_name_is_the_same_sequence() {
+        use htsjdk_bam::header::SequenceRecord;
+        let mut chr1 = SequenceRecord::new("chr1", 10);
+        let one = SequenceRecord::new("1", 10);
+        assert!(!crate::merge_sam_files::is_same_sequence(&chr1, &one));
+        chr1.attributes.set("AN", "1,one");
+        assert!(crate::merge_sam_files::is_same_sequence(&chr1, &one));
+        assert!(crate::merge_sam_files::is_same_sequence(&one, &chr1));
     }
 }

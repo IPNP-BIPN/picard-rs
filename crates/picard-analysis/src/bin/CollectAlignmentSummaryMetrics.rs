@@ -117,6 +117,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // file is refused as reading it whole refused it, and its records are then decoded as the
     // collectors take them.
     let (header, records) = picard_analysis::bam_stream::Input::open(&input)?.into_parts();
+    picard_analysis::metrics_cli::check_reference_dictionary(&input, &header, reference.as_deref());
     t = phase("check_input", t);
 
     let contigs = match &reference {
