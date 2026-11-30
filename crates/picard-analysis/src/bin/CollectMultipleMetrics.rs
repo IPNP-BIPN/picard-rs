@@ -178,6 +178,7 @@ fn instance(program: Program, s: &Shared) -> (Vec<String>, Vec<String>) {
             if !s.skip_plotting {
                 args.push(format!("Histogram_FILE={ob}.insert_size_histogram.pdf"));
             }
+            levels(&mut args);
             args.extend([sorted, stop]);
         }
         Program::QualityScoreDistribution => {
@@ -666,13 +667,9 @@ impl Collector {
             Program::CollectAlignmentSummaryMetrics => Collector::AlignmentSummary(
                 LevelCollectors::new(&AlignmentSummaryOptions::default(), levels, header),
             ),
-            // `makeInstance` does not hand it the levels: it runs at its default, all reads.
+            // `makeInstance` hands it the levels, as it does AlignmentSummary, GcBias and RnaSeq.
             Program::CollectInsertSizeMetrics => Collector::InsertSize(
-                Distributors::new(
-                    &["ALL_READS".to_string()],
-                    header,
-                    InsertSizeOptions::default(),
-                ),
+                Distributors::new(levels, header, InsertSizeOptions::default()),
                 false,
             ),
             Program::QualityScoreDistribution => Collector::QualityScoreDistribution(Box::new(
