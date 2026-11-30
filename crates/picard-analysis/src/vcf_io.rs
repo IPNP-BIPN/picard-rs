@@ -1415,6 +1415,27 @@ fn plain_qual(text: &str) -> Option<std::borrow::Cow<'_, str>> {
     })
 }
 
+/// A record line as the raw path reads it: its site columns kept as the encoder would write them
+/// back, its genotype block kept to be copied. `None` for a line the grammar does not prove,
+/// which takes the full decode.
+pub fn raw_record(line: &str, header: &VcfHeader, types: &RawTypes) -> Option<Record> {
+    use htsjdk_vcf::record_parse::{column_count, split_condensed_borrowed};
+    if line.starts_with('#') {
+        return None;
+    }
+    let max_tokens = column_count(header).min(NUM_STANDARD_FIELDS + 1);
+    let parts = split_condensed_borrowed(line, '\t', max_tokens, true);
+    let (variant, sites) = raw_sites(line, &parts, header, types)?;
+    Some(Record {
+        variant,
+        lazy_genotypes: parts
+            .get(NUM_STANDARD_FIELDS)
+            .map(|block| block.to_string()),
+        fully_decoded: false,
+        raw_sites: Some(sites),
+    })
+}
+
 /// What [`raw_sites`] asks of an INFO id: whether its first declaration is a Flag, as the
 /// codec's `InfoTypes` decides; absent when the header does not declare it.
 pub struct RawTypes(foldhash::HashMap<String, bool>);

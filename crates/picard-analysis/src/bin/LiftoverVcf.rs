@@ -558,6 +558,7 @@ fn write_all(
         Held::Lines(spool) => {
             let encoder = LineEncoder::new(header, MissingFields::default());
             let info_types = htsjdk_vcf::record_parse::InfoTypes::new(header);
+            let raw_types = picard_analysis::vcf_io::RawTypes::new(header);
             let lines = spool
                 .into_lines()
                 .unwrap_or_else(|e| die(&format!("htsjdk.samtools.util.RuntimeIOException: {e}")));
@@ -565,9 +566,13 @@ fn write_all(
                 let line = line.unwrap_or_else(|e| {
                     die(&format!("htsjdk.samtools.util.RuntimeIOException: {e}"))
                 });
-                writer
-                    .add(&encoder.decode(&info_types, &line, version))
-                    .unwrap_or_else(|e| fail(e));
+                // A line this tool encoded is mostly written back as it is, where the raw path's
+                // grammar proves the encoder would write it so.
+                let raw = std::str::from_utf8(&line)
+                    .ok()
+                    .and_then(|text| picard_analysis::vcf_io::raw_record(text, header, &raw_types));
+                let record = raw.unwrap_or_else(|| encoder.decode(&info_types, &line, version));
+                writer.add(&record).unwrap_or_else(|e| fail(e));
             }
         }
         Held::Records(mut records) => {
