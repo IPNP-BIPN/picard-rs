@@ -382,7 +382,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let listed = <&[u8; 2]>::try_from(tag.as_bytes())
                     .ok()
                     .is_some_and(|name| {
-                        matches!(record.tags.get(htsjdk_bam::tag::Tag::new(name)),
+                        matches!(record.tags.find(htsjdk_bam::tag::Tag::new(name)).as_deref(),
                         Some(htsjdk_bam::tag::TagValue::Str(value)) if tag_values.contains(value))
                     });
                 Ok(listed == (filter == "includeTagValues"))

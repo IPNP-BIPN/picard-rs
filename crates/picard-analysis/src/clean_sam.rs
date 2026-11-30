@@ -44,7 +44,7 @@ fn clean_record(rec: &mut BamRecord, header: &SamHeader) -> Result<(), String> {
     // `SAMUtils.hasMateCigar`: paired, mate mapped, and an `MC` (read as a String, which throws on
     // any other type).
     if rec.flags & READ_PAIRED != 0 && rec.flags & MATE_UNMAPPED == 0 {
-        if let Some(value) = rec.tags.get(Tag::new(b"MC")) {
+        if let Some(value) = rec.tags.find(Tag::new(b"MC")).as_deref() {
             let text = match value {
                 TagValue::Str(text) => text.clone(),
                 other => {

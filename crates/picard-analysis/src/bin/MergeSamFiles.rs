@@ -185,7 +185,11 @@ fn check_of(record: &BamRecord, header: &SamHeader) -> MateCigarCheck {
         reference,
         start: record.alignment_start,
         end: record.alignment_start + reference_span(&record.cigar) - 1,
-        mate_cigar: match record.tags.get(htsjdk_bam::tag::Tag::new(b"MC")) {
+        mate_cigar: match record
+            .tags
+            .find(htsjdk_bam::tag::Tag::new(b"MC"))
+            .as_deref()
+        {
             Some(htsjdk_bam::tag::TagValue::Str(text)) => Some(text.to_string()),
             _ => None,
         },

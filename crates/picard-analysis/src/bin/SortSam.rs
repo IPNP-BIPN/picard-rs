@@ -77,7 +77,7 @@ fn check_of(record: &BamRecord, header: &SamHeader) -> MateCigarCheck {
         reference,
         start: record.alignment_start,
         end: alignment_end(record),
-        mate_cigar: match record.tags.get(Tag::new(b"MC")) {
+        mate_cigar: match record.tags.find(Tag::new(b"MC")).as_deref() {
             Some(TagValue::Str(text)) => Some(text.to_string()),
             _ => None,
         },
@@ -267,7 +267,10 @@ fn read_serially(
         };
         let lacks = |record: &BamRecord| {
             record.flags & (READ_PAIRED | READ_UNMAPPED | MATE_UNMAPPED) == READ_PAIRED
-                && !matches!(record.tags.get(Tag::new(b"MC")), Some(TagValue::Str(_)))
+                && !matches!(
+                    record.tags.find(Tag::new(b"MC")).as_deref(),
+                    Some(TagValue::Str(_))
+                )
         };
         let (mut first, mut message, mut count) = (None, None, 0usize);
         for record in records {

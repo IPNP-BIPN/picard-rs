@@ -30,7 +30,7 @@ use std::sync::Arc;
 const DUPLICATE_READ: u16 = 0x400;
 
 fn string_tag(record: &BamRecord, name: &[u8; 2]) -> Option<String> {
-    match record.tags.get(Tag::new(name)) {
+    match record.tags.find(Tag::new(name)).as_deref() {
         Some(TagValue::Str(s)) => Some(s.clone()),
         _ => None,
     }
@@ -100,7 +100,7 @@ fn strand(header: &SamHeader, record: &BamRecord, marked: &Record) -> Result<Opt
         } else {
             marked.unclipped_start()
         };
-        let mate_cigar = match record.tags.get(Tag::new(b"MC")) {
+        let mate_cigar = match record.tags.find(Tag::new(b"MC")).as_deref() {
             Some(TagValue::Str(text)) => htsjdk_bam::text_parse::parse_cigar(text).ok(),
             _ => None,
         };
@@ -310,11 +310,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         })
         .collect();
     let library_of = |record: &BamRecord| -> (Arc<str>, i32) {
-        let id = match record.tags.get(Tag::new(b"RG")) {
-            Some(TagValue::Str(s)) => Some(s.as_str()),
-            _ => None,
-        };
-        match id.and_then(|id| header.read_groups.iter().position(|group| group.id == id)) {
+        let position = record.tags.with_str(Tag::new(b"RG"), |id| {
+            id.and_then(|id| header.read_groups.iter().position(|group| group.id == id))
+        });
+        match position {
             Some(position) => (libraries[position].clone(), position as i32),
             None => (unknown_library.clone(), -1),
         }
