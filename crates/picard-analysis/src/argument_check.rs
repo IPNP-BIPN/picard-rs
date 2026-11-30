@@ -22,7 +22,7 @@
 //! The port reads `NAME=value` only. A Barclay-syntax argument the tool declares, `--INPUT x`, is
 //! left to the binary, which does not read it.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::io::Read;
 use std::sync::{Mutex, OnceLock};
 
@@ -256,7 +256,7 @@ pub fn answer(tool: &str, args: &[String]) -> Option<Answer> {
     let declared = declared(tool)?;
     let dashed = args.iter().any(|a| a.starts_with('-'));
     if legacy_words(args) && !dashed {
-        return legacy(tool, &declared, args);
+        return legacy(tool, &declared, args).or_else(|| validate(tool, args));
     }
     if !dashed {
         // No `-` word and no `NAME=value`: Barclay's parser, and only bare words are left for it to
@@ -452,74 +452,138 @@ fn barclay(tool: &str, declared: &Declared, args: &[String]) -> Option<Answer> {
     })
 }
 
-/// Barclay's refusal of a `NAME=value` command line that leaves a required argument unset, read as
-/// the `--NAME value` one it stands for: `CommandLineArgumentParser`'s positional count, then
-/// `NamedArgumentDefinition.validateValues` over the `required` rows in their order. A required
-/// argument is missing when it was never set and holds no default element, unless one of its mutex
-/// targets was set.
-///
-/// shortcut: a required argument given together with its mutex target ("cannot be used in
-/// conjunction"), and `null` for a required collection, are left to the tool; port them when a
-/// row needs them.
-pub fn missing(tool: &str, args: &[String]) -> Option<Answer> {
-    let mut values: HashMap<&str, Vec<&str>> = HashMap::new();
-    let mut bare = 0;
+/// `CommandLineArgumentParser.validateArguments`, from the `validate` rows: per definition in the
+/// parser's order, an argument given together with a mutex partner, then a required one not given
+/// (a collection: left empty) with none of its partners given. The covering arrays run the
+/// reference in Barclay syntax, so this is Barclay's answer even to a `NAME=value` line.
+fn validate(tool: &str, args: &[String]) -> Option<Answer> {
+    // Each full name given, and for a collection whether `null` left it empty.
+    let mut given: Vec<(&'static str, bool)> = Vec::new();
     for arg in args {
-        match arg.split_once('=') {
-            // An options file holds arguments this cannot see, so it does not count them.
-            Some((name, _)) if name.eq_ignore_ascii_case("OPTIONS_FILE") => return None,
-            Some((name, value)) => {
-                if let Some(full) = full_name(tool, &name.to_uppercase()) {
-                    values.entry(full).or_default().push(value);
-                }
-            }
-            None => bare += 1,
+        let Some((name, value)) = arg.split_once('=') else {
+            continue;
+        };
+        if let Some(full) = full_name(tool, &name.to_uppercase()) {
+            given.retain(|(n, _)| *n != full);
+            given.push((full, value == "null"));
         }
     }
-    let rows = || {
-        gunzip(DECLARATIONS)
-            .lines()
-            .map(|line| line.split('\t').collect::<Vec<_>>())
-            .filter(move |f| f.len() >= 3 && f[1] == tool)
-    };
-    let positional = rows().find_map(|f| {
-        let min: usize = (f[0] == "positional").then(|| f[2].parse().ok())??;
-        (bare < min).then(|| {
-            (
-                "Positional Argument".to_string(),
-                format!("At least {min} positional arguments must be specified."),
+    let set = |name: &str| given.iter().find(|(n, _)| *n == name);
+    for line in gunzip(DECLARATIONS).lines() {
+        let f: Vec<&str> = line.split('\t').collect();
+        if f.len() != 7 || f[0] != "validate" || f[1] != tool {
+            continue;
+        }
+        let (name, collection, optional, starts_empty) =
+            (f[2], f[3] == "true", f[4] == "true", f[5] == "true");
+        let mutex: Vec<&str> = f[6].split(',').filter(|m| !m.is_empty()).collect();
+        let provided: Vec<&str> = mutex.iter().copied().filter(|m| set(m).is_some()).collect();
+        let message = if set(name).is_some() && !provided.is_empty() {
+            format!(
+                "Argument '{name}' cannot be used in conjunction with argument(s) {}",
+                provided.join(" ")
             )
-        })
-    });
-    let (name, message) = positional.or_else(|| {
-        rows()
-            .filter(|f| f[0] == "required" && f.len() == 7)
-            .find_map(|f| {
-                if f[5].split(',').any(|m| values.contains_key(m)) {
-                    return None;
-                }
-                // A collection holding a default element is set. `null` for a required collection is
-                // refused while parsing ("Non \"null\" value must be provided"), never as missing.
-                let unset = !values.contains_key(f[2]) && (f[3] != "true" || f[4] != "true");
-                let message = if f[5].is_empty() {
-                    format!("Argument '{}' is required", f[2])
-                } else {
-                    format!(
-                        "Argument '{}' is required unless one of {{{}}} are provided",
-                        f[2], f[6]
-                    )
-                };
-                unset.then(|| (f[2].to_string(), message))
+        } else {
+            let missing = match set(name) {
+                None => !collection || starts_empty,
+                Some((_, emptied)) => collection && *emptied,
+            };
+            if optional || !missing || !provided.is_empty() {
+                continue;
+            }
+            let why = if mutex.is_empty() {
+                format!("Argument '{name}' is required")
+            } else {
+                format!(
+                    "Argument '{name}' is required unless one of {{[{}]}} are provided",
+                    mutex.join(", ")
+                )
+            };
+            format!("Argument {name} was missing: {why}")
+        };
+        return Some(refusal(tool, &message));
+    }
+    None
+}
+
+/// Barclay's refusal of a command line, the tool's whole usage and then `message`, as it prints an
+/// unknown argument; what `metrics_cli::refuse_validation` prints too.
+fn refusal(tool: &str, message: &str) -> Answer {
+    probe(tool, "barclay_unknown")
+        .and_then(|recorded| {
+            let (before, after) = recorded
+                .stderr
+                .rsplit_once("PICARD_RS_PROBE is not a recognized option")?;
+            Some(Answer {
+                exit: recorded.exit,
+                stdout: recorded.stdout,
+                stderr: format!("{before}{message}{after}"),
             })
+        })
+        .unwrap_or_else(|| Answer {
+            exit: 1,
+            stdout: String::new(),
+            stderr: format!("USAGE: {tool} [arguments]\n\n{message}\n"),
+        })
+}
+
+/// Barclay's positional count, which `CommandLineArgumentParser` checks of a `--NAME value` line
+/// and the legacy parser does not: the runner says (`PICARD_RS_BARCLAY_SYNTAX`) when the reference
+/// was given the `NAME=value` line in that syntax. What else is required is `validate`'s.
+pub fn missing(tool: &str, args: &[String]) -> Option<Answer> {
+    // An options file holds words this cannot see, so it does not count them.
+    if args.iter().any(|a| {
+        a.split_once('=')
+            .is_some_and(|(name, _)| name.eq_ignore_ascii_case("OPTIONS_FILE"))
+    }) {
+        return None;
+    }
+    let bare = args.iter().filter(|a| !a.contains('=')).count();
+    let min: usize = gunzip(DECLARATIONS).lines().find_map(|line| {
+        let f: Vec<&str> = line.split('\t').collect();
+        (f.len() >= 3 && f[0] == "positional" && f[1] == tool).then(|| f[2].parse().ok())?
     })?;
-    // Barclay prints a missing argument as it prints an unknown one: the usage, then the message.
-    let recorded = probe(tool, "barclay_unknown")?;
-    let (before, after) = recorded
-        .stderr
-        .rsplit_once("PICARD_RS_PROBE is not a recognized option")?;
-    Some(Answer {
-        exit: recorded.exit,
-        stdout: recorded.stdout,
-        stderr: format!("{before}Argument {name} was missing: {message}{after}"),
+    (bare < min).then(|| {
+        refusal(
+            tool,
+            &format!(
+                "Argument Positional Argument was missing: At least {min} positional arguments \
+                 must be specified."
+            ),
+        )
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn words(line: &[&str]) -> Vec<String> {
+        line.iter().map(|w| w.to_string()).collect()
+    }
+
+    #[test]
+    fn a_required_argument_missing_from_a_name_value_line() {
+        let answer = validate("RevertSam", &words(&["INPUT=in.bam"])).expect("refused");
+        assert_eq!(answer.exit, 1);
+        // The whole usage first, as Barclay prints it.
+        assert!(answer.stderr.starts_with("USAGE: RevertSam [arguments]\n\n"));
+        assert!(answer.stderr.ends_with(
+            "\nArgument OUTPUT was missing: Argument 'OUTPUT' is required unless one of \
+             {[OUTPUT_MAP]} are provided\n"
+        ));
+    }
+
+    #[test]
+    fn a_mutex_partner_given_answers_for_the_required_one() {
+        assert!(validate("RevertSam", &words(&["INPUT=in.bam", "OUTPUT_MAP=m.tsv"])).is_none());
+        let both = validate(
+            "RevertSam",
+            &words(&["INPUT=a", "OUTPUT=b", "OUTPUT_MAP=c"]),
+        );
+        assert!(both
+            .expect("refused")
+            .stderr
+            .contains("cannot be used in conjunction with"));
+    }
 }

@@ -203,7 +203,7 @@ fn a_required_argument_left_unset_is_refused_as_barclay_refuses_it() {
     ];
     for (tool, line, expected) in cases {
         let args: Vec<String> = line.split(' ').map(str::to_string).collect();
-        let got = missing(tool, &args);
+        let got = answer(tool, &args).or_else(|| missing(tool, &args));
         match expected {
             None => assert!(got.is_none(), "{tool} {line}"),
             Some(message) => {
