@@ -50,7 +50,7 @@ pub fn p_normalize_log_probability(values: [f64; 3]) -> [f64; 3] {
     let bump = 300.0 - maximum;
     let unlogged: Vec<f64> = values
         .iter()
-        .map(|value| 10f64.powf(value + bump))
+        .map(|value| jmath::strict_math::pow(10.0, value + bump))
         .collect();
     let normalized = p_normalize_vector(&unlogged);
     [normalized[0], normalized[1], normalized[2]]
@@ -63,7 +63,7 @@ pub fn kl_divergence(measured: &[f64], distribution: &[f64]) -> f64 {
     -measured
         .iter()
         .zip(distribution.iter())
-        .map(|(observed, expected)| observed * (expected / observed).ln())
+        .map(|(observed, expected)| observed * jmath::math::log(expected / observed))
         .sum::<f64>()
 }
 
@@ -91,7 +91,7 @@ impl Haplotype {
     /// A base that is neither of the block's two alleles is counted and contributes nothing, which
     /// is how a sequencing error at a fingerprint site is kept out of the likelihoods.
     pub fn add_base(&mut self, base: u8, allele1: u8, allele2: u8, quality: u8) {
-        let error = 10f64.powf(-f64::from(quality) / 10.0);
+        let error = jmath::strict_math::pow(10.0, -f64::from(quality) / 10.0);
         if base == allele1 {
             for (genotype, log_likelihood) in self.log_likelihoods.iter_mut().enumerate().take(3) {
                 let p_alt = genotype as f64 / 2.0;
@@ -119,9 +119,9 @@ impl Haplotype {
     /// `getShiftedLogPosterior`: the likelihoods with the priors folded in, still in logs.
     pub fn shifted_log_posterior(&self) -> [f64; 3] {
         [
-            self.log_likelihoods[0] + self.priors[0].log10(),
-            self.log_likelihoods[1] + self.priors[1].log10(),
-            self.log_likelihoods[2] + self.priors[2].log10(),
+            self.log_likelihoods[0] + jmath::math::log10(self.priors[0]),
+            self.log_likelihoods[1] + jmath::math::log10(self.priors[1]),
+            self.log_likelihoods[2] + jmath::math::log10(self.priors[2]),
         ]
     }
 
@@ -309,13 +309,13 @@ pub fn fingerprint_metrics(
         expected_hom_allele2: expected[2],
         expected_het: expected[1],
         chi_squared_pvalue: chi_squared,
-        log10_chi_squared_pvalue: chi_squared.log10(),
+        log10_chi_squared_pvalue: jmath::math::log10(chi_squared),
         cross_entropy_lod: kl_divergence(&counts, &expected),
         het_chi_squared_pvalue: het_chi_squared,
-        log10_het_chi_squared_pvalue: het_chi_squared.log10(),
+        log10_het_chi_squared_pvalue: jmath::math::log10(het_chi_squared),
         het_cross_entropy_lod: kl_divergence(&hom_vs_het_counts, &hom_vs_het_expected),
         hom_chi_squared_pvalue: hom_chi_squared,
-        log10_hom_chi_squared_pvalue: hom_chi_squared.log10(),
+        log10_hom_chi_squared_pvalue: jmath::math::log10(hom_chi_squared),
         hom_cross_entropy_lod: kl_divergence(&hom1_vs_hom2_counts, &hom1_vs_hom2_expected),
         lod_self_check: self_check,
         discriminatory_power: self_check - mean,

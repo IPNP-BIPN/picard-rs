@@ -183,7 +183,8 @@ fn convert_quality(text: &str, format: &str) -> Vec<u8> {
                     0
                 } else {
                     let solexa = (q as f64 - 64.0) / 10.0;
-                    (10.0 * (1.0 + 10f64.powf(solexa)).log10()).round() as u8
+                    (10.0 * jmath::math::log10(1.0 + jmath::strict_math::pow(10.0, solexa))).round()
+                        as u8
                 }
             }
             _ => q.wrapping_sub(33),

@@ -740,7 +740,7 @@ pub struct Metrics {
 
 /// `DuplicationMetrics.f`, the function the bisection finds a root of.
 fn f(x: f64, c: f64, n: f64) -> f64 {
-    c / x - 1.0 + (-n / x).exp()
+    c / x - 1.0 + jmath::strict_math::exp(-n / x)
 }
 
 /// `DuplicationMetrics.estimateLibrarySize`: forty bisections, and `None` where there is nothing
@@ -778,7 +778,7 @@ pub fn estimate_library_size(read_pairs: i64, unique_read_pairs: i64) -> Option<
 /// `DuplicationMetrics.estimateRoi`.
 pub fn estimate_roi(estimated_library_size: i64, x: f64, pairs: i64, unique_pairs: i64) -> f64 {
     let size = estimated_library_size as f64;
-    size * (1.0 - (-(x * pairs as f64) / size).exp()) / unique_pairs as f64
+    size * (1.0 - jmath::strict_math::exp(-(x * pairs as f64) / size)) / unique_pairs as f64
 }
 
 /// `DuplicationMetrics.calculateRoiHistogram`: one hundred bins, `x` from 1 to 100.

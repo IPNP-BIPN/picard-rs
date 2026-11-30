@@ -25,7 +25,7 @@ use crate::theoretical_sensitivity::JavaRandom;
 /// The error probability a phred-scaled prior stands for: `PRIOR_Q` of 30 is one error in a
 /// thousand.
 pub fn prior_error(prior_q: i32) -> f64 {
-    10f64.powf(-f64::from(prior_q) / 10.0)
+    jmath::strict_math::pow(10.0, -f64::from(prior_q) / 10.0)
 }
 
 /// `QualityUtil.getPhredScoreFromErrorProbability`, rounded the way Java rounds it.

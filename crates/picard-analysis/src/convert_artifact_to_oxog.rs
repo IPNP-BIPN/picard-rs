@@ -178,15 +178,15 @@ pub fn convert(
                 alt_nonoxo_bases: pre.con_alt_bases,
                 alt_oxo_bases: pre.pro_alt_bases,
                 oxidation_error_rate,
-                oxidation_q: -10.0 * oxidation_error_rate.log10(),
+                oxidation_q: -10.0 * jmath::math::log10(oxidation_error_rate),
                 c_ref_ref_bases: bait.forward_ref_bases,
                 g_ref_ref_bases: bait.reverse_ref_bases,
                 c_ref_alt_bases: bait.forward_alt_bases,
                 g_ref_alt_bases: bait.reverse_alt_bases,
                 c_ref_oxo_error_rate,
                 g_ref_oxo_error_rate,
-                c_ref_oxo_q: -10.0 * c_ref_oxo_error_rate.log10(),
-                g_ref_oxo_q: -10.0 * g_ref_oxo_error_rate.log10(),
+                c_ref_oxo_q: -10.0 * jmath::math::log10(c_ref_oxo_error_rate),
+                g_ref_oxo_q: -10.0 * jmath::math::log10(g_ref_oxo_error_rate),
             });
         }
     }
