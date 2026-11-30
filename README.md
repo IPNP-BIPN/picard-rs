@@ -61,12 +61,9 @@ reference for every tool.
 
 ### Keeping your scripts as they are
 
-If your scripts call `picard <Tool> ...` (the Bioconda wrapper's form), this shell function gives
-them the same command with picard-rs underneath. Put it in your `~/.bashrc` or `~/.zshrc`:
-
-```bash
-picard() { "$@"; }
-```
+If your scripts call `picard <Tool> ...` (the Bioconda wrapper's form), the `picard` script
+(`packaging/picard`) runs them with picard-rs underneath. From the next release it is in every
+archive's `bin/`, beside the tools. JVM options such as `-Xmx4g` are dropped, with a note:
 
 ```bash
 picard SortSam I=input.bam O=sorted.bam SORT_ORDER=coordinate
@@ -156,8 +153,10 @@ So a SortSam BAM compares with `cmp`; for a metrics file, compare everything but
 `# Started on:` line.
 
 How this is measured: on every change, CI runs Picard 3.5.0 in a pinned container on real x86-64
-and compares byte for byte, on 108 conformance suites and on a covering array per tool that runs
-every pair of argument values on both sides. All 121 arrays match on every row.
+and compares byte for byte, on 119 conformance suites and on a covering array per tool that runs
+every pair of argument values on both sides. All 121 arrays match on every row. Five more suites
+(`markduplicates-noreadgroup`, `cram-io`, `strict-validation`, `filterandmerge`, `rawrecords`)
+run but have no golden yet, so nothing is compared for them.
 [`docs/VALIDATION.md`](docs/VALIDATION.md) has the per-tool results and the method.
 
 ## Performance
@@ -183,7 +182,9 @@ picard-rs is developed by [BIPN](https://github.com/IPNP-BIPN) (Bioinformatics f
 Neuroscience) at the Institute of Psychiatry and Neuroscience of Paris (IPNP), Inserm U1266,
 Université Paris Cité. It is part of a wider effort with
 [htsjdk-rs](https://github.com/IPNP-BIPN/htsjdk-rs) and [gatk-rs](https://github.com/IPNP-BIPN/gatk-rs)
-(GATK, in progress). Commits are co-authored with the AI model that wrote them, and go through the
+(GATK, in progress). In a GATK image, `gatk MarkDuplicates ...` runs picard-rs's binary; replacing
+GATK and Picard in a WDL or Terra pipeline is covered by gatk-rs's
+[docs/drop-in.md](https://github.com/IPNP-BIPN/gatk-rs/blob/main/docs/drop-in.md). Commits are co-authored with the AI model that wrote them, and go through the
 same CI as any other change.
 
 ## License

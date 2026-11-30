@@ -1,6 +1,7 @@
 //! Port of Picard's `picard.analysis` tools.
 //!
-//! Ported from Picard 3.4.0, symbol by symbol, from the pinned clone in `picard/`.
+//! First ported from Picard 3.4.0, symbol by symbol, from the pinned clone in `picard/`; CI checks it
+//! against Picard 3.5.0.
 
 /// Every binary links this crate, so this is the allocator of every tool.
 #[global_allocator]
