@@ -1420,6 +1420,7 @@ fn plain_qual(text: &str) -> Option<std::borrow::Cow<'_, str>> {
 /// which takes the full decode.
 pub fn raw_record(line: &str, header: &VcfHeader, types: &RawTypes) -> Option<Record> {
     use htsjdk_vcf::record_parse::{column_count, split_condensed_borrowed};
+    let line = without_terminator(line);
     if line.starts_with('#') {
         return None;
     }
