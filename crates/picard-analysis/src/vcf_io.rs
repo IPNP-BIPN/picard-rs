@@ -181,20 +181,24 @@ pub fn encode_exception(error: &EncodeError) -> String {
 /// no samples for the site columns of a lazy record, which writes no FORMAT of its own because the
 /// copied block supplies it.
 struct Encoders {
-    header: VcfHeader,
-    sites_header: VcfHeader,
-    missing: MissingFields,
+    full: VcfEncoder<'static>,
+    sites: VcfEncoder<'static>,
 }
 
 impl Encoders {
+    /// Both encoders built once, not once per record: building one collects every id the header
+    /// declares.
     fn new(header: &VcfHeader, missing: MissingFields) -> Self {
+        // shortcut: the two header copies the encoders borrow are leaked, one pair per writer;
+        // no tool opens writers without bound, hold them beside the encoders if one ever does.
+        let full: &'static VcfHeader = Box::leak(Box::new(header.clone()));
+        let sites: &'static VcfHeader = Box::leak(Box::new(VcfHeader {
+            lines: header.lines.clone(),
+            samples: Vec::new(),
+        }));
         Self {
-            missing,
-            header: header.clone(),
-            sites_header: VcfHeader {
-                lines: header.lines.clone(),
-                samples: Vec::new(),
-            },
+            full: VcfEncoder::new(full).with_missing_fields(missing),
+            sites: VcfEncoder::new(sites).with_missing_fields(missing),
         }
     }
 
@@ -204,9 +208,7 @@ impl Encoders {
             Some(block) => {
                 let mut site = record.variant.clone();
                 site.genotypes.clear();
-                VcfEncoder::new(&self.sites_header)
-                    .with_missing_fields(self.missing)
-                    .encode_into(&site, out)?;
+                self.sites.encode_into(&site, out)?;
                 out.push('\t');
                 out.push_str(block);
             }
@@ -214,9 +216,7 @@ impl Encoders {
             // this module decoded is marked decoded there too, or the encoder would copy it.
             None => {
                 record.variant.genotypes.decode();
-                VcfEncoder::new(&self.header)
-                    .with_missing_fields(self.missing)
-                    .encode_into(&record.variant, out)?
+                self.full.encode_into(&record.variant, out)?
             }
         }
         out.push('\n');
@@ -1193,7 +1193,11 @@ fn latin1_len(text: &str) -> usize {
 /// compressed one, both of which replace a sequence that does not decode with U+FFFD rather than
 /// throw. So a VCF with a bad byte reads on, and fails, if at all, as its text then fails.
 fn utf8_at(line: &[u8], _offset: u64) -> Result<std::borrow::Cow<'_, str>, String> {
-    Ok(String::from_utf8_lossy(line))
+    // The strict check first: it is the faster of the two on the valid text nearly every line is.
+    Ok(match std::str::from_utf8(line) {
+        Ok(text) => std::borrow::Cow::Borrowed(text),
+        Err(_) => String::from_utf8_lossy(line),
+    })
 }
 
 /// `str::lines`' line: without its `\n`, and without a `\r` before that.
@@ -1206,8 +1210,10 @@ fn without_terminator(line: &str) -> &str {
 
 /// [`TextSource::decode`] for a line whose counter is `line_number`: free of the source, so the
 /// lines read ahead decode on every core.
+#[allow(clippy::too_many_arguments)]
 fn decode_at(
     file: &VcfFile,
+    info_types: &htsjdk_vcf::record_parse::InfoTypes,
     samples: &std::sync::Arc<[String]>,
     sorted: bool,
     lazy: bool,
@@ -1217,12 +1223,18 @@ fn decode_at(
 ) -> Result<Option<Record>, Failure> {
     use htsjdk_vcf::genotype_parse::{parse_genotypes, GenotypeContext};
     use htsjdk_vcf::genotypes_context::GenotypesContext;
-    use htsjdk_vcf::record_parse::{decode_line, split_condensed_borrowed};
+    use htsjdk_vcf::record_parse::{decode_line_with, split_condensed_borrowed};
 
     let text = utf8_at(buffer, offset).map_err(Failure::Utf8)?;
     let line = without_terminator(&text);
-    let decoded = decode_line(line, &file.header, line_number, file.codec_version)
-        .map_err(|e| Failure::Parse(format!("{}: {}", e.class(), e.message())))?;
+    let decoded = decode_line_with(
+        line,
+        &file.header,
+        info_types,
+        line_number,
+        file.codec_version,
+    )
+    .map_err(|e| Failure::Parse(format!("{}: {}", e.class(), e.message())))?;
     let Some(decoded) = decoded else {
         // A `#` line: no record, no refusal, and no increment of the counter.
         return Ok(None);
@@ -1299,11 +1311,13 @@ impl TextSource {
     fn decode(
         &mut self,
         file: &VcfFile,
+        info_types: &htsjdk_vcf::record_parse::InfoTypes,
         buffer: &[u8],
         offset: u64,
     ) -> Result<Option<Record>, Failure> {
         let decoded = decode_at(
             file,
+            info_types,
             &self.samples,
             self.sorted,
             self.lazy,
@@ -1351,11 +1365,14 @@ impl TextSource {
             lines.push((buffer, offset, at));
         }
         let (samples, sorted, lazy) = (&self.samples, self.sorted, self.lazy);
+        // The header's INFO types, once for all the lines read ahead.
+        let info_types = htsjdk_vcf::record_parse::InfoTypes::new(&file.header);
         let decoded: Vec<Ahead> = lines
             .into_par_iter()
             .with_min_len(256)
             .map(|(line, offset, at)| {
-                let decoded = decode_at(file, samples, sorted, lazy, at, &line, offset);
+                let decoded =
+                    decode_at(file, &info_types, samples, sorted, lazy, at, &line, offset);
                 Ahead {
                     line,
                     offset,
@@ -1571,14 +1588,19 @@ impl VcfReader {
         }
     }
 
-    /// A record [`VcfReader::keep`] kept, decoded again as it was the first time.
-    pub fn restore(&mut self, kept: Kept) -> Record {
+    /// A record [`VcfReader::keep`] kept, decoded again as it was the first time, with the INFO
+    /// types of this reader's header, which the caller builds once for every record it restores.
+    pub fn restore(
+        &mut self,
+        kept: Kept,
+        info_types: &htsjdk_vcf::record_parse::InfoTypes,
+    ) -> Record {
         match (kept, &mut self.source) {
             (Kept::Record(record), _) => *record,
             (Kept::Line(line), Source::Text(source)) => {
                 // The counter only names a failing line, and this line has decoded once already.
                 let line_number = source.line_number;
-                let decoded = source.decode(&self.file, &line, 0);
+                let decoded = source.decode(&self.file, info_types, &line, 0);
                 source.line_number = line_number;
                 match decoded {
                     Ok(Some(record)) => record,

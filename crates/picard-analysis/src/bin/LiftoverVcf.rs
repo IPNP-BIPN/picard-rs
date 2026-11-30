@@ -436,54 +436,59 @@ fn add_line(header: &mut VcfHeader, line: HeaderLine) {
 /// `vcf_io::VcfWriter` does.
 struct LineEncoder {
     header: VcfHeader,
-    sites: VcfHeader,
+    full: VcfEncoder<'static>,
+    sites: VcfEncoder<'static>,
 }
 
 impl LineEncoder {
-    fn new(header: &VcfHeader) -> Self {
+    /// Both encoders built once, not once per record: building one collects every id the header
+    /// declares.
+    fn new(header: &VcfHeader, missing: MissingFields) -> Self {
+        // shortcut: the two header copies the encoders borrow are leaked, three pairs a run;
+        // hold them beside the encoders if a run ever makes encoders without bound.
+        let full: &'static VcfHeader = Box::leak(Box::new(header.clone()));
+        let sites: &'static VcfHeader = Box::leak(Box::new(VcfHeader {
+            lines: header.lines.clone(),
+            samples: Vec::new(),
+        }));
         LineEncoder {
             header: header.clone(),
-            sites: VcfHeader {
-                lines: header.lines.clone(),
-                samples: Vec::new(),
-            },
+            full: VcfEncoder::new(full).with_missing_fields(missing),
+            sites: VcfEncoder::new(sites).with_missing_fields(missing),
         }
     }
 
-    fn encode(
-        &self,
-        record: &Record,
-        missing: MissingFields,
-        out: &mut String,
-    ) -> Result<(), WriteError> {
+    fn encode(&self, record: &Record, out: &mut String) -> Result<(), WriteError> {
         out.clear();
         match &record.lazy_genotypes {
             Some(block) => {
                 let mut site = record.variant.clone();
                 site.genotypes.clear();
-                VcfEncoder::new(&self.sites)
-                    .with_missing_fields(missing)
-                    .encode_into(&site, out)?;
+                self.sites.encode_into(&site, out)?;
                 out.push('\t');
                 out.push_str(block);
             }
             None => {
                 record.variant.genotypes.decode();
-                VcfEncoder::new(&self.header)
-                    .with_missing_fields(missing)
-                    .encode_into(&record.variant, out)?
+                self.full.encode_into(&record.variant, out)?
             }
         }
         Ok(())
     }
 
     /// The line decoded again: its site columns parsed, its genotype block kept to be copied.
-    fn decode(&self, line: &[u8], version: VcfVersion) -> Record {
+    fn decode(
+        &self,
+        info_types: &htsjdk_vcf::record_parse::InfoTypes,
+        line: &[u8],
+        version: VcfVersion,
+    ) -> Record {
         let line = std::str::from_utf8(line).expect("a line this tool encoded");
-        let decoded = htsjdk_vcf::record_parse::decode_line(line, &self.header, 0, version)
-            .ok()
-            .flatten()
-            .expect("a line this tool encoded decodes");
+        let decoded =
+            htsjdk_vcf::record_parse::decode_line_with(line, &self.header, info_types, 0, version)
+                .ok()
+                .flatten()
+                .expect("a line this tool encoded decodes");
         Record {
             variant: decoded.variant,
             lazy_genotypes: decoded.genotype_block,
@@ -550,7 +555,8 @@ fn write_all(
         VcfWriter::create(path, header, index_dictionary, missing).unwrap_or_else(|e| fail(e));
     match held {
         Held::Lines(spool) => {
-            let encoder = LineEncoder::new(header);
+            let encoder = LineEncoder::new(header, MissingFields::default());
+            let info_types = htsjdk_vcf::record_parse::InfoTypes::new(header);
             let lines = spool
                 .into_lines()
                 .unwrap_or_else(|e| die(&format!("htsjdk.samtools.util.RuntimeIOException: {e}")));
@@ -559,7 +565,7 @@ fn write_all(
                     die(&format!("htsjdk.samtools.util.RuntimeIOException: {e}"))
                 });
                 writer
-                    .add(&encoder.decode(&line, version))
+                    .add(&encoder.decode(&info_types, &line, version))
                     .unwrap_or_else(|e| fail(e));
             }
         }
@@ -785,8 +791,7 @@ fn main() {
     } else {
         MissingFields::Refuse
     };
-    let out_encoder = LineEncoder::new(&out_header);
-    let reject_encoder = LineEncoder::new(&reject_header);
+
     let index_of = |name: &str| dictionary.iter().position(|s| s.name == name).unwrap_or(0) as u32;
     let mut lifted = Held::new(&output, !disable_sort, max_records_in_ram, &tmp_dir);
     let mut rejected = Held::new(&reject, false, max_records_in_ram, &tmp_dir);
@@ -799,15 +804,17 @@ fn main() {
     } else {
         MissingFields::Allow
     };
+    let out_encoder = LineEncoder::new(&out_header, lifted_missing);
+    let reject_encoder = LineEncoder::new(&reject_header, MissingFields::Allow);
     let mut add_lifted = |record: Record, line: &mut String| {
-        if let Err(e) = out_encoder.encode(&record, lifted_missing, line) {
+        if let Err(e) = out_encoder.encode(&record, line) {
             refuse(&e.exception());
         }
         let key = (index_of(&record.variant.contig), record.variant.start);
         lifted.add(key, record, line);
     };
     let mut add_rejected = |record: Record, line: &mut String| {
-        if let Err(e) = reject_encoder.encode(&record, MissingFields::Allow, line) {
+        if let Err(e) = reject_encoder.encode(&record, line) {
             refuse(&e.exception());
         }
         rejected.add((0, 0), record, line);

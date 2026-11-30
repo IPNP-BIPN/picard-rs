@@ -182,6 +182,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let mut writer = VcfWriter::create(&output, &header, index_dictionary, Default::default())
         .or_else(thrown)?;
+    // Each input's INFO types, built once rather than for every record decoded again.
+    let headers: Vec<_> = files.iter().map(|f| f.file.header.clone()).collect();
+    let info_types: Vec<_> = headers
+        .iter()
+        .map(htsjdk_vcf::record_parse::InfoTypes::new)
+        .collect();
     for held in spool.into_lines()? {
         let held = held?;
         let input = u32::from_le_bytes(held[..4].try_into().expect("four bytes")) as usize;
@@ -191,7 +197,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let at = usize::from_le_bytes(held[4..].try_into().expect("an index"));
             whole[at].take().expect("each held once")
         };
-        writer.add(&files[input].restore(kept)).or_else(thrown)?;
+        writer
+            .add(&files[input].restore(kept, &info_types[input]))
+            .or_else(thrown)?;
     }
     writer.finish().or_else(thrown)?;
     Ok(())
