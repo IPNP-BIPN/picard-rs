@@ -16,12 +16,14 @@ arguments on the same files and get the same output files, without Java.
 ### Prebuilt binaries
 
 Download the archive for your platform from the
-[latest release](https://github.com/IPNP-BIPN/picard-rs/releases/latest). There is one per
-platform (Linux x86-64, Linux arm64, macOS arm64), each with a `.sha256` file beside it.
+[latest release](https://github.com/IPNP-BIPN/picard-rs/releases/latest), with the `.sha256` file
+beside it. v0.2.0 has only the Linux arm64 archive, because its x86-64 Linux and macOS builds
+failed (no nasm for ISA-L). The release workflow now builds all three: Linux x86-64, Linux arm64
+and macOS arm64.
 
 ```bash
 VERSION=v0.2.0
-TARGET=x86_64-unknown-linux-gnu   # or aarch64-unknown-linux-gnu, aarch64-apple-darwin
+TARGET=aarch64-unknown-linux-gnu   # from the next release: also x86_64-unknown-linux-gnu, aarch64-apple-darwin
 curl -LO https://github.com/IPNP-BIPN/picard-rs/releases/download/$VERSION/picard-rs-$VERSION-$TARGET.tar.gz
 tar -xzf picard-rs-$VERSION-$TARGET.tar.gz
 export PATH="$PWD/picard-rs-$VERSION-$TARGET/bin:$PATH"
