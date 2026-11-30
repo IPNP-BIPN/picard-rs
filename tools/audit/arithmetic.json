@@ -8,6 +8,9 @@
    "let temp_y2 = -theta.sin() * f64::from(temp_x) + theta.cos() * f64::from(temp_y);": "unported: GtcToVcf's Math.sin, cos, tan and atan, which jmath does not port",
    "let theta = 2.0 * ((y / x).atan() / std::f64::consts::PI);": "unported: GtcToVcf's Math.sin, cos, tan and atan, which jmath does not port"
   },
+  "crates/picard-analysis/src/theoretical_sensitivity.rs": {
+   "(high | low) as f64 * f64::powi(2.0, -52)": "exact: 2^-52, the power of two nextDouble scales by"
+  },
   "crates/picard-analysis/tests/calculate_fingerprint_metrics_conformance.rs": {
    "assert!((kl_divergence(&[0.0, 0.0, 2.0], &[0.85, 0.9, 0.25]) - 8f64.ln()).abs() < 1e-9);": "test: a tolerance check or a test input, not an expected value compared bit for bit"
   },

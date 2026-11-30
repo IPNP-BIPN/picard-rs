@@ -39,6 +39,9 @@ CLASSES = ("exact:", "parse:", "not-java:", "unported:", "test:")
 TRANSCENDENTAL = re.compile(
     r"\.(exp|exp2|exp_m1|ln|ln_1p|log|log2|log10|powf|powi|cbrt|sin|cos|tan|asin|acos|atan|atan2"
     r"|sinh|cosh|tanh|asinh|acosh|atanh|hypot)\("
+    # The path form, `f64::ln(x)` or `.map(f64::exp)`, is the same call.
+    r"|\bf(32|64)::(exp|exp2|exp_m1|ln|ln_1p|log|log2|log10|powf|powi|cbrt|sin|cos|tan|asin|acos"
+    r"|atan|atan2|sinh|cosh|tanh|asinh|acosh|atanh|hypot)\b"
 )
 
 
@@ -92,12 +95,15 @@ def self_test() -> int:
             failures.append("a recorded line with no reason was not caught")
         if check(root, {"sites": {"crates/planted/src/lib.rs": {line: "test: planted"}}}):
             failures.append("a classified line was refused, or the comment was counted")
+        planted.write_text("pub fn g(x: &[f64]) -> Vec<f64> { x.iter().copied().map(f64::ln).collect() }\n")
+        if not check(root, {"sites": {}}):
+            failures.append("the path form f64::ln was not caught")
         planted.write_text("pub fn f(x: f64) -> f64 { x }\n")
         if not check(root, {"sites": {"crates/planted/src/lib.rs": {line: "test: planted"}}}):
             failures.append("a recorded line that is gone was not caught")
     for failure in failures:
         print(failure)
-    print(f"self-test: 4 plants, {len(failures)} problem(s)")
+    print(f"self-test: 5 plants, {len(failures)} problem(s)")
     return 1 if failures else 0
 
 

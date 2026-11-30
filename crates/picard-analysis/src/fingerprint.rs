@@ -600,7 +600,7 @@ impl Probs {
                 }
                 normalized_log_likelihoods(ll)
             }
-            Evidence::Genotype { likelihoods, .. } => likelihoods.map(f64::log10),
+            Evidence::Genotype { likelihoods, .. } => likelihoods.map(jmath::math::log10),
         }
     }
 
@@ -724,7 +724,7 @@ impl Probs {
                     second = p;
                 }
             }
-            f64::log10(biggest) - f64::log10(second)
+            jmath::math::log10(biggest) - jmath::math::log10(second)
         }
     }
 
