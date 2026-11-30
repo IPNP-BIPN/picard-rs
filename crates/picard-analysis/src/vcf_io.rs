@@ -243,6 +243,10 @@ impl Encoders {
     /// A raw site's line: its columns as read, after the header check the encoder makes, FILTER
     /// in the line's order and then INFO in its (sorted) order.
     fn encode_raw(&self, record: &Record, site: &str, out: &mut String) -> Result<(), EncodeError> {
+        assert!(
+            !site.is_empty(),
+            "a record read by raw_positions is not written"
+        );
         if let Some((info_ids, filter_ids)) = &self.declared {
             let mut columns = site.splitn(NUM_STANDARD_FIELDS, '\t').skip(6);
             let (filter, info) = (columns.next().unwrap_or("."), columns.next().unwrap_or("."));
@@ -1186,6 +1190,8 @@ struct TextSource {
     exhausted: bool,
     /// Whether a line may keep its site columns raw: see [`VcfReader::raw_sites`].
     raw: bool,
+    /// Whether those columns are never written: see [`VcfReader::raw_positions`].
+    positions: bool,
 }
 
 /// A line read ahead: its bytes (what [`VcfReader::keep`] keeps), where it began, and how it
@@ -1438,8 +1444,10 @@ pub fn raw_record(line: &str, header: &VcfHeader, types: &RawTypes) -> Option<Re
 }
 
 /// What [`raw_sites`] asks of an INFO id: whether its first declaration is a Flag, as the
-/// codec's `InfoTypes` decides; absent when the header does not declare it.
-pub struct RawTypes(foldhash::HashMap<String, bool>);
+/// codec's `InfoTypes` decides; absent when the header does not declare it. The second field says
+/// whether the site columns are kept to be written: a reader whose records are never written
+/// checks the grammar alone ([`VcfReader::raw_positions`]).
+pub struct RawTypes(foldhash::HashMap<String, bool>, bool);
 
 impl RawTypes {
     pub fn new(header: &VcfHeader) -> Self {
@@ -1456,7 +1464,7 @@ impl RawTypes {
                 }
             }
         }
-        RawTypes(flags)
+        RawTypes(flags, true)
     }
 }
 
@@ -1536,7 +1544,10 @@ fn raw_sites(
     } else {
         value / -10.0
     };
-    let written = if !variant.has_log10_p_error() {
+    let keep = types.1;
+    let written = if !keep {
+        String::new()
+    } else if !variant.has_log10_p_error() {
         ".".to_string()
     } else if let Some(written) =
         plain_qual(qual).filter(|_| variant.phred_scaled_qual().to_bits() == value.to_bits())
@@ -1604,7 +1615,9 @@ fn raw_sites(
     let (qual_at, info_end) = (at(qual), at(info) + info.len());
     // QUAL is the one column the encoder rewrites in place (`626.4` is `626.40`): it is written
     // as the encoder writes it, around the columns as read.
-    let site = if written == qual {
+    let site = if !keep {
+        String::new()
+    } else if written == qual {
         line[..info_end].to_string()
     } else {
         [
@@ -1712,7 +1725,11 @@ impl TextSource {
         let (samples, sorted, lazy) = (&self.samples, self.sorted, self.lazy);
         // The header's INFO types, once for all the lines read ahead.
         let info_types = htsjdk_vcf::record_parse::InfoTypes::new(&file.header);
-        let raw_types = self.raw.then(|| RawTypes::new(&file.header));
+        let raw_types = self.raw.then(|| {
+            let mut types = RawTypes::new(&file.header);
+            types.1 = !self.positions;
+            types
+        });
         let decoded: Vec<Ahead> = lines
             .into_par_iter()
             .with_min_len(256)
@@ -1819,6 +1836,7 @@ impl VcfReader {
             ahead_number: 0,
             exhausted: false,
             raw: false,
+            positions: false,
         };
 
         // The header is every `##` line and the one after them, which `read_header_frame` takes
@@ -1975,6 +1993,16 @@ impl VcfReader {
     pub fn raw_sites(&mut self) {
         if let Source::Text(source) = &mut self.source {
             source.raw = true;
+        }
+    }
+
+    /// [`VcfReader::raw_sites`] for a tool that writes no record: the lines are checked and
+    /// decoded as there, but their site columns are not kept, and a record read so cannot be
+    /// written.
+    pub fn raw_positions(&mut self) {
+        if let Source::Text(source) = &mut self.source {
+            source.raw = true;
+            source.positions = true;
         }
     }
 
