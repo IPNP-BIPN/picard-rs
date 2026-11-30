@@ -85,55 +85,85 @@ pub struct Options {
     pub input_sample_file_map: Option<String>,
 }
 
-/// `ConcurrentHashMap(initialCapacity)` filled in this order, then iterated: the table starts at
-/// `tableSizeFor(c + c/2 + 1)`, doubles when the count reaches three quarters of it, and a resize
-/// moves the nodes before a bin's last run to the FRONT of their new bin, in reverse.
-pub fn concurrent_hash_order<T>(items: Vec<(i32, T)>, initial_capacity: usize) -> Vec<T> {
+/// `new ConcurrentHashMap(initialCapacity)` given one `putAll` per file, then iterated (JDK 17).
+/// The table starts at `tableSizeFor((int) (1 + initialCapacity / 0.75))`; each `putAll` first
+/// presizes it (`tryPresize`: at least `tableSizeFor(s + s/2 + 1)` for `s` entries, which on a
+/// fresh table ends one doubling past that), then puts each entry: a key already present keeps
+/// its node and takes the new value, a new one joins the end of its bin, and the table doubles
+/// whenever the count reaches three quarters of it. A resize moves the nodes before a bin's last
+/// run to the FRONT of their new bin, in reverse. No treeification: bins stay under eight.
+pub fn concurrent_hash_order<T>(
+    files: Vec<Vec<(i32, T)>>,
+    initial_capacity: usize,
+    same: impl Fn(&T, &T) -> bool,
+) -> Vec<T> {
+    type Table<T> = Vec<Vec<(usize, T)>>;
     let spread = |h: i32| ((h ^ ((h as u32) >> 16) as i32) & 0x7fff_ffff) as usize;
-    let wanted = initial_capacity + (initial_capacity >> 1) + 1;
-    let mut n = wanted.next_power_of_two().max(1);
-    let mut size_ctl = n - (n >> 2);
-    let mut table: Vec<Vec<(usize, T)>> = (0..n).map(|_| Vec::new()).collect();
-    let mut count = 0usize;
-    for (hash, item) in items {
-        let h = spread(hash);
-        table[h & (n - 1)].push((h, item));
-        count += 1;
-        if count >= size_ctl {
-            let mut next: Vec<Vec<(usize, T)>> = (0..2 * n).map(|_| Vec::new()).collect();
-            for (i, bin) in table.into_iter().enumerate() {
-                if bin.is_empty() {
-                    continue;
-                }
-                let bits: Vec<bool> = bin.iter().map(|(h, _)| h & n != 0).collect();
-                let mut last_run = 0;
-                for k in 1..bits.len() {
-                    if bits[k] != bits[k - 1] {
-                        last_run = k;
-                    }
-                }
-                let mut low: Vec<(usize, T)> = Vec::new();
-                let mut high: Vec<(usize, T)> = Vec::new();
-                let mut nodes: Vec<(usize, T)> = bin;
-                let tail: Vec<(usize, T)> = nodes.split_off(last_run);
-                if bits[last_run] {
-                    high.extend(tail);
-                } else {
-                    low.extend(tail);
-                }
-                for node in nodes {
-                    if node.0 & n == 0 {
-                        low.insert(0, node);
-                    } else {
-                        high.insert(0, node);
-                    }
-                }
-                next[i] = low;
-                next[i + n] = high;
+    fn transfer<T>(table: Table<T>) -> Table<T> {
+        let n = table.len();
+        let mut next: Table<T> = (0..2 * n).map(|_| Vec::new()).collect();
+        for (i, mut nodes) in table.into_iter().enumerate() {
+            if nodes.is_empty() {
+                continue;
             }
-            table = next;
-            n *= 2;
-            size_ctl = n - (n >> 2);
+            let high_bit = |h: usize| h & n != 0;
+            let mut last_run = 0;
+            for k in 1..nodes.len() {
+                if high_bit(nodes[k].0) != high_bit(nodes[k - 1].0) {
+                    last_run = k;
+                }
+            }
+            let tail = nodes.split_off(last_run);
+            let (mut low, mut high) = if high_bit(tail[0].0) {
+                (Vec::new(), tail)
+            } else {
+                (tail, Vec::new())
+            };
+            for node in nodes {
+                if high_bit(node.0) {
+                    high.insert(0, node);
+                } else {
+                    low.insert(0, node);
+                }
+            }
+            next[i] = low;
+            next[i + n] = high;
+        }
+        next
+    }
+    let three_quarters = |n: usize| n - (n >> 2);
+    let mut size_ctl = ((1.0 + initial_capacity as f32 / 0.75) as usize).next_power_of_two();
+    let mut table: Table<T> = Vec::new();
+    let mut count = 0usize;
+    for file in files {
+        // `tryPresize(m.size())`.
+        let wanted = (file.len() + (file.len() >> 1) + 1).next_power_of_two();
+        loop {
+            if table.is_empty() {
+                let n = size_ctl.max(wanted);
+                table = (0..n).map(|_| Vec::new()).collect();
+                size_ctl = three_quarters(n);
+            } else if wanted <= size_ctl {
+                break;
+            } else {
+                table = transfer(table);
+                size_ctl = three_quarters(table.len());
+            }
+        }
+        for (hash, item) in file {
+            let h = spread(hash);
+            let n = table.len();
+            let bin = &mut table[h & (n - 1)];
+            if let Some(node) = bin.iter_mut().find(|(_, t)| same(t, &item)) {
+                node.1 = item;
+                continue;
+            }
+            bin.push((h, item));
+            count += 1;
+            while count >= size_ctl {
+                table = transfer(table);
+                size_ctl = three_quarters(table.len());
+            }
         }
     }
     table.into_iter().flatten().map(|(_, item)| item).collect()
@@ -173,9 +203,12 @@ pub fn merge_by(
             None => groups.push((key, vec![entry])),
         }
     }
+    // `groupingBy` fills its `HashMap` with `computeIfAbsent`, which puts a new key at the head
+    // of its bin: within a bin, the last group seen comes first.
     let groups = java_hash_order(
         groups
             .into_iter()
+            .rev()
             .map(|(k, l)| (string_hash_code(&k), (k, l)))
             .collect(),
     );
@@ -267,7 +300,7 @@ fn fingerprint_files_indexed(
     index_map: &[(String, String)],
     random: &mut SharedRandom,
 ) -> Result<Vec<(IdDetails, Fingerprint)>, String> {
-    let mut collected: Vec<(i32, (IdDetails, Fingerprint))> = Vec::new();
+    let mut collected: Vec<Vec<(i32, (IdDetails, Fingerprint))>> = Vec::new();
     for file in files {
         // Each file is fingerprinted in a task of `fingerprintFiles`' pool, and whatever the task
         // throws comes out of `ExecutorCompletionService.take().get()` as `Failed to fingerprint`.
@@ -280,14 +313,17 @@ fn fingerprint_files_indexed(
             random,
         )
         .map_err(|_| "picard.PicardException: Failed to fingerprint".to_string())?;
-        for (details, fp) in found {
-            match collected.iter().position(|(_, (d, _))| d.same(&details)) {
-                Some(at) => collected[at].1 .1 = fp,
-                None => collected.push((details.hash_code(), (details, fp))),
-            }
-        }
+        // Each task's map goes into the shared one with `putAll`.
+        collected.push(
+            found
+                .into_iter()
+                .map(|(details, fp)| (details.hash_code(), (details, fp)))
+                .collect(),
+        );
     }
-    Ok(concurrent_hash_order(collected, files.len()))
+    Ok(concurrent_hash_order(collected, files.len(), |a, b| {
+        a.0.same(&b.0)
+    }))
 }
 
 /// One task of `fingerprintFiles`' pool: the fingerprints of one SAM, BAM, CRAM or VCF.
@@ -987,10 +1023,58 @@ mod tests {
     }
 
     #[test]
-    fn a_concurrent_map_resizes_at_three_quarters() {
-        // Two files size the table at four, so the third entry resizes it to eight: 5 and 1 shared
-        // bucket 1, and the split sends 5 to bucket 5 while 1 stays.
-        let order = concurrent_hash_order(vec![(2, "two"), (5, "five"), (1, "one")], 2);
-        assert_eq!(order, vec!["one", "two", "five"]);
+    fn merged_groups_tie_in_a_bin_as_grouping_by_leaves_them() {
+        // "s010" and "s098" hash 256 apart, so they share a bin, as their details do. Picard 3.5.0
+        // writes s098 first for a file that lists s010 first (CrosscheckFingerprints, fp_many.vcf).
+        let entry = |sample: &str| {
+            let details = IdDetails {
+                sample: Some(sample.to_string()),
+                file: Some("file:///x.vcf".to_string()),
+                ..IdDetails::default()
+            };
+            (
+                details,
+                Fingerprint::new(Some(sample.to_string()), None, None),
+            )
+        };
+        let merged = merge_by(vec![entry("s010"), entry("s098")], DataType::Sample);
+        let samples: Vec<_> = merged.iter().map(|(d, _)| d.sample.as_deref()).collect();
+        assert_eq!(samples, [Some("s098"), Some("s010")]);
+    }
+
+    const JAVA_ONE: [u32; 4] = [3, 1, 2, 0];
+    const JAVA_TWO_SECOND: &[(u32, i32)] = &[
+        (1, 17),
+        (3, 49),
+        (4, 65),
+        (5, 2),
+        (6, 34),
+        (7, 66),
+        (8, 5),
+        (9, 6),
+        (10, 7),
+        (11, 8),
+    ];
+    const JAVA_TWO: [u32; 12] = [0, 2, 4, 5, 6, 7, 8, 9, 10, 11, 1, 3];
+
+    #[test]
+    fn a_concurrent_map_iterates_as_java_17s_does() {
+        // Orders printed by JDK 17's `ConcurrentHashMap` for these `putAll`s (key id, hash).
+        let run = |capacity: usize, files: &[&[(u32, i32)]]| -> Vec<u32> {
+            let files = files
+                .iter()
+                .map(|f| f.iter().map(|&(id, h)| (h, id)).collect())
+                .collect();
+            concurrent_hash_order(files, capacity, |a, b| a == b)
+        };
+        // One `putAll` presizes a fresh table past its need: four entries land in a table of 16,
+        // not 8, so 3 and 11 stay apart.
+        assert_eq!(run(1, &[&[(0, 11), (1, 3), (2, 19), (3, 1)]]), JAVA_ONE);
+        // A second, larger `putAll` resizes the table, reversing the moved head of each bin; a key
+        // put again keeps its place.
+        assert_eq!(
+            run(2, &[&[(0, 1), (1, 17), (2, 33)], JAVA_TWO_SECOND]),
+            JAVA_TWO
+        );
     }
 }
