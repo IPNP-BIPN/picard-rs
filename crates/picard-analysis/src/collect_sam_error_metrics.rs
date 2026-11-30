@@ -1199,7 +1199,7 @@ fn java_g(value: f64) -> String {
     if value == 0.0 {
         return "0.00000".to_string();
     }
-    let exponent = value.abs().log10().floor() as i32;
+    let exponent = jmath::math::log10(value.abs()).floor() as i32;
     if (-4..6).contains(&exponent) {
         format!("{:.*}", (5 - exponent).max(0) as usize, value)
     } else {

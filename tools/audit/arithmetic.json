@@ -1,0 +1,23 @@
+{
+ "$comment": "Every host transcendental line in crates/, with its class and reason (tools/audit/arithmetic.py). Math.* is fdlibm through jmath (htsjdk-rs decision 0052); nothing here stands for one.",
+ "sites": {
+  "crates/picard-analysis/src/gtc_to_vcf.rs": {
+   "* jmath::strict_math::pow(r_over_x * normalized_theta.cos(), -2.0);": "unported: GtcToVcf's Math.sin, cos, tan and atan, which jmath does not port",
+   "let r_over_x = 1.0 + normalized_theta.tan();": "unported: GtcToVcf's Math.sin, cos, tan and atan, which jmath does not port",
+   "let temp_x2 = theta.cos() * f64::from(temp_x) + theta.sin() * f64::from(temp_y);": "unported: GtcToVcf's Math.sin, cos, tan and atan, which jmath does not port",
+   "let temp_y2 = -theta.sin() * f64::from(temp_x) + theta.cos() * f64::from(temp_y);": "unported: GtcToVcf's Math.sin, cos, tan and atan, which jmath does not port",
+   "let theta = 2.0 * ((y / x).atan() / std::f64::consts::PI);": "unported: GtcToVcf's Math.sin, cos, tan and atan, which jmath does not port"
+  },
+  "crates/picard-analysis/tests/calculate_fingerprint_metrics_conformance.rs": {
+   "assert!((kl_divergence(&[0.0, 0.0, 2.0], &[0.85, 0.9, 0.25]) - 8f64.ln()).abs() < 1e-9);": "test: a tolerance check or a test input, not an expected value compared bit for bit"
+  },
+  "crates/picard-analysis/tests/check_fingerprint_conformance.rs": {
+   "assert!((block.no_swap - priors[0].log10()).abs() < 1e-12);": "test: a tolerance check or a test input, not an expected value compared bit for bit",
+   "assert!((block.swap - 2.0 * priors[0].log10()).abs() < 1e-12);": "test: a tolerance check or a test input, not an expected value compared bit for bit",
+   "priors.iter().sum::<f64>().log10()": "test: a tolerance check or a test input, not an expected value compared bit for bit"
+  },
+  "crates/picard-analysis/tests/convert_artifact_to_oxog_conformance.rs": {
+   "assert_eq!(round(-10.0 * (1e-10f64).log10()), \"100\");": "test: a tolerance check or a test input, not an expected value compared bit for bit"
+  }
+ }
+}

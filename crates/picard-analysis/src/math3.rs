@@ -21,6 +21,10 @@
 // rounds them the way Java's parser does.
 #![allow(clippy::excessive_precision)]
 
+// Commons Math's `Gamma` calls `FastMath`, not `Math`: its own tables and polynomials, which
+// `jmath::fast_math` ports. The host libm is neither.
+use jmath::fast_math;
+
 /// `Gamma.LANCZOS_G`.
 const LANCZOS_G: f64 = 607.0 / 128.0;
 
@@ -131,7 +135,7 @@ pub fn inv_gamma_1p_m1(x: f64) -> f64 {
 
 /// `Gamma.logGamma1p`.
 pub fn log_gamma_1p(x: f64) -> f64 {
-    -inv_gamma_1p_m1(x).ln_1p()
+    -fast_math::log1p(inv_gamma_1p_m1(x))
 }
 
 /// `Gamma.lanczos`.
@@ -149,7 +153,7 @@ pub fn log_gamma(x: f64) -> f64 {
         return f64::NAN;
     }
     if x < 0.5 {
-        return log_gamma_1p(x) - x.ln();
+        return log_gamma_1p(x) - fast_math::log(x);
     }
     if x <= 2.5 {
         return log_gamma_1p((x - 0.5) - 0.5);
@@ -160,11 +164,11 @@ pub fn log_gamma(x: f64) -> f64 {
         for index in 1..=n {
             product *= x - f64::from(index);
         }
-        return log_gamma_1p(x - f64::from(n + 1)) + product.ln();
+        return log_gamma_1p(x - f64::from(n + 1)) + fast_math::log(product);
     }
     let sum = lanczos(x);
     let tmp = x + LANCZOS_G + 0.5;
-    ((x + 0.5) * tmp.ln()) - tmp + HALF_LOG_2_PI + (sum / x).ln()
+    ((x + 0.5) * fast_math::log(tmp)) - tmp + HALF_LOG_2_PI + fast_math::log(sum / x)
 }
 
 /// `ContinuedFraction.evaluate`, for the fraction the upper gamma uses.
@@ -227,7 +231,7 @@ pub fn regularized_gamma_p(a: f64, x: f64) -> f64 {
     if sum.is_infinite() {
         return 1.0;
     }
-    (-x + (a * x.ln()) - log_gamma(a)).exp() * sum
+    fast_math::exp(-x + (a * fast_math::log(x)) - log_gamma(a)) * sum
 }
 
 /// `Gamma.regularizedGammaQ`, the upper tail.
@@ -242,7 +246,7 @@ pub fn regularized_gamma_q(a: f64, x: f64) -> f64 {
         return 1.0 - regularized_gamma_p(a, x);
     }
     let fraction = 1.0 / continued_fraction(a, x, DEFAULT_EPSILON, MAX_ITERATIONS);
-    (-x + (a * x.ln()) - log_gamma(a)).exp() * fraction
+    fast_math::exp(-x + (a * fast_math::log(x)) - log_gamma(a)) * fraction
 }
 
 /// `ChiSquaredDistribution.cumulativeProbability`, which is the gamma distribution's with a shape
