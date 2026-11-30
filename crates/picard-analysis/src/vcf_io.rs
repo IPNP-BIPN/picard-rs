@@ -1333,6 +1333,8 @@ fn decode_at(
         let (variant, sites) = raw_sites(line, &parts, &file.header, types)?;
         Some((variant, sites, parts.get(NUM_STANDARD_FIELDS).copied()))
     });
+    // The raw path has split the line already: its block is the one to copy.
+    let raw_block = fast.as_ref().map(|(_, _, block)| block.map(str::to_string));
     let (mut variant, genotype_block, raw_sites) = match fast {
         Some((variant, sites, block)) => (variant, block.map(str::to_string), Some(sites)),
         None => {
@@ -1371,10 +1373,12 @@ fn decode_at(
     }
     let lazy_genotypes = lazy
         .then(|| {
-            split_condensed_borrowed(line, '\t', NUM_STANDARD_FIELDS + 1, true)
-                .into_iter()
-                .nth(NUM_STANDARD_FIELDS)
-                .map(str::to_string)
+            raw_block.unwrap_or_else(|| {
+                split_condensed_borrowed(line, '\t', NUM_STANDARD_FIELDS + 1, true)
+                    .into_iter()
+                    .nth(NUM_STANDARD_FIELDS)
+                    .map(str::to_string)
+            })
         })
         .flatten();
     Ok(Some(Record {
@@ -1389,7 +1393,7 @@ fn decode_at(
 /// with no leading zero and at most two decimals, 15 significant digits in all: the text padded
 /// to two decimals, or without them when they are zero. That double is within 0.5 ulp of the
 /// text, far inside the 0.005 that rounding to two places forgives. `None` for any other text.
-fn plain_qual(text: &str) -> Option<String> {
+fn plain_qual(text: &str) -> Option<std::borrow::Cow<'_, str>> {
     let (whole, decimals) = text.split_once('.').unwrap_or((text, ""));
     let digits = |part: &str| part.bytes().all(|b| b.is_ascii_digit());
     let plain = !whole.is_empty()
@@ -1403,9 +1407,11 @@ fn plain_qual(text: &str) -> Option<String> {
         return None;
     }
     Some(if decimals.bytes().all(|b| b == b'0') {
-        whole.to_string()
+        whole.into()
+    } else if decimals.len() == 2 {
+        text.into()
     } else {
-        format!("{whole}.{decimals:0<2}")
+        format!("{whole}.{decimals}0").into()
     })
 }
 
@@ -1514,7 +1520,7 @@ fn raw_sites(
         plain_qual(qual).filter(|_| variant.phred_scaled_qual().to_bits() == value.to_bits())
     {
         // The double came back from `/ -10 * -10` unchanged, so it prints as its text does.
-        written
+        written.into_owned()
     } else {
         format_qual_value(variant.phred_scaled_qual())
     };
