@@ -44,16 +44,19 @@ pub fn raw() -> Vec<String> {
 /// Barclay's arguments are help, not options, and every tool has them.
 const BARCLAY_COMMON: [&str; 5] = ["h", "help", "version", "showHidden", "arguments_file"];
 
-/// `--NAME value` and `-SHORT value` words as `NAME=value` and `SHORT=value`, for the names `tool`
-/// declares. A `Boolean` option takes the next word only when it is `true` or `false`, in any case;
-/// alone it is true, as Barclay reads a flag. A word that is not a declared option (`-h`, a name
-/// the tool lacks, `--X=1`) is left as it is, for `argument_check` to answer.
+/// `--NAME value`, `-SHORT value` and `--NAME=value` words as `NAME=value` and `SHORT=value`, for
+/// the names `tool` declares. A `Boolean` option takes the next word only when it is `true` or
+/// `false`, in any case; alone it is true, as Barclay reads a flag. A word that is not a declared
+/// option (`-h`, a name the tool lacks) is left as it is, for `argument_check` to answer.
 pub fn from_barclay(tool: &str, words: &[String]) -> Vec<String> {
     let mut out = Vec::with_capacity(words.len());
     let mut words = words.iter().peekable();
     while let Some(word) = words.next() {
-        let name = word.trim_start_matches('-');
-        let full = (word.starts_with('-') && !name.is_empty() && !name.contains('='))
+        let (name, attached) = match word.trim_start_matches('-').split_once('=') {
+            Some((name, value)) => (name, Some(value)),
+            None => (word.trim_start_matches('-'), None),
+        };
+        let full = (word.starts_with('-') && !name.is_empty())
             .then_some(name)
             .filter(|name| !BARCLAY_COMMON.contains(name))
             .and_then(|name| crate::argument_check::full_name(tool, &name.to_uppercase()));
@@ -61,6 +64,11 @@ pub fn from_barclay(tool: &str, words: &[String]) -> Vec<String> {
             out.push(word.clone());
             continue;
         };
+        // jopt-simple, under Barclay, reads `--NAME=value` as `--NAME value`.
+        if let Some(value) = attached {
+            out.push(format!("{name}={value}"));
+            continue;
+        }
         let value = if crate::argument_check::is_boolean(tool, full) {
             match words.peek() {
                 Some(next)
@@ -191,10 +199,15 @@ mod tests {
             from_barclay("SortSam", &words("--CREATE_INDEX false --QUIET TRUE -I x")),
             words("CREATE_INDEX=false QUIET=TRUE I=x")
         );
-        // Help, an undeclared name and an embedded `=` are left for argument_check to answer.
+        // An attached value is read as a separate one is.
         assert_eq!(
-            from_barclay("SortSam", &words("-h --NOPE 1 --INPUT=x")),
-            words("-h --NOPE 1 --INPUT=x")
+            from_barclay("SortSam", &words("--INPUT=x -SO=coordinate --CREATE_INDEX=false")),
+            words("INPUT=x SO=coordinate CREATE_INDEX=false")
+        );
+        // Help and an undeclared name are left for argument_check to answer.
+        assert_eq!(
+            from_barclay("SortSam", &words("-h --NOPE 1 --NOPE=2")),
+            words("-h --NOPE 1 --NOPE=2")
         );
         // A legacy line is untouched.
         assert_eq!(
