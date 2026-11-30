@@ -1022,6 +1022,49 @@ mod tests {
         assert_eq!(matrix_number(1234.0), "1,234");
     }
 
+    /// Picard 3.5.0's own maps for CrosscheckFingerprints over a 100-sample VCF (`fp_many.vcf`,
+    /// CROSSCHECK_BY=SAMPLE), dumped stage by stage from picard.jar: `fingerprintVcf`, then the
+    /// `ConcurrentHashMap` of `fingerprintFiles`, `capFingerprints`, and `mergeFingerprintsBy`.
+    /// Samples are `s` and the number; the order hangs on the file's URI, which is in the hash.
+    const PICARD_VCF: &str = "070 071 072 073 074 075 076 077 078 079 080 081 082 083 084 085 086 087 000 088 001 089 002 003 004 005 006 050 051 052 053 054 055 056 057 058 059 060 061 062 063 064 065 066 067 068 069 029 030 031 032 033 034 035 036 037 038 039 040 041 042 043 044 045 046 047 048 049 007 008 009 090 091 092 093 094 095 096 097 010 098 011 099 012 013 014 015 016 017 018 019 020 021 022 023 024 025 026 027 028";
+    const PICARD_CHM: &str = "070 071 072 073 074 075 076 077 078 079 080 081 082 083 084 085 086 087 088 089 050 051 052 053 054 055 056 057 058 059 060 061 062 063 064 065 066 067 068 069 029 030 031 032 033 034 035 036 037 038 039 040 041 042 043 044 045 046 047 048 049 007 008 009 010 011 012 013 014 015 016 017 018 019 020 021 022 023 024 025 026 027 028 000 001 002 003 004 005 006 090 091 092 093 094 095 096 097 098 099";
+    const PICARD_CAP: &str = "070 071 072 073 074 075 076 077 078 079 080 081 082 083 084 085 086 087 088 000 089 001 002 003 004 005 006 050 051 052 053 054 055 056 057 058 059 060 061 062 063 064 065 066 067 068 069 029 030 031 032 033 034 035 036 037 038 039 040 041 042 043 044 045 046 047 048 049 007 008 009 090 091 092 093 094 095 096 097 010 098 011 099 012 013 014 015 016 017 018 019 020 021 022 023 024 025 026 027 028";
+    const PICARD_MERGE: &str = "070 071 072 073 074 075 076 077 078 079 080 081 082 083 084 085 086 087 000 088 001 089 002 003 004 005 006 050 051 052 053 054 055 056 057 058 059 060 061 062 063 064 065 066 067 068 069 029 030 031 032 033 034 035 036 037 038 039 040 041 042 043 044 045 046 047 048 049 007 008 009 090 091 092 093 094 095 096 097 098 010 099 011 012 013 014 015 016 017 018 019 020 021 022 023 024 025 026 027 028";
+
+    #[test]
+    fn the_map_chain_orders_samples_as_picard_does() {
+        let uri = "file:///Users/benjamin/GATK/native-bench/metrics-nb/nonbam/fp_many.vcf";
+        let names =
+            |order: &str| -> Vec<String> { order.split(' ').map(|n| format!("s{n}")).collect() };
+        let entry = |sample: &String| {
+            let details = IdDetails {
+                sample: Some(sample.clone()),
+                file: Some(uri.to_string()),
+                ..IdDetails::default()
+            };
+            (details, Fingerprint::new(Some(sample.clone()), None, None))
+        };
+        let samples = |entries: &[(IdDetails, Fingerprint)]| -> Vec<String> {
+            entries
+                .iter()
+                .map(|(d, _)| d.sample.clone().unwrap())
+                .collect()
+        };
+        let file: Vec<_> = names(PICARD_VCF)
+            .iter()
+            .map(|s| {
+                let e = entry(s);
+                (e.0.hash_code(), e)
+            })
+            .collect();
+        let concurrent = concurrent_hash_order(vec![file], 1, |a, b| a.0.same(&b.0));
+        assert_eq!(samples(&concurrent), names(PICARD_CHM));
+        let capped = hashed(concurrent);
+        assert_eq!(samples(&capped), names(PICARD_CAP));
+        let merged = merge_by(capped, DataType::Sample);
+        assert_eq!(samples(&merged), names(PICARD_MERGE));
+    }
+
     #[test]
     fn merged_groups_tie_in_a_bin_as_grouping_by_leaves_them() {
         // "s010" and "s098" hash 256 apart, so they share a bin, as their details do. Picard 3.5.0
