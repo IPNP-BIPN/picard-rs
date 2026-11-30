@@ -201,7 +201,10 @@ mod tests {
         );
         // An attached value is read as a separate one is.
         assert_eq!(
-            from_barclay("SortSam", &words("--INPUT=x -SO=coordinate --CREATE_INDEX=false")),
+            from_barclay(
+                "SortSam",
+                &words("--INPUT=x -SO=coordinate --CREATE_INDEX=false")
+            ),
             words("INPUT=x SO=coordinate CREATE_INDEX=false")
         );
         // Help and an undeclared name are left for argument_check to answer.
