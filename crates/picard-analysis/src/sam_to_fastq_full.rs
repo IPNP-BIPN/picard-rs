@@ -583,9 +583,11 @@ fn run_into(
     // `generateAdditionalWriters`: the tag files, after the read files.
     let mut tag_writers: Vec<(Option<usize>, Vec<usize>)> = Vec::new();
     if let Some(tags) = &opts.tags {
+        // `getParentFile()`: null for a bare file name, whose tag files go to the working directory.
         let parent = opts.fastq.as_deref().and_then(|f| {
             std::path::Path::new(f)
                 .parent()
+                .filter(|p| !p.as_os_str().is_empty())
                 .map(|p| p.display().to_string())
         });
         let make = |prefix: &str, out: &mut Outputs| -> Vec<usize> {
