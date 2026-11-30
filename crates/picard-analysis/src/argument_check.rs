@@ -256,7 +256,7 @@ pub fn answer(tool: &str, args: &[String]) -> Option<Answer> {
     let declared = declared(tool)?;
     let dashed = args.iter().any(|a| a.starts_with('-'));
     if legacy_words(args) && !dashed {
-        return legacy(tool, &declared, args).or_else(|| validate(tool, args));
+        return legacy(tool, &declared, args);
     }
     if !dashed {
         // No `-` word and no `NAME=value`: Barclay's parser, and only bare words are left for it to
@@ -501,14 +501,14 @@ fn validate(tool: &str, args: &[String]) -> Option<Answer> {
             };
             format!("Argument {name} was missing: {why}")
         };
-        return Some(refusal(tool, &message));
+        return Some(barclay_refusal(tool, &message));
     }
     None
 }
 
 /// Barclay's refusal of a command line, the tool's whole usage and then `message`, as it prints an
 /// unknown argument; what `metrics_cli::refuse_validation` prints too.
-fn refusal(tool: &str, message: &str) -> Answer {
+fn barclay_refusal(tool: &str, message: &str) -> Answer {
     probe(tool, "barclay_unknown")
         .and_then(|recorded| {
             let (before, after) = recorded
@@ -527,9 +527,11 @@ fn refusal(tool: &str, message: &str) -> Answer {
         })
 }
 
-/// Barclay's positional count, which `CommandLineArgumentParser` checks of a `--NAME value` line
-/// and the legacy parser does not: the runner says (`PICARD_RS_BARCLAY_SYNTAX`) when the reference
-/// was given the `NAME=value` line in that syntax. What else is required is `validate`'s.
+/// Barclay's refusal of a `NAME=value` line left short of what it requires, read as the
+/// `--NAME value` line it stands for: `CommandLineArgumentParser`'s positional count, then
+/// `validate`. The legacy parser Picard hands a `NAME=value` line runs `ViewSam INPUT=x`, which
+/// Barclay refuses (ALIGNMENT_STATUS is required), so `check` asks this only when the runner says
+/// (`PICARD_RS_BARCLAY_SYNTAX`) that the reference was given the line in Barclay's syntax.
 pub fn missing(tool: &str, args: &[String]) -> Option<Answer> {
     // An options file holds words this cannot see, so it does not count them.
     if args.iter().any(|a| {
@@ -539,19 +541,21 @@ pub fn missing(tool: &str, args: &[String]) -> Option<Answer> {
         return None;
     }
     let bare = args.iter().filter(|a| !a.contains('=')).count();
-    let min: usize = gunzip(DECLARATIONS).lines().find_map(|line| {
+    let min: Option<usize> = gunzip(DECLARATIONS).lines().find_map(|line| {
         let f: Vec<&str> = line.split('\t').collect();
         (f.len() >= 3 && f[0] == "positional" && f[1] == tool).then(|| f[2].parse().ok())?
-    })?;
-    (bare < min).then(|| {
-        refusal(
-            tool,
-            &format!(
+    });
+    min.filter(|&min| bare < min)
+        .map(|min| {
+            barclay_refusal(
+                tool,
+                &format!(
                 "Argument Positional Argument was missing: At least {min} positional arguments \
                  must be specified."
             ),
-        )
-    })
+            )
+        })
+        .or_else(|| validate(tool, args))
 }
 
 #[cfg(test)]
@@ -567,7 +571,9 @@ mod tests {
         let answer = validate("RevertSam", &words(&["INPUT=in.bam"])).expect("refused");
         assert_eq!(answer.exit, 1);
         // The whole usage first, as Barclay prints it.
-        assert!(answer.stderr.starts_with("USAGE: RevertSam [arguments]\n\n"));
+        assert!(answer
+            .stderr
+            .starts_with("USAGE: RevertSam [arguments]\n\n"));
         assert!(answer.stderr.ends_with(
             "\nArgument OUTPUT was missing: Argument 'OUTPUT' is required unless one of \
              {[OUTPUT_MAP]} are provided\n"

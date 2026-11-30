@@ -159,7 +159,8 @@ fn no_covering_array_row_is_refused() {
         if tool == "CompareSAMs" {
             all.extend(["a.bam".to_string(), "b.bam".to_string()]);
         }
-        let refused = missing(&own, &all);
+        // Mutex partners given together are refused, which is not what this asks.
+        let refused = missing(&own, &all).filter(|a| !a.stderr.contains("in conjunction with"));
         assert!(refused.is_none(), "{tool}: {:?}", refused.map(|a| a.stderr));
     }
 }
@@ -203,7 +204,7 @@ fn a_required_argument_left_unset_is_refused_as_barclay_refuses_it() {
     ];
     for (tool, line, expected) in cases {
         let args: Vec<String> = line.split(' ').map(str::to_string).collect();
-        let got = answer(tool, &args).or_else(|| missing(tool, &args));
+        let got = missing(tool, &args);
         match expected {
             None => assert!(got.is_none(), "{tool} {line}"),
             Some(message) => {
