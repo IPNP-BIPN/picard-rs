@@ -84,6 +84,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .unwrap_or(0);
 
     let (header, records) = picard_analysis::bam_stream::Input::open(&input)?.into_parts();
+    picard_analysis::metrics_cli::check_reference_dictionary(
+        &input,
+        &header,
+        arg(&args, "REFERENCE_SEQUENCE=")
+            .or_else(|| arg(&args, "R="))
+            .as_deref(),
+    );
 
     let found = match header.attributes.get("SO") {
         Some("coordinate") => SortOrder::Coordinate,

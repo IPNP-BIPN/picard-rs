@@ -252,6 +252,7 @@ fn main() {
     }
 
     let (header, records) = open_input(&input).into_parts();
+    picard_analysis::metrics_cli::check_reference_dictionary(&input, &header, Some(&reference));
     let contigs = read_fasta_file(&reference).unwrap_or_else(|e| fail(&format!("{e:?}")));
     check_coordinate_sorted(&input, &header, assume_sorted);
 

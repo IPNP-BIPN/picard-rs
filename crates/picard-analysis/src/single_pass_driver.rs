@@ -27,6 +27,7 @@ pub fn run(
     let assume_sorted = args.bool("ASSUME_SORTED", true);
     let stop_after = args.int("STOP_AFTER", 0);
     let with_reference = args.get("REFERENCE_SEQUENCE").is_some();
+    crate::metrics_cli::check_reference_dictionary(input, header, args.get("REFERENCE_SEQUENCE"));
     check_coordinate_sorted(input, header, assume_sorted);
 
     let mut walker = ReferenceWalker::default();

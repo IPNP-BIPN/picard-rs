@@ -346,11 +346,9 @@ const UNKNOWN_SEQUENCE_LENGTH: i32 = 0;
 
 /// `SAMSequenceRecord.isSameSequence`, for two records compared **at the same dictionary index** (as
 /// `assertSequenceListsEqual` does): equal length (unless either is unknown), equal `M5` when both
-/// carry one (compared as a hex number, so case and leading zeros do not matter), else equal name.
-///
-/// The alternative-name (`AN`) cross-match that htsjdk falls back to is not reproduced; a dictionary
-/// that relies on `AN` to be considered equal is out of this slice's scope.
-fn is_same_sequence(a: &SequenceRecord, b: &SequenceRecord) -> bool {
+/// carry one (compared as a hex number, so case and leading zeros do not matter), else equal name
+/// or either one's name among the other's alternative names (`AN`, comma-separated).
+pub fn is_same_sequence(a: &SequenceRecord, b: &SequenceRecord) -> bool {
     if a.length != UNKNOWN_SEQUENCE_LENGTH
         && b.length != UNKNOWN_SEQUENCE_LENGTH
         && a.length != b.length
@@ -361,13 +359,20 @@ fn is_same_sequence(a: &SequenceRecord, b: &SequenceRecord) -> bool {
         (Some(m5a), Some(m5b)) => m5a
             .trim_start_matches('0')
             .eq_ignore_ascii_case(m5b.trim_start_matches('0')),
-        _ => a.name == b.name,
+        _ => {
+            let aliases = |r: &SequenceRecord, name: &str| {
+                r.attributes
+                    .get("AN")
+                    .is_some_and(|names| names.split(',').any(|n| n == name))
+            };
+            a.name == b.name || aliases(a, &b.name) || aliases(b, &a.name)
+        }
     }
 }
 
 /// `SequenceUtil.assertSequenceListsEqual` as a predicate: same length, and every record the same
 /// sequence at its index.
-fn dictionaries_equal(a: &[SequenceRecord], b: &[SequenceRecord]) -> bool {
+pub fn dictionaries_equal(a: &[SequenceRecord], b: &[SequenceRecord]) -> bool {
     a.len() == b.len() && a.iter().zip(b).all(|(x, y)| is_same_sequence(x, y))
 }
 
