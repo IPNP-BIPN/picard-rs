@@ -25,9 +25,9 @@ use std::io::{Read, Write};
 
 use htsjdk_bam::record::BamRecord;
 use htsjdk_bam::sam_file::read_sam_with;
-use htsjdk_bam::text_parse::{parse_line_with, ValidationStringency};
+use htsjdk_bam::text_parse::ValidationStringency;
 use picard_analysis::args::arg;
-use picard_analysis::view_sam::{keep, render, AlignmentStatus, Options, PfStatus};
+use picard_analysis::view_sam::{keep, AlignmentStatus, Options, PfStatus};
 use rayon::prelude::*;
 
 /// How many records are rendered in parallel at a time.
@@ -71,9 +71,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     // `SamReaderFactory` sniffs the stream rather than trusting the name, so a `.bam` and a `.sam`
-    // reach the same code by different doors. A BAM's records were written as SAM text and that
-    // text parsed back at LENIENT, as `view_sam` reads a SAM: each record makes the same round
-    // trip on its own.
+    // reach the same code by different doors. Either way each record is printed as
+    // `getSAMString` prints it, straight from what was read: Picard does not round-trip a BAM's
+    // records through SAM text, and neither does this.
     let mut magic = Vec::new();
     std::fs::File::open(&input)?
         .take(4)
@@ -89,25 +89,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         read.clone()
     };
-    let index_of = |name: &str| {
-        header
-            .sequences
-            .iter()
-            .position(|s| s.name == name)
-            .map(|i| i as i32)
-    };
     let line = |record: &BamRecord| -> Result<Option<String>, String> {
-        let parsed;
-        let record = if bam {
-            let text = picard_analysis::bam_stream::sam_line(&read, record)
-                .ok_or("records failed to re-encode as SAM")?;
-            parsed = parse_line_with(&text, index_of, ValidationStringency::Lenient)
-                .map_err(|e| format!("{e:?}"))?;
-            &parsed
-        } else {
-            record
-        };
-        Ok(keep(record, &options).then(|| render(&header, record)))
+        if !keep(record, &options) {
+            return Ok(None);
+        }
+        let mut text = picard_analysis::bam_stream::sam_line(&header, record)
+            .ok_or("records failed to re-encode as SAM")?;
+        text.push('\n');
+        Ok(Some(text))
     };
 
     // The whole text was built before any of it was printed, so a run that fails prints nothing:

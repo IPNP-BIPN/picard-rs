@@ -382,7 +382,8 @@ fn main() {
         gtc.auto_call_version.as_deref().unwrap_or("null"),
     );
     add("reference", &reference_path(&reference));
-    // `CommandLineProgram.getVersion()`, which is the jar's implementation version with its prefix.
+    // `CommandLineProgram.getVersion()` under `--NAME value`, the syntax this port is measured
+    // against (tools/coverage/run_array.py). Under `NAME=value` Picard writes a bare "3.5.0".
     add("picardVersion", "Version:3.5.0");
     let percentile = |p: &Option<[i32; 3]>| -> String {
         p.map(|v| v[2].to_string())

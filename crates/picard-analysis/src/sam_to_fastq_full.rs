@@ -163,7 +163,7 @@ impl Outputs {
         let sink = match File::create(&path) {
             Ok(file) => {
                 crate::stream_output::track(&path);
-                let file = BufWriter::new(file);
+                let file = BufWriter::with_capacity(crate::java_writer::BUFFER_SIZE, file);
                 if path.ends_with(".gz") {
                     Sink::Gzip(Box::new(crate::output::bgzf_writer(file)))
                 } else {
@@ -626,6 +626,9 @@ fn run_into(
     // record cannot be.
     let mut first_seen: foldhash::HashMap<String, Result<Box<[u8]>, BamRecord>> =
         foldhash::HashMap::default();
+    // The last read held, kept as it was read: in a queryname-sorted input its mate is the next
+    // record, so it is never encoded to wait. It counts as one of `first_seen`'s.
+    let mut last_held: Option<BamRecord> = None;
     for rec in records {
         if rec.flags & (SECONDARY_ALIGNMENT | SUPPLEMENTARY_ALIGNMENT) != 0
             && !opts.include_non_primary_alignments
@@ -639,14 +642,23 @@ fn run_into(
         let slot = writers.iter().position(|(g, _)| *g == group);
         let mut mate = None;
         if rec.flags & READ_PAIRED != 0 {
-            match first_seen.remove(rec.read_name.as_str()) {
+            let waiting = match last_held.take() {
+                Some(held) if held.read_name == rec.read_name => Some(Err(held)),
+                held => {
+                    last_held = held;
+                    first_seen.remove(rec.read_name.as_str())
+                }
+            };
+            match waiting {
                 // Nothing is written for a read until its mate arrives, tags included.
                 None => {
-                    let held = rec
-                        .encode()
-                        .map(Vec::into_boxed_slice)
-                        .map_err(|_| rec.clone());
-                    first_seen.insert(rec.read_name.clone(), held);
+                    if let Some(earlier) = last_held.replace(rec) {
+                        let held = earlier
+                            .encode()
+                            .map(Vec::into_boxed_slice)
+                            .map_err(|_| earlier.clone());
+                        first_seen.insert(earlier.read_name.clone(), held);
+                    }
                     continue;
                 }
                 Some(first) => {
@@ -768,10 +780,10 @@ fn run_into(
             }
         }
     }
-    if !first_seen.is_empty() && strict {
+    if (!first_seen.is_empty() || last_held.is_some()) && strict {
         return Err(format!(
             "htsjdk.samtools.SAMFormatException: SAM validation error: ERROR::MATE_NOT_FOUND:Found {} unpaired mates",
-            first_seen.len()
+            first_seen.len() + usize::from(last_held.is_some())
         ));
     }
     Ok(())
@@ -874,4 +886,56 @@ pub fn main_with(with_tags: bool) -> ! {
         std::process::exit(1);
     }
     std::process::exit(0);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use htsjdk_bam::sam_file::read_sam_with;
+    use htsjdk_bam::text_parse::ValidationStringency;
+
+    /// Pairs whose mates sit apart, and next to each other, come out as the map alone paired
+    /// them, and a read left without its mate is counted whichever of the two holds it.
+    #[test]
+    fn mates_pair_by_name_wherever_they_sit() {
+        let dir = std::env::temp_dir().join(format!("s2f-pairs-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let read =
+            |name: &str, flag: u16| format!("{name}\t{flag}\t*\t0\t0\t*\t*\t0\t0\tACGT\tIIII\n");
+        let sam = |names: &[(&str, u16)]| {
+            let text: String = std::iter::once("@HD\tVN:1.6\tSO:unsorted\n".to_string())
+                .chain(names.iter().map(|(n, f)| read(n, *f)))
+                .collect();
+            read_sam_with(&text, ValidationStringency::Lenient).unwrap()
+        };
+        let mut opts = Options::new("in.sam");
+        opts.fastq = Some(dir.join("1.fq").display().to_string());
+        opts.second_end_fastq = Some(dir.join("2.fq").display().to_string());
+        // a and c apart, b next to each other.
+        let (header, records) = sam(&[
+            ("a", 77),
+            ("b", 77),
+            ("b", 141),
+            ("c", 77),
+            ("a", 141),
+            ("c", 141),
+        ]);
+        let (out, result) = run(&header, records, &opts, true);
+        result.unwrap();
+        out.finish().unwrap();
+        let first = std::fs::read_to_string(dir.join("1.fq")).unwrap();
+        let names: Vec<&str> = first.lines().step_by(4).collect();
+        assert_eq!(names, ["@b/1", "@a/1", "@c/1"]);
+        for (input, unpaired) in [
+            (&[("a", 77), ("b", 77)][..], 2),
+            (&[("a", 77), ("b", 77), ("b", 141)], 1),
+        ] {
+            let (header, records) = sam(input);
+            let (_, result) = run(&header, records, &opts, true);
+            assert!(result
+                .unwrap_err()
+                .ends_with(&format!("Found {unpaired} unpaired mates")));
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
 }
