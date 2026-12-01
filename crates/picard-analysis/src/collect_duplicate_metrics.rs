@@ -195,3 +195,32 @@ pub fn collect(
 pub fn writes_a_histogram(rows: &[DuplicationMetrics]) -> bool {
     rows.len() == 1 && rows[0].estimated_library_size().is_some()
 }
+
+/// `finalizeAndWriteMetrics`, which this tool shares with `MarkDuplicates`: the rows, then the ROI
+/// histogram when [`writes_a_histogram`]. The set-size histograms are empty here, as nothing is
+/// marked, and an empty histogram is not printed.
+pub fn metrics_text(rows: &[DuplicationMetrics]) -> String {
+    let metrics: Vec<crate::mark_duplicates::Metrics> = rows
+        .iter()
+        .map(|row| crate::mark_duplicates::Metrics {
+            library: row.library.clone(),
+            unpaired_reads_examined: row.unpaired_reads_examined,
+            read_pairs_examined: row.read_pairs_examined,
+            secondary_or_supplementary: row.secondary_or_supplementary_reads,
+            unmapped_reads: row.unmapped_reads,
+            unpaired_read_duplicates: row.unpaired_read_duplicates,
+            read_pair_duplicates: row.read_pair_duplicates,
+            read_pair_optical_duplicates: row.read_pair_optical_duplicates,
+            percent_duplication: row.percent_duplication(),
+            estimated_library_size: row.estimated_library_size(),
+        })
+        .collect();
+    crate::mark_duplicates::duplication_metrics_text(
+        &crate::command_line::default_headers("CollectDuplicateMetrics"),
+        &metrics,
+        &[],
+        &[],
+        &[],
+        &[],
+    )
+}

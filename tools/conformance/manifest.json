@@ -1614,7 +1614,7 @@
         "legacy\tCollectInsertSizeMetrics\tH\tHISTOGRAM_FILE",
         "barclay\tBuildBamIndex\thelp",
         "positional\tCompareSAMs\t2\t2",
-        "validate\tRevertSam\tOUTPUT\tfalse\tfalse\tfalse\tOUTPUT_MAP"
+        "validate\tRevertSam\tOUTPUT\tfalse\tfalse\ttrue\tOUTPUT_MAP"
       ],
       "$expect_why": "Each phrase is a fact a wrong dump would lose: a hidden argument the legacy parser still takes, a short name that differs between the two parsers, a Barclay-only name, the one tool with positional words, and a required argument with its mutex partner.",
       "cases": [

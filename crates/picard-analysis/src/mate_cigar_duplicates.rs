@@ -181,25 +181,12 @@ pub fn mark_with_mate_cigar(
     order: SortOrder,
     options: &MateCigarOptions,
 ) -> Result<Marking, Refusal> {
-    if order != SortOrder::Coordinate {
-        return Err(Refusal::NotCoordinateSorted);
-    }
-    // The iterator's constructor refuses the strategy before it reads a record, and it refuses it
-    // whatever the file holds.
-    if options.base.scoring == crate::mark_duplicates::ScoringStrategy::SumOfBaseQualities {
-        return Err(Refusal::SumOfBaseQualitiesUnsupported);
-    }
+    refuse_up_front(order, options)?;
     let mut skipped: Vec<usize> = Vec::new();
     for (index, record) in records.iter().enumerate() {
-        if !needs_mate_cigar(record) || mate_cigar(record).is_some() {
-            continue;
+        if skips(record, options)? {
+            skipped.push(index);
         }
-        if !options.skip_pairs_with_no_mate_cigar {
-            return Err(Refusal::NoMateCigar {
-                read: record.name.clone(),
-            });
-        }
-        skipped.push(index);
     }
     // The mate-cigar path scores a pair from one end, which the base options do not say.
     let base = Options {
@@ -222,6 +209,32 @@ pub fn mark_with_mate_cigar(
     marking.optical_sets = decisions.optical_sets;
     marking.non_optical_sets = decisions.non_optical_sets;
     Ok(marking)
+}
+
+/// What both refuse before a record is read: a file not sorted by coordinate, and (the
+/// iterator's constructor) the one scoring strategy it does not take, whatever the file holds.
+pub fn refuse_up_front(order: SortOrder, options: &MateCigarOptions) -> Result<(), Refusal> {
+    if order != SortOrder::Coordinate {
+        return Err(Refusal::NotCoordinateSorted);
+    }
+    if options.base.scoring == crate::mark_duplicates::ScoringStrategy::SumOfBaseQualities {
+        return Err(Refusal::SumOfBaseQualitiesUnsupported);
+    }
+    Ok(())
+}
+
+/// Whether `record` is a pair with no `MC` and so left out, or, with the skip turned off, the
+/// refusal naming it.
+pub fn skips(record: &Record, options: &MateCigarOptions) -> Result<bool, Refusal> {
+    if !needs_mate_cigar(record) || mate_cigar(record).is_some() {
+        return Ok(false);
+    }
+    if !options.skip_pairs_with_no_mate_cigar {
+        return Err(Refusal::NoMateCigar {
+            read: record.name.clone(),
+        });
+    }
+    Ok(true)
 }
 
 /// `SimpleMarkDuplicatesWithMateCigar.doWork`, over records already in memory.
@@ -269,8 +282,13 @@ pub fn simple_mark_with_mate_cigar(
         ..options.clone()
     };
     let sets = crate::duplicate_set::mark_duplicate_sets_tracked(records, &base);
-    let mut marking =
-        crate::mark_duplicates::marking_from(records, &base, &sets.duplicate, &sets.optical, None);
+    let mut marking = crate::mark_duplicates::simple_marking_from(
+        records,
+        &base,
+        &sets.duplicate,
+        &sets.optical,
+        &sets.optical_pairs,
+    );
     marking.all_sets = sets.all_sets;
     marking.optical_sets = sets.optical_sets;
     marking.non_optical_sets = sets.non_optical_sets;

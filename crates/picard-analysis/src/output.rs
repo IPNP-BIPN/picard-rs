@@ -148,9 +148,20 @@ pub fn current() -> (u32, Deflater) {
         .unwrap_or((DEFAULT_COMPRESSION_LEVEL, Deflater::Jdk))
 }
 
-/// `SAMFileWriterFactory.makeBAMWriter` under the installed setting.
+/// The level and deflater of a BAM's records: the installed level, deflated by libdeflate whatever
+/// `USE_JDK_DEFLATER` says. What this port reproduces of a BAM is what it inflates to, not Picard's
+/// compressed bytes, and libdeflate writes those fastest at the default level. The BGZF text
+/// outputs keep Picard's deflater: their goldens are the md5 of Picard's compressed bytes.
+pub fn bam() -> (u32, Deflater) {
+    match SETTING.get() {
+        Some(&(level, _)) => (level, Deflater::Libdeflate),
+        None => current(),
+    }
+}
+
+/// `SAMFileWriterFactory.makeBAMWriter` under the installed setting, deflated as [`bam`] says.
 pub fn bam_writer<W: Write>(inner: W, header: &SamHeader) -> io::Result<BamWriter<W>> {
-    let (level, deflater) = current();
+    let (level, deflater) = bam();
     BamWriter::with_compression(inner, header, level, deflater)
 }
 

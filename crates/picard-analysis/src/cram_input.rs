@@ -241,6 +241,8 @@ mod stream_tests {
             containers += 1;
         }
         assert!(containers > 1, "{containers}");
+        // `CramReader` holds a boxed stream with drop glue, so it borrows `cram` until dropped.
+        drop(reader);
 
         let (whole_header, _, whole) = decode(&cram).unwrap();
         let (streamed_header, streamed) = stream(cram);
