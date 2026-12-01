@@ -118,6 +118,27 @@
 use htsjdk_bam::sequence::bases_equal;
 use htsjdk_metrics::file::{MetricBean, Value};
 
+/// What [`calculate_gc`] asks of a base, by byte: `bases_equal` to `G` or `C`, else to `N`.
+const GC: u8 = 1;
+const N: u8 = 2;
+
+/// [`GC`] or [`N`] for every byte, from `bases_equal` itself, once: it is asked of every window.
+fn classes() -> &'static [u8; 256] {
+    static CLASSES: std::sync::OnceLock<[u8; 256]> = std::sync::OnceLock::new();
+    CLASSES.get_or_init(|| {
+        std::array::from_fn(|b| {
+            let b = b as u8;
+            if bases_equal(b, b'G') || bases_equal(b, b'C') {
+                GC
+            } else if bases_equal(b, b'N') {
+                N
+            } else {
+                0
+            }
+        })
+    })
+}
+
 /// `GcBiasUtils.CalculateGcState`.
 ///
 /// The state is what makes the window incremental, and the whole asymmetry above lives in the
@@ -165,6 +186,7 @@ impl Default for CalculateGcState {
 /// `start..end` is half-open, as the Java's `startIndex` to `endIndex`: the first call counts
 /// the whole window, every later call assumes the window moved right by exactly one base.
 pub fn calculate_gc(bases: &[u8], start: usize, end: usize, state: &mut CalculateGcState) -> i32 {
+    let class = classes();
     if state.init {
         state.init = false;
         state.gc_count = 0;
@@ -172,15 +194,15 @@ pub fn calculate_gc(bases: &[u8], start: usize, end: usize, state: &mut Calculat
         // The Java's `for (int i = startIndex; i < endIndex; ++i)`; `&base` copies each byte
         // out of the slice. `bases_equal` is `SequenceUtil.basesEqual`, which ignores case.
         for &base in &bases[start..end] {
-            if bases_equal(base, b'G') || bases_equal(base, b'C') {
-                state.gc_count += 1;
-            } else if bases_equal(base, b'N') {
-                state.n_count += 1;
+            match class[base as usize] {
+                GC => state.gc_count += 1,
+                N => state.n_count += 1,
+                _ => {}
             }
         }
     } else {
         let new_base = bases[end - 1];
-        if bases_equal(new_base, b'G') || bases_equal(new_base, b'C') {
+        if class[new_base as usize] == GC {
             state.gc_count += 1;
         } else if new_base == b'N' {
             // Raw byte comparison, not `bases_equal`. This is the asymmetry; see the module note.
@@ -188,10 +210,10 @@ pub fn calculate_gc(bases: &[u8], start: usize, end: usize, state: &mut Calculat
         }
 
         // The base that left the window: the previous call's first base, saved below.
-        if bases_equal(state.prior_base, b'G') || bases_equal(state.prior_base, b'C') {
-            state.gc_count -= 1;
-        } else if bases_equal(state.prior_base, b'N') {
-            state.n_count -= 1;
+        match class[state.prior_base as usize] {
+            GC => state.gc_count -= 1,
+            N => state.n_count -= 1,
+            _ => {}
         }
     }
     state.prior_base = bases[start];

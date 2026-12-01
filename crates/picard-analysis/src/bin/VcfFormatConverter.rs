@@ -89,6 +89,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         || is_compressed_vcf(&output)
         || picard_analysis::vcf_io::is_bcf(&output)
     {
+        // A text output copies each site as read; BCF needs the INFO decoded.
+        if !picard_analysis::vcf_io::is_bcf(&output) {
+            vcf.raw_sites();
+        }
         vcf.copy_to(&output, &header, index_dictionary, Ok);
     } else {
         vcf.fail(

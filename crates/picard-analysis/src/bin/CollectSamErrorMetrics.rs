@@ -341,12 +341,17 @@ fn main() {
     // One coordinate for every contig: `offsets[i] + position`, a position between contigs so a
     // position of zero never lands on the last base of the one before.
     let mut offsets: Vec<i32> = Vec::new();
-    let mut joined: Vec<u8> = Vec::new();
-    for contig in &contigs {
-        offsets.push(joined.len() as i32);
-        joined.extend_from_slice(&contig.bases);
-        joined.push(b'N');
-    }
+    let mut joined: Vec<u8> = Vec::with_capacity(contigs.iter().map(|c| c.bases.len() + 1).sum());
+    // Each contig's bases are let go once copied: only the names are read after.
+    let contigs: Vec<String> = contigs
+        .into_iter()
+        .map(|contig| {
+            offsets.push(joined.len() as i32);
+            joined.extend_from_slice(&contig.bases);
+            joined.push(b'N');
+            contig.name
+        })
+        .collect();
     let contig_of = |position: i32| -> (i32, i32) {
         let index = offsets.partition_point(|&offset| offset < position) - 1;
         (index as i32, position - offsets[index])
@@ -391,6 +396,7 @@ fn main() {
             first_strand_copies: attribute(record, b"aD"),
             second_strand_copies: attribute(record, b"bD"),
             both_strands_copies: attribute(record, b"cD"),
+            gc_cache: Default::default(),
         }
     };
 
@@ -406,7 +412,7 @@ fn main() {
             if f.len() < 7 || !(f[6] == "." || f[6] == "PASS") {
                 continue;
             }
-            let Some(index) = contigs.iter().position(|c| c.name == f[0]) else {
+            let Some(index) = contigs.iter().position(|name| name == f[0]) else {
                 continue;
             };
             let start: i32 = f[1].parse().unwrap_or(0);
@@ -416,6 +422,9 @@ fn main() {
         }
     }
 
+    // Looked up once per locus.
+    known_sites.sort_unstable();
+    known_sites.dedup();
     let options = Options {
         min_mapping_q: min_mapping_q.clamp(0, 255) as u8,
         min_base_q: min_base_q.clamp(0, 255) as u8,
@@ -435,13 +444,19 @@ fn main() {
     // INTERVAL_ITERATOR without a VCF, which throws at the first counted locus, is piled up whole
     // too, so it throws once the whole file is read, as it did.
     //
-    // Loci per batch: enough to keep every core busy, few enough that the observations they hold
-    // stay in tens of megabytes at a depth of a few hundred.
-    const BATCH: usize = 1 << 12;
+    // Observations per batch: enough that the aggregators' threads seldom wait on each other,
+    // few enough to stay in tens of megabytes however deep the reads pile up.
+    const BATCH: usize = 1 << 19;
     let overlapping = aggregators
         .iter()
         .any(|(calculator, _)| *calculator == Calculator::OverlappingError);
     type Place = (usize, usize, usize, String);
+    // A thread per aggregator, at most: the walk waits on every batch, and threads beyond those
+    // the aggregators keep busy only spin waiting for the next one.
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(aggregators.len().min(rayon::current_num_threads()).max(1))
+        .build()
+        .unwrap_or_else(|e| fail(&format!("{e}")));
     let run = |records: picard_analysis::bam_stream::Records,
                stream: bool|
      -> Option<(Vec<Table>, Option<Place>)> {
@@ -476,7 +491,7 @@ fn main() {
                 }
                 // `processed_loci`: the draw, then the known sites, then the cap.
                 if draw.next_double() > options.probability
-                    || options.known_sites.contains(&locus.position)
+                    || options.known_sites.binary_search(&locus.position).is_ok()
                 {
                     continue;
                 }
@@ -490,15 +505,17 @@ fn main() {
                 }
             }
             use rayon::prelude::*;
-            if overlapping {
-                batch
+            let results: Vec<_> = pool.install(|| {
+                if overlapping {
+                    batch
+                        .par_iter_mut()
+                        .for_each(|locus| locus.find_mates(reads));
+                }
+                joints
                     .par_iter_mut()
-                    .for_each(|locus| locus.find_mates(reads));
-            }
-            let results: Vec<_> = joints
-                .par_iter_mut()
-                .map(|joint| joint.add(reads, &joined, 1, &batch, walked, first_read, &options))
-                .collect();
+                    .map(|joint| joint.add(reads, &joined, 1, &batch, walked, first_read, &options))
+                    .collect()
+            });
             for (aggregator, result) in results.into_iter().enumerate() {
                 if let Err(at) = result {
                     let place = (at.locus, at.observation, aggregator, at.message);
@@ -524,7 +541,7 @@ fn main() {
                 in_order = false;
             }
             previous = Some(read.start);
-            if in_order && builder.held() >= BATCH && !read.is_unmapped() {
+            if in_order && builder.observations() >= BATCH && !read.is_unmapped() {
                 let before = read.start - 1;
                 walk(
                     builder.take_before(before),

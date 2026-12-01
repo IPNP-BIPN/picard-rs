@@ -229,7 +229,13 @@ pub struct BlockKey {
 
 impl Ord for BlockKey {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        java_compare(&self.chrom, &other.chrom)
+        // Keys of one map mostly share the contig's `Arc`.
+        let chrom = if Arc::ptr_eq(&self.chrom, &other.chrom) {
+            std::cmp::Ordering::Equal
+        } else {
+            java_compare(&self.chrom, &other.chrom)
+        };
+        chrom
             .then(self.start.cmp(&other.start))
             .then(self.end.cmp(&other.end))
     }
@@ -1145,8 +1151,12 @@ pub fn calculate_match_results(
 ) -> MatchResults {
     let mut loci: Vec<LocusResult> = Vec::new();
     let (mut no_swap, mut swap, mut tn, mut nt) = (0.0, 0.0, 0.0, 0.0);
+    // Both maps are in key order, so the observed block for each expected key is found by
+    // walking them together, as `get` would find it.
+    let mut observed_blocks = observed.blocks.iter().peekable();
     for (key, probs2) in &expected.blocks {
-        let Some(probs1) = observed.blocks.get(key) else {
+        while observed_blocks.next_if(|(k, _)| *k < key).is_some() {}
+        let Some((_, probs1)) = observed_blocks.next_if(|(k, _)| *k == key) else {
             continue;
         };
         let tumor1 = NormalGivenTumor {
