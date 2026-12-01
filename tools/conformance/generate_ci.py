@@ -121,9 +121,16 @@ def oracle_jobs(manifest):
         with:
           path: {IMAGE_TAR}
           key: {CACHE_KEY}
-          fail-on-cache-miss: true
 
-      - run: docker load -i {IMAGE_TAR}
+      - name: Load the oracle image
+        # The Actions cache is capped and evicts: an image stored at the start of a run can be gone
+        # by the time a shard that waited hours for a runner asks for it. Rebuild it then.
+        run: |
+          if [ -f {IMAGE_TAR} ]; then
+            docker load -i {IMAGE_TAR}
+          else
+            docker build --platform linux/amd64 -t picard-rs-oracle:3.5.0 tools/oracle
+          fi
 
       - name: Regenerate and compare
         # Every rule that canonicalizes anything away is declared in tools/conformance/manifest.json
@@ -165,9 +172,16 @@ def oracle_jobs(manifest):
         with:
           path: {IMAGE_TAR}
           key: {CACHE_KEY}
-          fail-on-cache-miss: true
 
-      - run: docker load -i {IMAGE_TAR}
+      - name: Load the oracle image
+        # The Actions cache is capped and evicts: an image stored at the start of a run can be gone
+        # by the time a shard that waited hours for a runner asks for it. Rebuild it then.
+        run: |
+          if [ -f {IMAGE_TAR} ]; then
+            docker load -i {IMAGE_TAR}
+          else
+            docker build --platform linux/amd64 -t picard-rs-oracle:3.5.0 tools/oracle
+          fi
 
       - name: Run the probe
 {why_lines}

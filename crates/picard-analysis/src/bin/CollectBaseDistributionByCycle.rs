@@ -91,7 +91,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    let (header, records) = picard_analysis::bam_stream::Input::open(&input)?.into_parts();
+    let (header, records) = picard_analysis::bam_stream::Input::open(&input)?
+        .keeping_tags(&[b"OQ"])
+        .into_parts();
 
     let mut collector = CollectBaseDistributionByCycle::default();
     collector.pf_reads_only = flag("PF_READS_ONLY=");
