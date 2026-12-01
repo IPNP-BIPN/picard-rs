@@ -16,7 +16,8 @@ use htsjdk_bam::record::BamRecord;
 use picard_analysis::add_or_replace_read_groups::iso8601;
 use picard_analysis::args::arg;
 use picard_analysis::fastq_to_sam::{
-    determine_quality_format, fastq_records, full_header, read_fastq, FullOptions, ReadAhead,
+    determine_quality_format, fastq_records, full_header, read_fastq, FastqSource, FullOptions,
+    ReadAhead, MAX_RECORDS_TO_ITERATE,
 };
 use picard_analysis::sort_sam::SortingCollection;
 use picard_analysis::stream_output::Output;
@@ -78,18 +79,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
         std::process::exit(1);
     }
-    let text = read_fastq(&fastq)?;
-    let second_text = match &second {
-        Some(path) => Some(read_fastq(path)?),
-        None => None,
-    };
     let skip_blank_lines = flag("ALLOW_AND_IGNORE_EMPTY_LINES=", false);
+    // A regular file is read again for each pass, a run of records at a time, and only the head
+    // the quality format is read from is held; a pipe, or a FASTQ whose blank lines are skipped
+    // (so that a record is not four lines), is held whole, as both always were.
+    let streamed = regular && !skip_blank_lines;
+    let source = |path: &str| -> std::io::Result<FastqSource> {
+        Ok(if streamed {
+            FastqSource::File(path.to_string())
+        } else {
+            FastqSource::Text(read_fastq(path)?)
+        })
+    };
+    let first_source = source(&fastq)?;
+    let second_source = second.as_deref().map(source).transpose()?;
+    // The records the quality format is read from, and the one read ahead of the last.
+    let text = first_source.head(MAX_RECORDS_TO_ITERATE + 1)?;
+    let second_text = second_source
+        .as_ref()
+        .map(|source| source.head(MAX_RECORDS_TO_ITERATE + 1))
+        .transpose()?;
     let refuse = |thrown: String| -> ! {
         eprintln!("Exception in thread \"main\" {thrown}");
         std::process::exit(1);
     };
-    // `doWork`: the first reader is opened, and a non-empty regular input's quality format is
-    // determined (or checked) before a record is converted.
     let reader1 = ReadAhead::open(&text, skip_blank_lines).unwrap_or_else(|t| refuse(t));
     let format = if !reader1.has_next() {
         if !flag("ALLOW_EMPTY_FASTQ=", false) {
@@ -181,7 +194,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         quality_format: format,
         allow_and_ignore_empty_lines: skip_blank_lines,
     };
-    let records = fastq_records(&text, second_text.as_deref(), &options)
+    let records = fastq_records(&first_source, second_source.as_ref(), &options)
         .unwrap_or_else(|thrown| refuse(thrown));
     // A queryname output is sorted through a SortingCollection, and any other is written in the
     // FASTQ's order; either way a refused record leaves no output.

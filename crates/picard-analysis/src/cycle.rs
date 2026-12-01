@@ -58,9 +58,10 @@ fn is_second_of_pair(rec: &BamRecord) -> bool {
 }
 
 /// `SAMUtils.fastqToPhred`, for the `OQ` tag.
-fn fastq_to_phred(s: &str) -> Vec<i8> {
+/// The `byte` values as their bits: the reader takes them `as i8`.
+fn fastq_to_phred(s: &str) -> Vec<u8> {
     s.chars()
-        .map(|c| (c as u32 as u8).wrapping_sub(33) as i8)
+        .map(|c| (c as u32 as u8).wrapping_sub(33))
         .collect()
 }
 
@@ -104,28 +105,32 @@ impl QualityByCycle {
         // `getOriginalBaseQualities()` returns null when OQ is absent, and `addRecord` returns
         // immediately rather than falling back. That is the opposite of what
         // CollectQualityYieldMetrics does with the same tag.
-        let quals: Vec<i8> = if self.use_original_qualities {
+        let original;
+        let quals: &[u8] = if self.use_original_qualities {
             match rec.tags.find(Tag::new(b"OQ")).as_deref() {
-                Some(TagValue::Str(s)) if !s.is_empty() => fastq_to_phred(s),
+                Some(TagValue::Str(s)) if !s.is_empty() => {
+                    original = fastq_to_phred(s);
+                    &original
+                }
                 _ => return,
             }
         } else {
-            rec.base_qualities.iter().map(|&b| b as i8).collect()
+            &rec.base_qualities
         };
 
         let length = quals.len();
         let reverse = rec.flags & READ_REVERSE != 0;
         self.ensure(length + 1);
-        let second = is_second_of_pair(rec);
+        let (totals, counts) = if is_second_of_pair(rec) {
+            (&mut self.second_totals, &mut self.second_counts)
+        } else {
+            (&mut self.first_totals, &mut self.first_counts)
+        };
         for (i, &q) in quals.iter().enumerate() {
             let cycle = cycle_of(reverse, length, i);
-            if second {
-                self.second_totals[cycle] += q as f64;
-                self.second_counts[cycle] += 1;
-            } else {
-                self.first_totals[cycle] += q as f64;
-                self.first_counts[cycle] += 1;
-            }
+            // A Java `byte`: a quality above 127 counts as negative.
+            totals[cycle] += f64::from(q as i8);
+            counts[cycle] += 1;
         }
     }
 

@@ -24,12 +24,40 @@ pub fn build_bam_index(bam: &[u8]) -> Result<Vec<u8>, BuildIndexError> {
 /// the same loop, the same virtual file pointers around each record's bytes, the same errors. The
 /// record's bytes go through one buffer reused from record to record.
 pub fn build_bam_index_from(bam: impl Read) -> Result<Vec<u8>, BuildIndexError> {
-    let mut reader = BgzfReader::new(bam);
+    index_records(BgzfReader::new(bam))
+}
+
+/// [`build_bam_index_from`] inflating with libdeflate, through noodles' reader, whose virtual
+/// position is `getFilePointer`'s: past an exhausted block, the next block's address. It checks
+/// each block's CRC, which htsjdk's reader does not, so an error here is not the tool's answer:
+/// the caller reads the file again through [`build_bam_index_from`] for that.
+pub fn build_bam_index_libdeflate(bam: impl Read) -> Result<Vec<u8>, BuildIndexError> {
+    index_records(noodles_bgzf::io::Reader::new(bam))
+}
+
+/// A BGZF reader that says where the next byte it returns came from.
+trait VirtualPosition: Read {
+    fn virtual_position(&self) -> u64;
+}
+
+impl<R: Read> VirtualPosition for BgzfReader<R> {
+    fn virtual_position(&self) -> u64 {
+        self.virtual_pos()
+    }
+}
+
+impl<R: Read> VirtualPosition for noodles_bgzf::io::Reader<R> {
+    fn virtual_position(&self) -> u64 {
+        u64::from(noodles_bgzf::io::Reader::virtual_position(self))
+    }
+}
+
+fn index_records(mut reader: impl VirtualPosition) -> Result<Vec<u8>, BuildIndexError> {
     let (reference_names, reference_lengths) = consume_header(&mut reader)?;
     let mut indexer = BamIndexer::new(reference_lengths);
     let mut full = Vec::new();
     loop {
-        let start_offset = reader.virtual_pos();
+        let start_offset = reader.virtual_position();
         let mut size_bytes = [0u8; 4];
         if !read_exact_or_eof(&mut reader, &mut size_bytes)? {
             break;
@@ -41,7 +69,7 @@ pub fn build_bam_index_from(bam: impl Read) -> Result<Vec<u8>, BuildIndexError> 
         reader
             .read_exact(&mut full[4..])
             .map_err(|_| BuildIndexError::Truncated)?;
-        let stop_offset = reader.virtual_pos();
+        let stop_offset = reader.virtual_position();
         let (record, _) = BamRecord::decode(&full)?.ok_or(BuildIndexError::Truncated)?;
         indexer
             .process(
@@ -87,9 +115,7 @@ fn read_i32<R: Read>(r: &mut R) -> Result<i32, BuildIndexError> {
 
 /// The header's binary part skipped, its reference names and lengths kept, as htsjdk-rs's
 /// `consume_header`.
-fn consume_header<R: Read>(
-    reader: &mut BgzfReader<R>,
-) -> Result<(Vec<String>, Vec<i32>), BuildIndexError> {
+fn consume_header(reader: &mut impl Read) -> Result<(Vec<String>, Vec<i32>), BuildIndexError> {
     let mut magic = [0u8; 4];
     reader
         .read_exact(&mut magic)
@@ -97,8 +123,8 @@ fn consume_header<R: Read>(
     if magic != BAM_MAGIC {
         return Err(BuildIndexError::NotABam);
     }
-    let skip = |reader: &mut BgzfReader<R>, n: i32| {
-        std::io::copy(&mut reader.by_ref().take(n as u64), &mut std::io::sink())
+    let skip = |reader: &mut dyn Read, n: i32| {
+        std::io::copy(&mut reader.take(n as u64), &mut std::io::sink())
             .map_err(|_| BuildIndexError::Truncated)
     };
     let l_text = read_i32(reader)?;
@@ -129,15 +155,19 @@ mod tests {
     use htsjdk_bam::record::BamRecord;
 
     fn coord_bam() -> Vec<u8> {
+        bam_of(&[("a".to_string(), 10), ("b".to_string(), 500)])
+    }
+
+    fn bam_of(reads: &[(String, i32)]) -> Vec<u8> {
         let mut h = SamHeader::new();
         h.set_sort_order("coordinate");
         h.sequences.push(SequenceRecord::new("chr1", 100_000));
         let mut w = crate::output::bam_writer(Vec::new(), &h).unwrap();
-        for (name, start) in [("a", 10), ("b", 500)] {
+        for (name, start) in reads {
             let rec = BamRecord {
                 read_name: name.to_string(),
+                alignment_start: *start,
                 reference_index: 0,
-                alignment_start: start,
                 mapping_quality: 60,
                 cigar: htsjdk_bam::cigar::Cigar::new(vec![htsjdk_bam::cigar::CigarElement {
                     length: 10,
@@ -162,6 +192,26 @@ mod tests {
         assert_eq!(
             build_bam_index(&bam).unwrap(),
             htsjdk_bam::build_index::build_bam_index(&bam).unwrap()
+        );
+    }
+
+    /// Records across many blocks, some split by a block's end: libdeflate's pass gives the index
+    /// htsjdk's reader gives, chunk for chunk.
+    #[test]
+    fn the_libdeflate_index_is_the_htsjdk_reader_one() {
+        let reads: Vec<(String, i32)> = (0..40_000)
+            .map(|i| {
+                (
+                    format!("read-{i:07}-{}", "x".repeat(i % 50)),
+                    1 + i as i32 * 2,
+                )
+            })
+            .collect();
+        let bam = bam_of(&reads);
+        assert!(bam.len() > 4 * 65536, "several blocks");
+        assert_eq!(
+            build_bam_index_libdeflate(&bam[..]).unwrap(),
+            build_bam_index(&bam).unwrap()
         );
     }
 
