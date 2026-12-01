@@ -24,7 +24,7 @@ use htsjdk_bgzf::read::BgzfReader;
 use picard_analysis::args::arg;
 use picard_analysis::record_validation::Validator;
 use picard_analysis::sort_sam::encoded::{
-    bin_zero, read_in_parallel, Encoded, EncodedBamWriter, SortingCollection,
+    bin_zero, read_in_parallel, EncodedBamWriter, SortingCollection,
 };
 use picard_analysis::sort_sam::mate_cigar_check;
 use picard_analysis::sort_sam::{mate_cigar_refusal, RequestedOrder, DEFAULT_MAX_RECORDS_IN_RAM};
@@ -32,16 +32,6 @@ use picard_analysis::sort_sam::{mate_cigar_refusal, RequestedOrder, DEFAULT_MAX_
 const READ_PAIRED: u16 = 0x1;
 const READ_UNMAPPED: u16 = 0x4;
 const MATE_UNMAPPED: u16 = 0x8;
-
-/// `BamWriter::write`'s bytes, and its error.
-fn write<W: Write>(
-    writer: &mut EncodedBamWriter<W>,
-    encoded: Encoded,
-) -> Result<(), Box<dyn std::error::Error>> {
-    writer
-        .write(encoded)
-        .map_err(|e| format!("{:?}", WriteError::Io(e)).into())
-}
 
 /// The name htsjdk gives the index it writes beside an output.
 fn index_path(output: &str) -> String {
@@ -82,12 +72,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
 
-    if picard_analysis::cram_output::is_cram(&output) {
-        // Before the sort, not after it: the BAM the CRAM is written from is about the input's size.
-        let length = std::fs::metadata(&input)?.len();
-        let per_byte = picard_analysis::cram_output::PER_BAM_BYTE_OUT;
-        picard_analysis::cram_output::refuse_past_the_cram_limit("INPUT", length, per_byte);
-    }
     let mut head = Vec::new();
     std::fs::File::open(&input)?
         .take(4)
@@ -135,11 +119,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     if picard_analysis::cram_output::is_cram(&output) {
-        let buffer = picard_analysis::cram_output::CramBuffer::default();
-        let mut writer = EncodedBamWriter::new(buffer, &header, false)?;
-        sorting.for_each_sorted(|encoded| write(&mut writer, encoded))?;
-        let (bam, _) = writer.finish()?;
-        picard_analysis::cram_output::write_from_bam(&output, &bam.0, create_index)?;
+        let mut cram = picard_analysis::cram_output::CramFile::create(&output, &header)?;
+        sorting.for_each_sorted(|encoded| {
+            let Ok(Some((record, _))) = BamRecord::decode(encoded.bytes) else {
+                unreachable!("the collection decodes what it encoded");
+            };
+            cram.write(record)
+        })?;
+        cram.finish(create_index)?;
         return Ok(());
     }
 

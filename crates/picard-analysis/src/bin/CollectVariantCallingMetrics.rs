@@ -25,7 +25,7 @@ use picard_analysis::collect_variant_calling_metrics::{
 };
 use picard_analysis::java_hash_map::string_hash_code;
 use picard_analysis::overlap::{PositionSet, Spans};
-use picard_analysis::vcf_io::{die, fail_all, VcfReader};
+use picard_analysis::vcf_io::{die, fail_all, header_dictionary, VcfReader};
 
 /// One interval of an interval list, uniqued the way `IntervalList.uniqued` does.
 struct Interval {
@@ -371,6 +371,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         },
     };
+
+    // `DbSnpBitSetUtil.loadVcf` asserts the dbSNP's contigs are the dictionary's (the
+    // SEQUENCE_DICTIONARY's when one is given, else the INPUT's) before it reads a site; a VCF
+    // with no contig lines has no dictionary to disagree with.
+    let dictionary = match arg(&args, "SEQUENCE_DICTIONARY=").filter(|v| v != "null") {
+        Some(path) => picard_analysis::vcf_io::extract_dictionary(&path)
+            .unwrap_or_else(|e| die(&format!("{e}"))),
+        None => header_dictionary(&vcf.file.header),
+    };
+    if let (Some(theirs), Some(ours)) = (header_dictionary(&known.file.header), dictionary) {
+        let same = theirs.len() == ours.len()
+            && theirs
+                .iter()
+                .zip(&ours)
+                .all(|(a, b)| picard_analysis::vcf_io::is_same_sequence(a, b));
+        if !same {
+            die(&format!(
+                "picard.PicardException: Sequence dictionary for (DBSNP: {dbsnp}) does not match \
+                 sequence dictionary for (INPUT)"
+            ));
+        }
+    }
 
     // `createSnpAndIndelBitSets`: one set of SNP sites and one of indel sites, over the intervals.
     // A record sets every position from its start to its end, and only a SNP or an INDEL sets

@@ -381,10 +381,9 @@ pub fn string_tag(record: &BamRecord, name: impl AsRef<[u8]>) -> Option<String> 
     let &[first, second] = name.as_ref() else {
         return None;
     };
-    match record.tags.get(Tag::new(&[first, second])) {
-        Some(TagValue::Str(value)) => Some(value.clone()),
-        _ => None,
-    }
+    record
+        .tags
+        .with_str(Tag::new(&[first, second]), |s| s.map(str::to_string))
 }
 
 /// `std::path::absolute` as text: joined onto the working directory with `.` components dropped

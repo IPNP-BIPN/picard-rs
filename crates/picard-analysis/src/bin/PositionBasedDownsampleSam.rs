@@ -15,7 +15,7 @@
 
 use picard_analysis::args::arg;
 use picard_analysis::position_based_downsample_sam::{
-    fraction_out_of_range_message, keep, PhysicalLocation, PG_PROGRAM_NAME,
+    fraction_out_of_range_message, tile_extents, CircleSelector, PhysicalLocation, PG_PROGRAM_NAME,
 };
 
 use picard_analysis::stream_output::Output;
@@ -66,11 +66,37 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
+    // `getSamRecordLocation`: a name the regex does not parse leaves the location at its own
+    // defaults, which are -1 and not zero.
+    let locate = |read_name: &str| {
+        let parsed = picard_analysis::mark_duplicates::location_with(read_name, &read_name_regex);
+        if parsed.known {
+            PhysicalLocation {
+                tile: parsed.tile,
+                x: parsed.x,
+                y: parsed.y,
+            }
+        } else {
+            PhysicalLocation {
+                tile: -1,
+                x: -1,
+                y: -1,
+            }
+        }
+    };
+    // `STOP_AFTER` cuts both passes, the tile extents as well as the reads kept.
+    let limit = stop_after.unwrap_or(usize::MAX);
+
     let opened = picard_analysis::bam_stream::Input::open(&input)?;
     let streamed = opened.streams();
     let (header, records) = opened.into_parts();
-    // The first of the tool's two passes, which keeps only where each read was.
-    let records: Vec<_> = records.map(|rec| rec.read_name).collect();
+    // The first of the tool's two passes, which keeps only each tile's extent. Every record is
+    // still read, as before, so one past STOP_AFTER fails the run as it did.
+    let tiles = tile_extents(
+        records
+            .enumerate()
+            .filter_map(|(index, record)| (index < limit).then(|| locate(&record.read_name))),
+    );
 
     // `checkProgramRecords`, before either pass: a file this tool has already downsampled is
     // refused outright unless the caller has said to go ahead anyway.
@@ -90,31 +116,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    // `getSamRecordLocation`: a name the regex does not parse leaves the location at its own
-    // defaults, which are -1 and not zero.
-    let locations: Vec<PhysicalLocation> = records
-        .iter()
-        .map(|read_name| {
-            let parsed =
-                picard_analysis::mark_duplicates::location_with(read_name, &read_name_regex);
-            if parsed.known {
-                PhysicalLocation {
-                    tile: parsed.tile,
-                    x: parsed.x,
-                    y: parsed.y,
-                }
-            } else {
-                PhysicalLocation {
-                    tile: -1,
-                    x: -1,
-                    y: -1,
-                }
-            }
-        })
-        .collect();
-
-    let mask = keep(&locations, fraction, stop_after);
-
     // `outputSamRecords`: the tool's own `@PG`, id made unique against the input's.
     let mut header = header;
     let pg = picard_analysis::command_line::pg_record(&header, PG_PROGRAM_NAME);
@@ -125,8 +126,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .into_parts()
         .1;
     let mut out = Output::create(&output, &header, false)?;
-    for (mut record, keep_it) in records.zip(mask) {
-        if !keep_it {
+    let selector = CircleSelector::new(fraction);
+    for (index, mut record) in records.enumerate() {
+        if index >= limit {
+            continue;
+        }
+        let location = locate(&record.read_name);
+        let tile = tiles.get(&location.tile).copied().unwrap_or_default();
+        if !selector.select(&location, &tile) {
             continue;
         }
         if remove_duplicate_information {

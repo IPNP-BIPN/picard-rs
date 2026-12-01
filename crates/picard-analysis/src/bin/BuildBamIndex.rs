@@ -44,29 +44,31 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if magic != [0x1f, 0x8b] {
         refuse("Input file must be bam file, not sam file.");
     }
-    // A BAM whose every block inflates cleanly is indexed as it is read; anything else is read
-    // whole, as before, so that it is refused where and as it was.
-    let bai = match picard_analysis::bam_stream::clean_header(&input) {
-        Some(header) => {
-            if header.attributes.get("SO") != Some("coordinate") {
-                refuse("Input bam file must be sorted by coordinate");
-            }
-            let file = std::io::BufReader::with_capacity(1 << 20, std::fs::File::open(&input)?);
-            picard_analysis::build_bam_index::build_bam_index_from(file)
+    // A coordinate-sorted BAM is indexed as it is read, in the one pass that inflates it. Anything
+    // else, and any BAM that pass could not finish, is read whole, as before, so that it is refused
+    // where and as it was: the whole read runs the same index build over the same reader, so it
+    // can only answer differently by refusing first.
+    let whole = || -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+        let raw = std::fs::read(&input)?;
+        let plain = picard_analysis::bgzf::decompress_all(&raw).map_err(|e| format!("{e:?}"))?;
+        let reader =
+            picard_analysis::record_validation::reader(&plain).map_err(|e| format!("{e:?}"))?;
+        if reader.header.text.attributes.get("SO") != Some("coordinate") {
+            refuse("Input bam file must be sorted by coordinate");
         }
-        None => {
-            let raw = std::fs::read(&input)?;
-            let plain =
-                picard_analysis::bgzf::decompress_all(&raw).map_err(|e| format!("{e:?}"))?;
-            let reader =
-                picard_analysis::record_validation::reader(&plain).map_err(|e| format!("{e:?}"))?;
-            if reader.header.text.attributes.get("SO") != Some("coordinate") {
-                refuse("Input bam file must be sorted by coordinate");
-            }
-            build_bam_index(&raw)
-        }
-    }
-    .map_err(|e| format!("{e:?}"))?;
+        Ok(build_bam_index(&raw).map_err(|e| format!("{e:?}"))?)
+    };
+    let streamed = picard_analysis::bam_stream::header_only(&input)
+        .filter(|header| header.attributes.get("SO") == Some("coordinate"))
+        .and_then(|_| {
+            let file =
+                std::io::BufReader::with_capacity(1 << 20, std::fs::File::open(&input).ok()?);
+            picard_analysis::build_bam_index::build_bam_index_libdeflate(file).ok()
+        });
+    let bai = match streamed {
+        Some(bai) => bai,
+        None => whole()?,
+    };
     std::fs::write(&output, bai)?;
     Ok(())
 }

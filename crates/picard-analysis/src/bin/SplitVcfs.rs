@@ -123,8 +123,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "INDEL" => indels.add(&record),
             "SNP" => snps.add(&record),
             other => {
+                // `doWork` throws at this record, the rest of the input unread.
                 if strict {
-                    vcf.fail(&format!(
+                    die(&format!(
                         "java.lang.IllegalStateException: Found a record with type {other}"
                     ));
                 }

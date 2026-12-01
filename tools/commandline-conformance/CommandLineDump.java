@@ -73,6 +73,10 @@ public class CommandLineDump {
         // laptop and the CI runner printed 17863638 and 4450325. The heap is pinned, which makes
         // the number a property of the dump.
         jvm.add("-Xmx2g");
+        // Each probe JVM would map /tmp/hsperfdata_<user>/<pid>; probes run in parallel, and a
+        // reused pid whose file another JVM still holds makes HotSpot warn on stderr ("Cannot use
+        // file /tmp/hsperfdata_root/4009 because it is locked"), which lands in the row.
+        jvm.add("-XX:-UsePerfData");
         jvm.add("-jar");
         jvm.add(System.getenv("PICARD_JAR"));
 

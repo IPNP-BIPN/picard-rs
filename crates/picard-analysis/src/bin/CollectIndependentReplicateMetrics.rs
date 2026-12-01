@@ -263,12 +263,31 @@ struct Vcf {
     text: String,
 }
 
+/// The header alone: doWork's checks need nothing else and refuse before a site is read, so the
+/// text is read whole only by [`Vcf::read_sites`], once they have passed.
 fn read_vcf(path: &str) -> Vcf {
-    let text =
-        picard_analysis::vcf_io::read_to_string(path).unwrap_or_else(|e| fail(&format!("{e}")));
+    use std::io::{BufRead, BufReader};
+    let mut file =
+        BufReader::new(std::fs::File::open(path).unwrap_or_else(|e| fail(&format!("{e}"))));
+    let gzip = file.fill_buf().is_ok_and(|b| b.starts_with(&[0x1f, 0x8b]));
+    let mut reader: Box<dyn BufRead> = if gzip {
+        Box::new(BufReader::new(flate2::bufread::MultiGzDecoder::new(file)))
+    } else {
+        Box::new(file)
+    };
     let mut contigs = Vec::new();
     let mut samples = Vec::new();
-    for line in text.lines() {
+    let mut bytes = Vec::new();
+    loop {
+        bytes.clear();
+        if reader.read_until(b'\n', &mut bytes).unwrap_or(0) == 0 {
+            break;
+        }
+        let text = String::from_utf8_lossy(&bytes);
+        let line = text.trim_end_matches(['\n', '\r']);
+        if !line.starts_with('#') {
+            break;
+        }
         if let Some(rest) = line.strip_prefix("##contig=<") {
             let rest = rest.trim_end_matches('>');
             let mut id = String::new();
@@ -288,16 +307,22 @@ fn read_vcf(path: &str) -> Vcf {
         }
         if let Some(rest) = line.strip_prefix('#') {
             samples = rest.split('\t').skip(9).map(str::to_string).collect();
+            break;
         }
     }
     Vcf {
         contigs,
         samples,
-        text,
+        text: String::new(),
     }
 }
 
 impl Vcf {
+    fn read_sites(&mut self, path: &str) {
+        self.text =
+            picard_analysis::vcf_io::read_to_string(path).unwrap_or_else(|e| fail(&format!("{e}")));
+    }
+
     /// The data lines, each parsed as it is reached.
     fn sites(&self) -> impl Iterator<Item = Site> + '_ {
         self.text
@@ -421,11 +446,19 @@ fn main() {
             Some(magic == [0x1f, 0x8b])
         })
         .unwrap_or(false);
-    let (header, records) = open_input(&input).into_parts();
+    // Only the tags read below are decoded on the records held: RG, MC and the two barcode tags.
+    let keep: Vec<&'static [u8; 2]> = ["RG", "MC", barcode_tag.as_str(), barcode_bq.as_str()]
+        .iter()
+        .filter_map(|name| <[u8; 2]>::try_from(name.as_bytes()).ok())
+        .map(|tag| &*Box::leak(Box::new(tag)))
+        .collect();
+    let (header, records) = open_input(&input)
+        .keeping_tags(Vec::leak(keep))
+        .into_parts();
     if !has_index(&input, raw_is_bam) {
         thrown("picard.PicardException: INPUT file must have an index.");
     }
-    let vcf = read_vcf(&vcf_path);
+    let mut vcf = read_vcf(&vcf_path);
     if !vcf.contigs.is_empty() {
         let ours: Vec<(String, i64)> = header
             .sequences
@@ -470,6 +503,7 @@ fn main() {
 
     // getQueryIntervalsMap: SNP, passing, GQ, het, in that order; a TreeMap on the interval.
     let mut sites: BTreeMap<QueryInterval, Vec<String>> = BTreeMap::new();
+    vcf.read_sites(&vcf_path);
     for site in vcf.sites() {
         if !site.snp || site.filtered {
             continue;
@@ -511,28 +545,26 @@ fn main() {
             .keys()
             .map(|q| (q.reference, i64::from(q.start), i64::from(q.end))),
     );
-    let kept: Vec<BamRecord> = records
-        .filter(|r| {
-            if r.reference_index < 0 {
-                return false;
-            }
-            let end = if r.flags & UNMAPPED != 0 {
-                r.alignment_start
-            } else {
-                r.alignment_end()
-            };
-            spans.overlaps(
-                &r.reference_index,
-                i64::from(r.alignment_start),
-                i64::from(end),
-            )
-        })
-        .filter(|r| r.flags & UNMAPPED == 0)
-        .filter(|r| r.flags & (SECONDARY | SUPPLEMENTARY) == 0)
-        .filter(|r| i32::from(r.mapping_quality) >= minimum_mq)
-        // `CountingPairedFilter`: unpaired, or paired with an unmapped mate.
-        .filter(|r| !filter_unpaired || (r.flags & PAIRED != 0 && r.flags & MATE_UNMAPPED == 0))
-        .collect();
+    let wanted = |r: &BamRecord| {
+        if r.reference_index < 0 {
+            return false;
+        }
+        let end = if r.flags & UNMAPPED != 0 {
+            r.alignment_start
+        } else {
+            r.alignment_end()
+        };
+        spans.overlaps(
+            &r.reference_index,
+            i64::from(r.alignment_start),
+            i64::from(end),
+        ) && r.flags & UNMAPPED == 0
+            && r.flags & (SECONDARY | SUPPLEMENTARY) == 0
+            && i32::from(r.mapping_quality) >= minimum_mq
+            // `CountingPairedFilter`: unpaired, or paired with an unmapped mate.
+            && (!filter_unpaired || (r.flags & PAIRED != 0 && r.flags & MATE_UNMAPPED == 0))
+    };
+    let kept: Vec<BamRecord> = records.filter(|r| wanted(r)).collect();
     let set_records: Vec<SetRecord> = kept
         .iter()
         .map(|record| {
@@ -566,6 +598,7 @@ fn main() {
                 read_group,
                 barcode: None,
                 existing_dt: None,
+                read_group_id: picard_analysis::mark_duplicates::read_group_id(record, &[]),
                 mate_span: match record.tags.get(Tag::new(b"MC")) {
                     Some(TagValue::Str(text)) => htsjdk_bam::text_parse::parse_cigar(text)
                         .ok()
@@ -592,9 +625,15 @@ fn main() {
                 && r.flags & (UNMAPPED | MATE_UNMAPPED) == 0
                 && r.tags.get(Tag::new(b"MC")).is_none()
         }) {
+            // The record as SAM, every tag included: read again whole, as the held one is not.
+            let whole = open_input(&input)
+                .into_iter()
+                .filter(|r| wanted(r))
+                .nth(at)
+                .expect("the same records");
             thrown(&format!(
                 "htsjdk.samtools.SAMException: Mate CIGAR (Tag MC) not found: {}",
-                picard_analysis::view_sam::sam_string(&header, &kept[at])
+                picard_analysis::view_sam::sam_string(&header, &whole)
             ));
         }
     }

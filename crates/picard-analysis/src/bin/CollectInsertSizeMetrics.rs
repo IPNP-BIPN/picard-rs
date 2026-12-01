@@ -78,7 +78,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .and_then(|v| v.parse().ok())
         .unwrap_or(0);
 
-    let (header, records) = picard_analysis::bam_stream::Input::open(&input)?.into_parts();
+    let (header, records) = picard_analysis::bam_stream::Input::open(&input)?
+        .keeping_tags(&[b"MC"])
+        .into_parts();
 
     let found = match header.attributes.get("SO") {
         Some("coordinate") => SortOrder::Coordinate,

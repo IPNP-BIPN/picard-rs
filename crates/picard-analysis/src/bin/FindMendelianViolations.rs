@@ -16,7 +16,7 @@ use picard_analysis::args::{arg, every};
 use picard_analysis::find_mendelian_violations::{
     accumulate, metrics_for, Genotype, Interval, Metrics, Options, Outcome, Sex, Site, Trio,
 };
-use picard_analysis::vcf_io::{die, VcfReader};
+use picard_analysis::vcf_io::{die, log_error, VcfReader};
 
 const COLUMNS: [&str; 14] = [
     "FAMILY_ID",
@@ -424,9 +424,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let Some(site) = site_of(&record, trio) else {
                 continue;
             };
-            if let Outcome::Violated(violation) = accumulate(&site, trio, &options, &mut rows[n]) {
-                violations[n].push((index, violation.name()));
-                violated = true;
+            match accumulate(&site, trio, &options, &mut rows[n]) {
+                Outcome::Violated(violation) => {
+                    violations[n].push((index, violation.name()));
+                    violated = true;
+                }
+                // The worker logs what it caught, and `awaitCompletion` throws it on, wrapped.
+                Outcome::NoLikelihoods => {
+                    let npe = "Cannot load from int array because the return value of \
+                               \"htsjdk.variant.variantcontext.Genotype.getPL()\" is null";
+                    log_error(
+                        "MultiThreadedChunkBased",
+                        "Unexpected exception encountered in child thread.",
+                    );
+                    eprintln!("java.lang.NullPointerException: {npe}");
+                    die(&format!(
+                        "picard.vcf.processor.VariantAccumulatorExecutor$MultiThreadedChunkBased\
+                         $MultiException: Children threads encountered exceptions:\n{npe}"
+                    ));
+                }
+                Outcome::Skipped | Outcome::Counted => {}
             }
         }
         if violated && vcf_dir.is_some() {

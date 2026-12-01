@@ -10,9 +10,8 @@
 
 use htsjdk_bam::record::BamRecord;
 use htsjdk_bam::tag::{Tag, TagValue};
-use htsjdk_metrics::file::MetricsFile;
 use picard_analysis::args::arg;
-use picard_analysis::collect_duplicate_metrics::{collect, Record, UNKNOWN_LIBRARY};
+use picard_analysis::collect_duplicate_metrics::{collect, metrics_text, Record, UNKNOWN_LIBRARY};
 use picard_analysis::single_pass_rejections::{
     check_sort_order, walk_reference, Rejection, SortOrder,
 };
@@ -40,7 +39,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    let (header, records) = picard_analysis::bam_stream::Input::open(&input)?.into_parts();
+    let (header, records) = picard_analysis::bam_stream::Input::open(&input)?
+        .keeping_tags(&[])
+        .into_parts();
 
     // `makeItSo` stops once `STOP_AFTER` records have been handed over, and asks the reference
     // walker for each one first, so the first `STOP_AFTER` records are the whole run.
@@ -124,14 +125,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     });
 
-    let mut file = MetricsFile::new();
-    for header in picard_analysis::command_line::default_headers("CollectDuplicateMetrics") {
-        file.add_header(&header);
-    }
     let rows = collect(&header_libraries, tallied);
-    for row in rows {
-        file.add_metric(&row);
-    }
-    std::fs::write(&metrics_file, file.write())?;
+    std::fs::write(&metrics_file, metrics_text(&rows))?;
     Ok(())
 }
