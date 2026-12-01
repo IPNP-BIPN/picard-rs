@@ -31,8 +31,8 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashSet};
 
 use crate::mark_duplicates::{
-    duplicate_score_with, optical_flags, orientation_byte, Location, Options, ReadEnds, Record,
-    ScoringStrategy, F, FF, FR, R,
+    duplicate_score_compare, duplicate_score_with, optical_flags, orientation_byte, Location,
+    Options, ReadEnds, Record, ScoringStrategy, F, FF, FR, R,
 };
 
 /// One read end, as `ReadEndsForMateCigar` builds it.
@@ -119,21 +119,10 @@ fn compare_ends(left: &End, right: &End, scoring: ScoringStrategy, records: &[Re
     if rest != Ordering::Equal {
         return rest;
     }
-    // `DuplicateScoringStrategy.compare(lhs, rhs, strategy, assumeMateCigar = true)`: paired
-    // before unpaired, then the HIGHER score first, then the read name.
+    // `DuplicateScoringStrategy.compare(lhs, rhs, strategy, assumeMateCigar = true)`, then the
+    // read name.
     let (left_record, right_record) = (&records[left.index], &records[right.index]);
-    if left_record.paired() != right_record.paired() {
-        return if left_record.paired() {
-            Ordering::Less
-        } else {
-            Ordering::Greater
-        };
-    }
-    let by_score = duplicate_score_with(right_record, scoring, true).cmp(&duplicate_score_with(
-        left_record,
-        scoring,
-        true,
-    ));
+    let by_score = duplicate_score_compare(left_record, right_record, scoring, true);
     if by_score != Ordering::Equal {
         return by_score;
     }
@@ -343,6 +332,7 @@ pub fn mark_with_queue(records: &[Record], options: &Options, skipped: &[usize])
             &mut location_sets,
             &mut duplicate,
             &better,
+            records,
             current,
         );
     }
@@ -453,6 +443,7 @@ fn add(
     location_sets: &mut Vec<LocationSet>,
     duplicate: &mut [bool],
     better: &dyn Fn(&End, &End) -> Ordering,
+    records: &[Record],
     mut other: End,
 ) {
     let mut location_set: Option<usize> = None;
@@ -462,11 +453,13 @@ fn add(
     if let Some(current) = non_duplicate.get(&other).cloned() {
         // The position is taken. Which of the two ends keeps it is the fine comparator's verdict.
         let comparison = better(&current, &other);
-        if current.name == other.name {
+        // `getCanonicalRecordName` on both sides: the same name under two read groups is two pairs.
+        if records[current.index].read_group_id == records[other.index].read_group_id
+            && current.name == other.name
+        {
             // The two ends of one pair at one position: keep the better, remember the other.
             if comparison == Ordering::Greater {
                 non_duplicate.remove(&current);
-                non_duplicate.insert(other.clone());
                 other_end.insert(current.clone());
                 if should_be_in_locations(&other) {
                     if let Some(set) = current.location_set {
@@ -480,6 +473,9 @@ fn add(
                         add_to_location_set = false;
                     }
                 }
+                // Java swaps the same object in and then gives it the set; this copy must carry
+                // the set, or the pair is never counted when it is polled.
+                non_duplicate.insert(other.clone());
             } else {
                 other_end.insert(other.clone());
                 if should_be_in_locations(&current) {

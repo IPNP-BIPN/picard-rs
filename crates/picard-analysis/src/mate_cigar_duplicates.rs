@@ -269,8 +269,13 @@ pub fn simple_mark_with_mate_cigar(
         ..options.clone()
     };
     let sets = crate::duplicate_set::mark_duplicate_sets_tracked(records, &base);
-    let mut marking =
-        crate::mark_duplicates::marking_from(records, &base, &sets.duplicate, &sets.optical, None);
+    let mut marking = crate::mark_duplicates::simple_marking_from(
+        records,
+        &base,
+        &sets.duplicate,
+        &sets.optical,
+        &sets.optical_pairs,
+    );
     marking.all_sets = sets.all_sets;
     marking.optical_sets = sets.optical_sets;
     marking.non_optical_sets = sets.non_optical_sets;
