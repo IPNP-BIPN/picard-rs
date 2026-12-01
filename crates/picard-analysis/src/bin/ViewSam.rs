@@ -28,10 +28,6 @@ use htsjdk_bam::sam_file::read_sam_with;
 use htsjdk_bam::text_parse::ValidationStringency;
 use picard_analysis::args::arg;
 use picard_analysis::view_sam::{keep, AlignmentStatus, Options, PfStatus};
-use rayon::prelude::*;
-
-/// How many records are rendered in parallel at a time.
-const CHUNK: usize = 16 * 1024;
 
 fn flag(args: &[String], key: &str) -> bool {
     arg(args, key)
@@ -107,17 +103,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         stdout.write_all(header.encode().as_bytes())?;
     }
     // HEADER_ONLY stops after the header, once every record has been read as before.
-    let mut records = records.peekable();
-    while records.peek().is_some() {
-        let chunk: Vec<BamRecord> = records.by_ref().take(CHUNK).collect();
-        for rendered in chunk.par_iter().map(line).collect::<Vec<_>>() {
-            match rendered {
-                Ok(Some(text)) if !options.header_only => stdout.write_all(text.as_bytes())?,
-                Ok(_) => {}
-                Err(e) => {
-                    std::mem::forget(stdout);
-                    return Err(e.into());
-                }
+    // On this thread: a line takes less than waking a worker for it costs.
+    for record in records {
+        match line(&record) {
+            Ok(Some(text)) if !options.header_only => stdout.write_all(text.as_bytes())?,
+            Ok(_) => {}
+            Err(e) => {
+                std::mem::forget(stdout);
+                return Err(e.into());
             }
         }
     }
