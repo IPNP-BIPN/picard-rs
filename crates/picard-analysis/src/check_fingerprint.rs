@@ -39,7 +39,7 @@ pub fn scaled_evidence_probability(likelihoods: [f64; 3], frequencies: [f64; 3])
 
 /// `shiftedLogEvidenceProbabilityUsingGenotypeFrequencies`: its base-ten logarithm.
 pub fn shifted_log_evidence_probability(likelihoods: [f64; 3], frequencies: [f64; 3]) -> f64 {
-    scaled_evidence_probability(likelihoods, frequencies).log10()
+    jmath::math::log10(scaled_evidence_probability(likelihoods, frequencies))
 }
 
 /// `getPosteriorLikelihoods`: the likelihoods multiplied by the priors, NOT normalised.

@@ -82,7 +82,7 @@ pub fn parse(text: &str) -> Result<Vec<Metrics>, ParseError> {
             standard_error: number(fields[2])?,
             t_value: number(fields[3])?,
             p_value,
-            log10_p_value: p_value.log10(),
+            log10_p_value: jmath::math::log10(p_value),
             call_rate: number(fields[5])?,
             number_homozygous: fields[6]
                 .parse()

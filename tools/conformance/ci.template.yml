@@ -50,6 +50,14 @@ jobs:
           python3 tools/audit/comment_density.py --check
           python3 tools/audit/comment_density.py --self-test
 
+      - name: Every host transcendental is classified
+        # A Java Math.* is fdlibm through jmath on every target (htsjdk-rs decision 0052). A host
+        # libm call that stays is recorded line by line in tools/audit/arithmetic.json with its
+        # reason, so a new one fails here instead of moving a last digit on one machine.
+        run: |
+          python3 tools/audit/arithmetic.py
+          python3 tools/audit/arithmetic.py --self-test
+
       - name: No merge conflict survived into a tracked file
         # A conflicted `tools/coverage/fixtures.json` was committed and merged: nothing parses that
         # file in CI -- the arrays are generated from it beforehand and committed -- so the markers
