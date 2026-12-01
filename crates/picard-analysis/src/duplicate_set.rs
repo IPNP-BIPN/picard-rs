@@ -22,7 +22,7 @@
 
 use std::cmp::Ordering;
 
-use crate::mark_duplicates::{duplicate_score_with, Options, Record, ScoringStrategy};
+use crate::mark_duplicates::{duplicate_score_compare, Options, Record, ScoringStrategy};
 
 /// `SAMRecordDuplicateComparator`'s own orientation constants, which are NOT `ReadEnds`': here a
 /// fragment sits BETWEEN the paired orientations rather than before them.
@@ -184,8 +184,7 @@ pub fn compare(
 ) -> Ordering {
     let mut cmp = file_order_compare(left, right, left_library, right_library, false, true);
     if cmp == Ordering::Equal {
-        cmp = duplicate_score_with(right, scoring, true)
-            .cmp(&duplicate_score_with(left, scoring, true));
+        cmp = duplicate_score_compare(left, right, scoring, true);
     }
     if cmp == Ordering::Equal {
         cmp = left.name.cmp(&right.name);
@@ -322,6 +321,9 @@ pub struct SetMarking {
     pub all_sets: Vec<(f64, f64)>,
     pub optical_sets: Vec<(f64, f64)>,
     pub non_optical_sets: Vec<(f64, f64)>,
+    /// `opticalDuplicatesByLibraryId`: each set's optical count, credited to its first end's
+    /// library, which is what the metrics report rather than the flagged records.
+    pub optical_pairs: Vec<(String, i64)>,
 }
 
 pub fn mark_duplicate_sets(records: &[Record], options: &Options) -> Vec<bool> {
@@ -387,6 +389,17 @@ fn track_set(
             marking.optical[mate] = true;
         }
     }
+    // The first end's library id is set only when its name parsed and its read group is in the
+    // header; otherwise it is 0, which names no library, and the count is lost.
+    if optical_count > 0 && ends[0].location.known && records[indices[0]].read_group >= 0 {
+        let library = &*records[indices[0]].library;
+        match marking.optical_pairs.iter_mut().find(|(l, _)| l == library) {
+            Some((_, count)) => *count += optical_count as i64,
+            None => marking
+                .optical_pairs
+                .push((library.to_string(), optical_count as i64)),
+        }
+    }
     increment(&mut marking.all_sets, ends.len() as f64, 1.0);
     if ends.len() > optical_count {
         increment(
@@ -409,6 +422,7 @@ pub fn track_sets(sets: &[Vec<usize>], records: &[Record], options: &Options) ->
         all_sets: Vec::new(),
         optical_sets: Vec::new(),
         non_optical_sets: Vec::new(),
+        optical_pairs: Vec::new(),
     };
     let mut mates: std::collections::HashMap<&str, Vec<usize>> = std::collections::HashMap::new();
     for (index, record) in records.iter().enumerate() {
@@ -430,6 +444,7 @@ pub fn mark_duplicate_sets_tracked(records: &[Record], options: &Options) -> Set
         all_sets: Vec::new(),
         optical_sets: Vec::new(),
         non_optical_sets: Vec::new(),
+        optical_pairs: Vec::new(),
     };
     let library_of = library_ids(records);
     let mut mates: std::collections::HashMap<&str, Vec<usize>> = std::collections::HashMap::new();

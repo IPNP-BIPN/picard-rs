@@ -123,6 +123,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 read_group,
                 barcode: None,
                 existing_dt: None,
+                read_group_id: picard_analysis::mark_duplicates::read_group_id(&record, &[]),
                 mate_span: match record.tags.find(Tag::new(b"MC")).as_deref() {
                     Some(TagValue::Str(text)) => htsjdk_bam::text_parse::parse_cigar(text)
                         .ok()
