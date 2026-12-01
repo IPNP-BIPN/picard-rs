@@ -45,9 +45,12 @@ pub struct Coord {
 /// The widening is the span divided by the READ COUNT, added to each side, so a tile of few reads
 /// has its boundary moved a long way and a tile of many barely at all. It is an integer division,
 /// so a tile with more reads than span is not widened at all.
-pub fn tile_extents(locations: &[PhysicalLocation]) -> BTreeMap<i16, Coord> {
+pub fn tile_extents(
+    locations: impl IntoIterator<Item = impl std::borrow::Borrow<PhysicalLocation>>,
+) -> BTreeMap<i16, Coord> {
     let mut tiles: BTreeMap<i16, Coord> = BTreeMap::new();
     for location in locations {
+        let location = location.borrow();
         let coord = tiles.entry(location.tile).or_default();
         coord.max_x = coord.max_x.max(location.x);
         coord.min_x = coord.min_x.min(location.x);

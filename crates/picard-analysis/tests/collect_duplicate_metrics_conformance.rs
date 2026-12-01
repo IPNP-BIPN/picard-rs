@@ -20,7 +20,7 @@
 use std::io::Read;
 
 use picard_analysis::collect_duplicate_metrics::{
-    collect, writes_a_histogram, DuplicationMetrics, Record, UNKNOWN_LIBRARY,
+    collect, metrics_text, writes_a_histogram, DuplicationMetrics, Record, UNKNOWN_LIBRARY,
 };
 
 fn corpus() -> String {
@@ -291,4 +291,19 @@ fn the_histogram_needs_one_library_and_a_size() {
     assert!(writes_a_histogram(&all));
     let bins = histogram("all-duplicates");
     assert!(bins.contains("1.0\t?"), "{bins}");
+}
+
+/// The file the tool writes carries the reference's histogram, bin for bin, in every case.
+#[test]
+fn every_case_writes_the_same_histogram() {
+    let text = corpus();
+    for line in text.lines().filter(|line| line.starts_with("histogram\t")) {
+        let case = line.split('\t').nth(1).expect("a case name");
+        let written = metrics_text(&collect(&libraries(case), records(&text, case)));
+        let ours = written
+            .split_once("## HISTOGRAM\tjava.lang.Double\n")
+            .map_or("", |(_, rest)| rest);
+        let theirs = field(&text, "histogram", case).unwrap_or_default();
+        assert_eq!(ours.trim_end(), theirs.trim_end(), "{case}");
+    }
 }

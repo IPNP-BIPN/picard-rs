@@ -265,14 +265,14 @@ fn consumes_reference(operator: char) -> bool {
 /// The pileup the tool walks: every locus a read covers, indels included, with the two thresholds
 /// already applied.
 ///
-/// Ported from htsjdk 4.2.0's `SamLocusIterator`, as `CollectSamErrorMetrics` configures it:
+/// Ported from htsjdk 5.0.0's `SamLocusIterator` (the one Picard 3.5.0 bundles), as `CollectSamErrorMetrics` configures it:
 ///
 /// * secondary, supplementary and duplicate reads are filtered out, and so are unmapped reads and
 ///   reads below the mapping-quality cutoff;
 /// * a matched base below the base-quality cutoff is not accumulated;
 /// * an insertion is shown at the base BEFORE it, and is dropped when its first base is below the
-///   cutoff; **the read offset only moves past an insertion that is kept**, so a dropped one
-///   leaves every later offset of the read short by its length (an htsjdk quirk, ported);
+///   cutoff; the read offset moves past it either way (htsjdk 4.2.0 only moved past a kept one,
+///   which left every later offset short and dropped bases it should have counted);
 /// * a deletion is shown at every reference position it spans, at the offset of the base before
 ///   it, and the base quality does not apply to it;
 /// * a locus holding nothing at all is not emitted.
@@ -360,8 +360,8 @@ impl PileupBuilder {
                                 offset: read_base,
                                 alignment: AlignmentType::Insertion,
                             });
-                        read_base += length as i64;
                     }
+                    read_base += length as i64;
                 }
                 'D' => {
                     for step in 0..length {
@@ -1863,10 +1863,10 @@ mod tests {
         }
     }
 
-    /// An insertion whose first base is below the cutoff is dropped, and the read offset does not
-    /// move past it, so the deletion after it is shown at an offset that is two short.
+    /// An insertion whose first base is below the cutoff is dropped, but the read offset still
+    /// moves past it (htsjdk 5.0.0), so the deletion after it keeps its true offset.
     #[test]
-    fn a_dropped_insertion_leaves_the_offsets_short() {
+    fn a_dropped_insertion_still_advances_the_offset() {
         let mut qualities = vec![40; 14];
         qualities[5] = 2;
         let reads = [read(
@@ -1884,7 +1884,7 @@ mod tests {
             .iter()
             .find(|o| o.alignment == AlignmentType::Deletion)
             .expect("the deletion");
-        assert_eq!(deletion.offset, 7);
+        assert_eq!(deletion.offset, 9);
     }
 
     /// A joint stratum prints its parts with commas and sorts them left to right, numbers by

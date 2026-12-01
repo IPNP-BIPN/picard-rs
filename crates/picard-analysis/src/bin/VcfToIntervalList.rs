@@ -8,6 +8,9 @@
 //! header codec asking the missing dictionary for its sequences: a `NullPointerException`, not a
 //! message of Picard's.
 
+use std::fs::File;
+use std::io::{BufWriter, Write};
+
 use picard_analysis::args::arg;
 use picard_analysis::vcf_io::{die, header_dictionary, VcfReader};
 use picard_analysis::vcf_to_interval_list::{push_interval, render_header, Merger, Site};
@@ -46,11 +49,31 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
     };
 
-    // The output is held as text, not written as it comes: a read failure exits before anything
-    // is written, as the whole-file read did. The sites and intervals are never held.
+    // A read failure exits before anything is written, as the whole-file read did, so the text
+    // goes to a sibling of OUTPUT as it comes and is renamed over it at the end; the sibling is
+    // removed on a failure. Where OUTPUT is not a plain file (a link, a device) or no sibling can
+    // be made, the text is held and written at the end, as before. The sites are never held.
+    let sibling = streamable(&output).then(|| format!("{output}.{}.tmp", std::process::id()));
+    let mut file = sibling
+        .as_deref()
+        .and_then(|path| File::create(path).ok())
+        .inspect(|file| {
+            // An OUTPUT already there keeps its mode, as writing it in place would.
+            if let Ok(metadata) = std::fs::metadata(&output) {
+                let _ = file.set_permissions(metadata.permissions());
+            }
+        })
+        .map(BufWriter::new);
+    let fail = |exception: &str| -> ! {
+        if let Some(path) = &sibling {
+            let _ = std::fs::remove_file(path);
+        }
+        die(exception)
+    };
     let mut out = render_header(&dictionary);
     let mut merger = Merger::new(include_filtered, concatenate_ids);
-    for record in vcf {
+    while let Some(record) = vcf.try_next() {
+        let record = record.unwrap_or_else(|exception| fail(&exception));
         let variant = &record.variant;
         // `getCommonInfo().getAttributeAsInt(END, getEnd())`.
         let end = variant
@@ -69,11 +92,34 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         };
         if let Some(interval) = merger.push(site) {
             push_interval(&mut out, &interval);
+            if let Some(file) = file.as_mut().filter(|_| out.len() >= 1 << 16) {
+                file.write_all(out.as_bytes())
+                    .unwrap_or_else(|e| fail(&format!("java.io.IOException: {e}")));
+                out.clear();
+            }
         }
     }
     if let Some(interval) = merger.finish() {
         push_interval(&mut out, &interval);
     }
-    std::fs::write(&output, out)?;
+    match (file, &sibling) {
+        (Some(mut file), Some(path)) => {
+            file.write_all(out.as_bytes())?;
+            file.flush()?;
+            drop(file);
+            std::fs::rename(path, &output)?;
+        }
+        _ => std::fs::write(&output, out)?,
+    }
     Ok(())
+}
+
+/// Whether OUTPUT can be replaced by renaming a sibling over it: it does not exist yet, or it is a
+/// plain file with one name, which writing it in place would have changed the same way.
+fn streamable(output: &str) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match std::fs::symlink_metadata(output) {
+        Ok(metadata) => metadata.file_type().is_file() && metadata.nlink() == 1,
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+    }
 }

@@ -70,7 +70,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    let (header, records) = picard_analysis::bam_stream::Input::open(&input)?.into_parts();
+    // Only the tags read below are decoded: the two barcode tags, MC, and RG (always kept).
+    let keep: Vec<&'static [u8; 2]> = [barcode_tag.as_str(), barcode_quality_tag.as_str(), "MC"]
+        .iter()
+        .filter_map(|name| <[u8; 2]>::try_from(name.as_bytes()).ok())
+        .map(|tag| &*Box::leak(Box::new(tag)))
+        .collect();
+    let (header, records) = picard_analysis::bam_stream::Input::open(&input)?
+        .keeping_tags(Vec::leak(keep))
+        .into_parts();
 
     let library_of = |record: &BamRecord| -> (String, i32) {
         let id = string_tag(record, "RG");
@@ -123,6 +131,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 read_group,
                 barcode: None,
                 existing_dt: None,
+                read_group_id: picard_analysis::mark_duplicates::read_group_id(&record, &[]),
                 mate_span: match record.tags.get(Tag::new(b"MC")) {
                     Some(TagValue::Str(text)) => htsjdk_bam::text_parse::parse_cigar(text)
                         .ok()
