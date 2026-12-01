@@ -33,10 +33,9 @@ use picard_analysis::stream_output::Output;
 const DUPLICATE_READ: u16 = 0x400;
 
 fn string_tag(record: &BamRecord, name: &[u8; 2]) -> Option<String> {
-    match record.tags.find(Tag::new(name)).as_deref() {
-        Some(TagValue::Str(s)) => Some(s.clone()),
-        _ => None,
-    }
+    record
+        .tags
+        .with_str(Tag::new(name), |s| s.map(str::to_string))
 }
 
 /// `setAttribute(tag, null)`, which makes a record stale whether or not it holds the tag: a block
@@ -181,12 +180,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         })
         .collect();
     let library_of = |record: &BamRecord| -> (Arc<str>, i32) {
-        let group = record.tags.find(Tag::new(b"RG"));
-        let id = match group.as_deref() {
-            Some(TagValue::Str(s)) => Some(s.as_str()),
-            _ => None,
-        };
-        match id.and_then(|id| header.read_groups.iter().position(|group| group.id == id)) {
+        let position = record.tags.with_str(Tag::new(b"RG"), |id| {
+            id.and_then(|id| header.read_groups.iter().position(|group| group.id == id))
+        });
+        match position {
             Some(position) => (libraries[position].clone(), position as i32),
             None => (unknown_library.clone(), -1),
         }
@@ -205,25 +202,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             mate_reference_index: record.mate_reference_index,
             library,
             read_group,
-            barcode: options.barcode_tag.as_ref().and_then(|tag| {
-                match record
-                    .tags
-                    .find(Tag::new(tag.as_bytes().try_into().unwrap_or(b"RX")))
-                    .as_deref()
-                {
-                    Some(TagValue::Str(value)) => Some(value.clone()),
-                    _ => None,
-                }
-            }),
+            barcode: options
+                .barcode_tag
+                .as_ref()
+                .and_then(|tag| string_tag(record, tag.as_bytes().try_into().unwrap_or(b"RX"))),
             existing_dt: string_tag(record, b"DT"),
             read_group_id: picard_analysis::mark_duplicates::read_group_id(record, &group_ids),
-            mate_span: match record.tags.find(Tag::new(b"MC")).as_deref() {
-                Some(TagValue::Str(text)) => htsjdk_bam::text_parse::parse_cigar(text)
+            mate_span: record.tags.with_str(Tag::new(b"MC"), |text| {
+                htsjdk_bam::text_parse::parse_cigar(text?)
                     .ok()
                     .as_ref()
-                    .map(Span::of),
-                _ => None,
-            },
+                    .map(Span::of)
+            }),
             mate_alignment_start: record.mate_alignment_start,
         }
     };
@@ -346,7 +336,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // `finalizeAndWriteMetrics`, shared with `MarkDuplicates`.
     if let Some(path) = metrics_file {
         let text = picard_analysis::mark_duplicates::duplication_metrics_text(
-            "MarkDuplicatesWithMateCigar",
+            &picard_analysis::command_line::default_headers("MarkDuplicatesWithMateCigar"),
             &metrics,
             &header
                 .read_groups

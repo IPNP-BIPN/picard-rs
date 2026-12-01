@@ -401,7 +401,13 @@ fn fastq_block(
         let mut bytes = read.into_bytes();
         reverse_complement(&mut bytes);
         read = String::from_utf8(bytes).expect("bases stay ASCII");
-        quals = quals.chars().rev().collect();
+        quals = if quals.is_ascii() {
+            let mut bytes = quals.into_bytes();
+            bytes.reverse();
+            String::from_utf8(bytes).expect("reversed ASCII is ASCII")
+        } else {
+            quals.chars().rev().collect()
+        };
     }
     if bases_to_trim > 0 {
         read = substring(&read, bases_to_trim, None)?;

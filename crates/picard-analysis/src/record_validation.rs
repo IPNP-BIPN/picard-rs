@@ -359,12 +359,17 @@ impl Validator {
                 }
             }
         }
-        let unknown = rec.tags.with_str(Tag::new(b"RG"), |id| {
+        // `with_str` reads the block as it is: `get` would decode every tag of every record.
+        let missing = rec.tags.with_str(Tag::new(b"RG"), |id| {
             id.filter(|id| !self.read_groups.iter().any(|rg| rg == id))
-                .map(|id| format!("RG ID on SAMRecord not found in header: {id}"))
+                .map(str::to_string)
         });
-        if let Some(message) = unknown {
-            if add(&mut ret, "READ_GROUP_NOT_FOUND", message) {
+        if let Some(id) = missing {
+            if add(
+                &mut ret,
+                "READ_GROUP_NOT_FOUND",
+                format!("RG ID on SAMRecord not found in header: {id}"),
+            ) {
                 return Ok(ret);
             }
         }

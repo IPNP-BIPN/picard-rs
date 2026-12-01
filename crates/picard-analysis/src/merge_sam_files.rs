@@ -335,10 +335,15 @@ fn merge_programs(
 /// Apply a read-group/program ID translation to one record's `RG:Z` or `PG:Z` tag, as
 /// `MergingSamRecordIterator` does while reading.
 fn remap_tag(record: &mut BamRecord, tag: &[u8; 2], translation: &HashMap<String, String>) {
-    let new_value = match record.tags.get(Tag::new(tag)) {
-        Some(TagValue::Str(value)) => translation.get(value).filter(|n| *n != value).cloned(),
-        _ => None,
-    };
+    // A translation that renames nothing leaves every record as it is, unlooked at.
+    if translation.iter().all(|(from, to)| from == to) {
+        return;
+    }
+    // `with_str` reads the block as it is, where `get` would decode every tag of the record.
+    let new_value = record.tags.with_str(Tag::new(tag), |value| {
+        let value = value?;
+        translation.get(value).filter(|n| *n != value).cloned()
+    });
     if let Some(value) = new_value {
         record.tags.insert(Tag::new(tag), TagValue::Str(value));
     }
