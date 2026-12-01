@@ -77,6 +77,7 @@ fn record(line: &str) -> Record {
         read_group: 0,
         barcode: tag("RX"),
         existing_dt: None,
+        read_group_id: None,
         mate_span: tag("MC").map(|text| Span::of(&parse_cigar(&text).expect("the mate cigar"))),
         mate_alignment_start: columns[7].parse().unwrap_or(0),
     }
