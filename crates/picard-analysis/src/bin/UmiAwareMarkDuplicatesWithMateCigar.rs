@@ -384,7 +384,7 @@ fn main() {
 
     // The duplication metrics, through `finalizeAndWriteMetrics` as every duplicate marker writes them.
     let text = picard_analysis::mark_duplicates::duplication_metrics_text(
-        "UmiAwareMarkDuplicatesWithMateCigar",
+        &picard_analysis::command_line::default_headers("UmiAwareMarkDuplicatesWithMateCigar"),
         &metrics,
         &header
             .read_groups

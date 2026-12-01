@@ -216,7 +216,7 @@ pub fn metrics_text(rows: &[DuplicationMetrics]) -> String {
         })
         .collect();
     crate::mark_duplicates::duplication_metrics_text(
-        "CollectDuplicateMetrics",
+        &crate::command_line::default_headers("CollectDuplicateMetrics"),
         &metrics,
         &[],
         &[],

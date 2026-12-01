@@ -754,11 +754,13 @@ impl<W: Write> EncodedBamWriter<W> {
         let text =
             crate::bgzf::decompress_owned(block).map_err(|e| io::Error::other(format!("{e:?}")))?;
         let addresses = Rc::new(RefCell::new(Addresses::default()));
-        let mut bgzf = crate::output::bgzf_writer(Logged {
+        let (level, deflater) = crate::output::bam();
+        let logged = Logged {
             inner,
             // Only an index needs them.
             addresses: index.then(|| Rc::clone(&addresses)),
-        });
+        };
+        let mut bgzf = BgzfWriter::with_deflater(logged, level, deflater);
         bgzf.write_all(&text)?;
         let reference_lengths: Vec<i32> = header.sequences.iter().map(|s| s.length).collect();
         Ok(EncodedBamWriter {
