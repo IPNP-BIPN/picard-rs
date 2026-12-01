@@ -21,12 +21,17 @@ ARG PICARD_VERSION=3.5.0
 # Retry the apt step: r-base-core is a large download from the Debian mirrors and the fetch
 # fails intermittently (exit 100) with no bearing on the build's correctness, which turned a
 # transient mirror hiccup into a red oracle job. Three attempts with a short backoff turns the
-# flake back into the non-event it is.
+# flake back into the non-event it is. From a runner's container archive.ubuntu.com:80 is at times
+# unreachable for hours while the Azure mirror the runner itself uses still answers, with the same
+# archive, so a failed attempt moves the sources there.
 RUN for attempt in 1 2 3; do \
       apt-get update \
       && apt-get install -y --no-install-recommends curl ca-certificates r-base-core \
       && break; \
-      echo "apt attempt $attempt failed; retrying"; sleep 10; \
+      echo "apt attempt $attempt failed; retrying on the Azure mirror"; \
+      sed -i 's#http://\(archive\|security\)\.ubuntu\.com#http://azure.archive.ubuntu.com#' \
+        /etc/apt/sources.list.d/ubuntu.sources; \
+      sleep 10; \
     done \
  && command -v Rscript >/dev/null \
  && rm -rf /var/lib/apt/lists/*
