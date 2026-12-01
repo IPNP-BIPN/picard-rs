@@ -1,17 +1,17 @@
-# Graph Report - wt-graphify-picard-rs  (2026-11-30)
+# Graph Report - wt-graphify-picard-rs  (2026-12-01)
 
 ## Corpus Check
-- 725 files · ~1,213,795 words
+- 725 files · ~1,213,858 words
 - Verdict: corpus is large enough that graph structure adds value.
 - Unclassified: 147 file(s) not represented in the graph (top: .gz 134, (none) 5, .dict 2)
 
 ## Summary
-- 10623 nodes · 23889 edges · 569 communities (376 shown, 193 thin omitted)
-- Extraction: 93% EXTRACTED · 7% INFERRED · 0% AMBIGUOUS · INFERRED: 1588 edges (avg confidence: 0.85)
+- 10623 nodes · 23885 edges · 580 communities (384 shown, 196 thin omitted)
+- Extraction: 93% EXTRACTED · 7% INFERRED · 0% AMBIGUOUS · INFERRED: 1587 edges (avg confidence: 0.85)
 - Token cost: 0 input · 0 output
 
 ## Graph Freshness
-- Built from commit: `0164bad2`
+- Built from commit: `e2962d8b`
 - Run `git rev-parse HEAD` and compare to check if the graph is stale.
 - Run `graphify update .` after code changes (no API cost).
 
@@ -24,7 +24,7 @@
 - alignment_summary.rs
 - encoded.rs
 - bait_designer_conformance.rs
-- make_vcf_sample_name_map_conformance.rs
+- collect_oxo_g_metrics_conformance.rs
 - mark_illumina_adapters.rs
 - file
 - sam_to_fastq_with_tags.rs
@@ -37,7 +37,8 @@
 - GenotypeConcordance.rs
 - LiftoverVcf.rs
 - SortGff.rs
-- collect_hs_metrics.rs
+- FuzzDriver.java
+- collect_targeted_pcr_metrics_conformance.rs
 - estimate_library_complexity_conformance.rs
 - insert_size.rs
 - CompareMetrics.rs
@@ -59,7 +60,7 @@
 - sort_sam.rs
 - stream_output.rs
 - position_based_downsample_sam_conformance.rs
-- Packed
+- Probs
 - CollectOxoGMetrics.rs
 - tag
 - InputError
@@ -70,7 +71,7 @@
 - targeted_metrics.rs
 - run_array.py
 - ArraysGtc
-- gc.rs
+- TruthState
 - Iv
 - revert_original_quals_add_mate_cigar.rs
 - collect_umi_prevalence_metrics_conformance.rs
@@ -94,7 +95,7 @@
 - collect_sequencing_artifact_metrics.rs
 - SortSam.rs
 - Stratifier
-- .push
+- Run
 - Record
 - mate_cigar_iterator.rs
 - CollectRrbsMetrics.rs
@@ -132,7 +133,7 @@
 - CollectSamErrorMetrics.rs
 - javascript.rs
 - check_fingerprint_conformance.rs
-- BamToBfq.rs
+- bam_to_bfq_conformance.rs
 - Hits
 - calculate_fingerprint_metrics.rs
 - collect_sam_error_metrics_conformance.rs
@@ -148,7 +149,7 @@
 - convert_artifact_to_oxog.rs
 - duplicate_set.rs
 - PairedRead
-- CollectSequencingArtifactMetrics.rs
+- BamToBfq.rs
 - snvq.rs
 - collect_independent_replicate_metrics_conformance.rs
 - annotation.rs
@@ -192,7 +193,7 @@
 - .open
 - FilterAndMergeDump
 - add_comments_to_bam.rs
-- collect_targeted_pcr_metrics_conformance.rs
+- btreemap
 - argument_check.rs
 - stratify
 - add_or_replace_read_groups.rs
@@ -210,9 +211,9 @@
 - AddOrReplaceReadGroups.rs
 - collect_independent_replicate_metrics.rs
 - JavaHashMap
-- collect_oxo_g_metrics_conformance.rs
+- create_baf_regress_metrics_conformance.rs
 - collect_wgs_metrics_with_non_zero_coverage_conformance.rs
-- ConvertSequencingArtifactToOxoG.rs
+- filter_sam_reads_conformance.rs
 - read_sam_with
 - bam_query.rs
 - accumulate_site
@@ -231,13 +232,13 @@
 - crosscheck_read_group_fingerprints_conformance.rs
 - Path
 - compare_metrics.rs
-- main_with
+- ViewSam.rs
 - Encoded
-- hashmap
+- bed_to_interval_list_conformance.rs
 - find_mendelian_violations_conformance.rs
 - with
 - CollectIndependentReplicateMetricsDump
-- bgzf.rs
+- BamRecord
 - CollectSequencingArtifactMetricsDump
 - merge_streams
 - set_nm_md_and_uq_tags_conformance.rs
@@ -254,16 +255,16 @@
 - bamrecord
 - CollectJumpingLibraryMetrics.rs
 - merge_pass
-- walk
+- .new
 - Window
 - timer.py
 - merge_bam_alignment_conformance.rs
 - ValidationStringency
 - StrictValidationDump.java
-- collect_hs_metrics_conformance.rs
+- Snp
 - fasta_records.rs
-- SamHeader
-- extract_run.rs
+- Source
+- CalculateFingerprintMetrics.rs
 - oracle
 - manifest.json
 - ExtractFingerprintDump
@@ -271,7 +272,7 @@
 - VcfGzDump
 - BamReader
 - normalize_fasta.rs
-- DetailMetrics
+- refuse_validation
 - accumulate_variant_calling_metrics_conformance.rs
 - VcfToAdpc.rs
 - comments_only.py
@@ -290,14 +291,14 @@
 - mod.rs
 - GroupCollector
 - BamRecord
-- CheckIlluminaDirectory.rs
+- PerTile
 - .get
 - header_lines_conformance.rs
 - EstimateLibraryComplexity.rs
 - sort_vcf.rs
 - find_mendelian_violations.rs
 - illumina_arrays_conformance.rs
-- decode_ahead
+- Value
 - CollectDuplicateMetricsDump
 - MarkIlluminaAdaptersDump
 - MarkDuplicatesDump
@@ -311,7 +312,7 @@
 - crosscheck_fingerprints_conformance.rs
 - insert_size_conformance.rs
 - Flag
-- infinium.rs
+- Cell
 - sam_to_fastq_conformance.rs
 - determinism
 - CycleDump
@@ -319,7 +320,7 @@
 - command_line_conformance.rs
 - Sink
 - RnaSeqMetricsCollector<'a>
-- vcf_to_adpc_conformance.rs
+- mod.rs
 - reference_path
 - Mode
 - non_n_fasta_size.rs
@@ -337,11 +338,10 @@
 - accumulate_quality_yield_metrics.rs
 - ScatterMode
 - ReplaceSamHeader.rs
-- CheckDuplicateMarking.rs
-- collect_wgs_metrics_with_non_zero_coverage.rs
+- InputError
 - pump
 - IndividualCollector
-- collect_umi_prevalence_metrics.rs
+- .create
 - cycle_conformance.rs
 - 0012. What the move to Picard 3.5.0 costs the ported surface
 - jobs
@@ -383,12 +383,12 @@
 - MendelianViolationsDump
 - InsertSizeDump
 - SfcDump
-- FifoBufferDump
+- create_baf_regress_metrics.rs
 - PositionBasedDownsampleSam.rs
 - Alleles
 - Bucket
 - check_terminator_block.rs
-- interval_list_tools_invert_conformance.rs
+- create_verify_id_intensity_metrics.rs
 - interval_list_tools_setops_conformance.rs
 - best_match
 - sort_sam_bam_conformance.rs
@@ -412,10 +412,10 @@
 - gather_bam_files.rs
 - Commenting standard
 - murmur3.rs
-- Attribute
+- Violation
 - Counts
 - Sex
-- read
+- read_sam
 - input_shapes_conformance.rs
 - AlignmentSummaryMetrics
 - revert_original_quals_add_mate_cigar_conformance.rs
@@ -437,7 +437,7 @@
 - MergeBamAlignmentHeaderDump
 - MergeBamAlignmentHitsDump
 - The picard-rs oracle
-- Sfc2BamDump
+- BamRecord
 - parse
 - MakeVcfSampleNameMapDump
 - CreateVerifyIDIntensityContaminationMetricsFileDump
@@ -448,28 +448,28 @@
 - Checker
 - Blocks<R>
 - mate_is_to_the_right
-- Action
-- bam_index_stats_conformance.rs
+- base_fate
+- Options
 - position_based_downsample_sam.rs
 - 0006. The per-record transforms parallelize without touching the bytes
 - 0014. SortSam reads and sorts on every core, and the deflater is the floor
 - ci
-- collect_oxo_g_metrics.rs
+- Codec
 - oracle-probes
 - on
 - BedToIntervalListDump
-- CleanSamDump.java
+- CreateBafRegressMetricsFile.rs
 - FixMateDump.java
 - ScatterIntervalsByNsDump
 - SortSamDump.java
 - CollectVariantCallingMetricsEdgeDump
-- snvq_conformance.rs
+- metricsfile
 - AlignmentType
-- Strategy
+- extract_run.rs
 - Orientation
-- split_sam_by_number_of_reads_conformance.rs
-- main
-- CollectRnaSeqMetrics.rs
+- CreateVerifyIDIntensityContaminationMetricsFile.rs
+- read_metrics
+- ReadGroup
 - AccumulateQualityYieldDump
 - CanSkip
 - AddReplaceRgDump.java
@@ -480,7 +480,7 @@
 - CmpCorpus
 - CmpOptCorpus
 - CmpUnsortedCorpus
-- hash_map_order
+- main
 - .run
 - MergeBamAlignmentDump
 - MergeBamAlignmentFullDump
@@ -489,7 +489,7 @@
 - NormalizeFastaDump
 - SortOrder
 - add_replace_rg_conformance.rs
-- clean_sam_conformance.rs
+- RevertError
 - fix_mate_conformance.rs
 - picard-rs against Picard 3.5.0: CPU, peak RSS, wall
 - .run
@@ -518,10 +518,21 @@
 - guard
 - oracle-image
 - the_index_is_the_one_a_pointer_per_record_gives
+- ReadNameRegex
+- bcf_partial_conformance.rs
+- interval_list_tools_conformance.rs
+- CommandLineDump
+- Span
+- AddOaBamDump
+- .parse
+- collect_variant_calling_metrics_edge_conformance.rs
+- revert_sam_conformance.rs
+- Step
+- TaggingPolicy
 
 ## God Nodes (most connected - your core abstractions)
 1. `MakeFixtures` - 53 edges
-2. `arg()` - 53 edges
+2. `arg()` - 52 edges
 3. `CallState` - 50 edges
 4. `Stratifier` - 44 edges
 5. `TruthState` - 40 edges
@@ -532,31 +543,31 @@
 10. `string_hash_code()` - 31 edges
 
 ## Surprising Connections (you probably didn't know these)
-- `main()` --calls--> `iso8601()`  [INFERRED]
-  crates/picard-analysis/src/bin/FastqToSam.rs → crates/picard-analysis/src/bin/IlluminaBasecallsToSam.rs
-- `main()` --calls--> `write_outcome()`  [INFERRED]
-  crates/picard-analysis/src/bin/CrosscheckFingerprints.rs → crates/picard-analysis/src/crosscheck_run.rs
 - `Shared` --implements--> `Read`  [EXTRACTED]
   crates/picard-analysis/src/bgzf.rs → tools/artifactmetrics-conformance/CollectSequencingArtifactMetricsDump.java
-- `main()` --calls--> `open_input()`  [INFERRED]
-  crates/picard-analysis/src/bin/CollectQualityYieldMetricsFlow.rs → crates/picard-analysis/src/metrics_cli.rs
-- `main()` --calls--> `open_input()`  [INFERRED]
-  crates/picard-analysis/src/bin/CollectQualityYieldMetricsSNVQ.rs → crates/picard-analysis/src/metrics_cli.rs
+- `the_three_failures_are_three_classes()` --calls--> `invalid_entry_count_message()`  [INFERRED]
+  crates/picard-analysis/tests/create_baf_regress_metrics_conformance.rs → crates/picard-analysis/src/create_baf_regress_metrics.rs
+- `the_header_is_a_string_and_the_rows_are_not()` --calls--> `unrecognised_header_message()`  [INFERRED]
+  crates/picard-analysis/tests/create_baf_regress_metrics_conformance.rs → crates/picard-analysis/src/create_baf_regress_metrics.rs
+- `an_unrecognised_line_quotes_itself()` --calls--> `unrecognised_line_message()`  [INFERRED]
+  crates/picard-analysis/tests/create_verify_id_intensity_metrics_conformance.rs → crates/picard-analysis/src/create_verify_id_intensity_metrics.rs
+- `main()` --calls--> `write_outcome()`  [INFERRED]
+  crates/picard-analysis/src/bin/CrosscheckFingerprints.rs → crates/picard-analysis/src/crosscheck_run.rs
 
 ## Import Cycles
 - 1-file cycle: `crates/picard-analysis/src/illumina_files.rs -> crates/picard-analysis/src/illumina_files.rs`
-- 1-file cycle: `crates/picard-analysis/src/illumina_reader.rs -> crates/picard-analysis/src/illumina_reader.rs`
 - 1-file cycle: `crates/picard-analysis/src/liftover_vcf.rs -> crates/picard-analysis/src/liftover_vcf.rs`
+- 1-file cycle: `crates/picard-analysis/src/illumina_reader.rs -> crates/picard-analysis/src/illumina_reader.rs`
 
-## Communities (569 total, 193 thin omitted)
+## Communities (580 total, 196 thin omitted)
 
 ### Community 0 - "arg"
-Cohesion: 0.07
-Nodes (18): main(), merge(), refuse(), SAMPLE_SPECIFIC, site(), text(), main(), number() (+10 more)
+Cohesion: 0.06
+Nodes (35): main(), main(), number(), assert_same_samples(), main(), MISSING, same_line(), collection() (+27 more)
 
 ### Community 1 - "vcf_io.rs"
 Cohesion: 0.06
-Nodes (61): main(), main(), a_compressed_name_is_bgzf_with_a_tabix_index_beside_it(), a_dictionary_mismatch_names_the_found_record_first(), a_refused_record_leaves_what_the_buffered_stream_had_flushed(), AHEAD, AHEAD_BYTES, assert_same_dictionary() (+53 more)
+Nodes (54): read_vcf(), a_compressed_name_is_bgzf_with_a_tabix_index_beside_it(), a_refused_record_leaves_what_the_buffered_stream_had_flushed(), AHEAD, AHEAD_BYTES, BUFFER_SIZE, by_name(), encode_exception() (+46 more)
 
 ### Community 2 - "nonbam_shapes_conformance.rs"
 Cohesion: 0.24
@@ -575,44 +586,44 @@ Cohesion: 0.12
 Nodes (14): as_int(), BASE_QUALITY_THRESHOLD, COLUMNS, DEFAULT_INSERT_SIZE_LIMIT, FIRST_OF_PAIR, MAPPING_QUALITY_THRESHOLD, MATE_UNMAPPED, PROPER_PAIR (+6 more)
 
 ### Community 7 - "encoded.rs"
-Cohesion: 0.07
-Nodes (31): a_damaged_bam_is_left_to_the_serial_read(), a_run_gives_back_what_it_was_given_for_less_than_its_names(), a_spilled_sort_writes_what_the_in_memory_sort_writes(), bam_of(), BGZF_HEADER, bin_zero(), EncodedBamWriter, FIRST_OF_PAIR (+23 more)
+Cohesion: 0.08
+Nodes (31): a_damaged_bam_is_left_to_the_serial_read(), a_spilled_sort_writes_what_the_in_memory_sort_writes(), bam_of(), BGZF_HEADER, bin_zero(), emitted(), EncodedBatch, Entry (+23 more)
 
 ### Community 8 - "bait_designer_conformance.rs"
 Cohesion: 0.07
 Nodes (51): Bait, bait(), bait_sequence(), bases_for(), copies(), design(), design_centered_constrained(), design_fixed_offset() (+43 more)
 
-### Community 9 - "make_vcf_sample_name_map_conformance.rs"
-Cohesion: 0.15
-Nodes (17): args_all(), main(), samples_of(), render(), an_input_without_one_sample_is_refused(), corpus(), entries(), every_case_writes_the_same_file() (+9 more)
+### Community 9 - "collect_oxo_g_metrics_conformance.rs"
+Cohesion: 0.05
+Nodes (57): args_all(), main(), samples_of(), accept(), context_at(), contexts(), Counts, DEFAULT_CONTEXT_SIZE (+49 more)
 
 ### Community 10 - "mark_illumina_adapters.rs"
 Cohesion: 0.05
 Nodes (50): adapter_marker(), args_of(), FIRST_OF_PAIR_FLAG, main(), Pruning, READ_PAIRED_FLAG, READ_STRAND_FLAG, SECOND_OF_PAIR_FLAG (+42 more)
 
 ### Community 11 - "file"
-Cohesion: 0.07
-Nodes (4): MakeBenchmarkBam, ExtractSequencesDump, FastqToSamDump, IntervalListToBedDump
+Cohesion: 0.06
+Nodes (5): MakeBenchmarkBam, ExtractSequencesDump, FastqToSamDump, IntervalListToBedDump, NmDump
 
 ### Community 12 - "sam_to_fastq_with_tags.rs"
 Cohesion: 0.18
 Nodes (24): a_missing_tag_is_an_error(), a_multi_tag_group_concatenates_the_tags_and_names_the_file_with_underscores(), a_pair_writes_both_ends_into_one_file_per_group(), a_single_tag_group_uses_the_sequence_and_quality_tags(), FIRST_OF_PAIR, INPUT, is_dropped_with(), make_file_name_safe() (+16 more)
 
 ### Community 13 - "mark_duplicates.rs"
-Cohesion: 0.05
-Nodes (42): close_enough(), DEFAULT_OPTICAL_DUPLICATE_DISTANCE, duplication_metrics_text(), DuplicationRow, estimate_library_size(), estimate_roi(), f(), F (+34 more)
+Cohesion: 0.06
+Nodes (44): a_pair_takes_each_read_barcode_from_its_own_read(), barcode_key(), chunks(), close_enough(), DEFAULT_OPTICAL_DUPLICATE_DISTANCE, duplication_metrics_text(), DuplicationRow, EndList (+36 more)
 
 ### Community 14 - "CreateExtendedIlluminaManifest.rs"
 Cohesion: 0.05
 Nodes (45): absolute(), assays(), EXTENDED, file_name(), header_line(), lines(), main(), TOOL (+37 more)
 
 ### Community 15 - "clean_sam.rs"
-Cohesion: 0.15
-Nodes (20): a_read_hanging_off_the_end_is_soft_clipped(), an_unmapped_read_has_its_mapping_quality_zeroed(), cigars(), clean(), clean_record(), clean_records(), clean_sam(), clean_sam_to_bam() (+12 more)
+Cohesion: 0.12
+Nodes (25): main(), a_read_hanging_off_the_end_is_soft_clipped(), an_unmapped_read_has_its_mapping_quality_zeroed(), cigars(), clean(), clean_record(), clean_records(), clean_sam() (+17 more)
 
 ### Community 16 - "revert_sam.rs"
-Cohesion: 0.05
-Nodes (53): a_duplicate_read_has_its_alignment_and_calculated_tags_removed_and_oq_restored(), a_negative_strand_read_is_reverse_complemented(), a_proper_pair_loses_its_mate_alignment_and_mc(), ATTRIBUTE_TO_CLEAR, default_tags(), DUPLICATE_READ, FIRST_OF_PAIR, INPUT (+45 more)
+Cohesion: 0.10
+Nodes (27): a_duplicate_read_has_its_alignment_and_calculated_tags_removed_and_oq_restored(), a_negative_strand_read_is_reverse_complemented(), a_proper_pair_loses_its_mate_alignment_and_mc(), ATTRIBUTE_TO_CLEAR, DUPLICATE_READ, FIRST_OF_PAIR, INPUT, MATE_NEGATIVE_STRAND (+19 more)
 
 ### Community 17 - "MakeFixtures"
 Cohesion: 0.07
@@ -623,20 +634,20 @@ Cohesion: 0.07
 Nodes (11): BpmToCsvDump, CompareGtcDump, CreateExtendedManifestDump, GtcToVcfDump, Locus, MakeBpm, MakeEgt, MakeExtendedManifest (+3 more)
 
 ### Community 19 - "GenotypeConcordance.rs"
-Cohesion: 0.05
-Nodes (31): after_reading(), allele(), CONTINGENCY_COLUMNS, DETAIL_COLUMNS, dictionary(), die_on_read_failure(), fail(), genotype() (+23 more)
+Cohesion: 0.04
+Nodes (33): after_reading(), allele(), CONTINGENCY_COLUMNS, ContingencyMetrics, DETAIL_COLUMNS, DetailMetrics, dictionary(), die_on_read_failure() (+25 more)
 
 ### Community 20 - "LiftoverVcf.rs"
 Cohesion: 0.07
-Nodes (41): reverse_complement(), add_filter(), add_line(), ATTEMPTED_ALLELES, ATTEMPTED_LOCUS, complement(), END_KEY, FILTER_CANNOT_LIFTOVER_REV_COMP (+33 more)
+Nodes (42): reverse_complement(), add_filter(), add_line(), ATTEMPTED_ALLELES, ATTEMPTED_LOCUS, complement(), END_KEY, FILTER_CANNOT_LIFTOVER_REV_COMP (+34 more)
 
 ### Community 21 - "SortGff.rs"
 Cohesion: 0.10
 Nodes (33): can_decode(), Codec, DecodeError, Other, Tribble, Directive, Fasta, Flush (+25 more)
 
-### Community 23 - "collect_hs_metrics.rs"
-Cohesion: 0.13
-Nodes (19): BaitPlacement, Near, Off, On, Counts, DEFAULT_MINIMUM_BASE_QUALITY, DEFAULT_MINIMUM_MAPPING_QUALITY, DEFAULT_NEAR_DISTANCE (+11 more)
+### Community 23 - "collect_targeted_pcr_metrics_conformance.rs"
+Cohesion: 0.07
+Nodes (45): BaitPlacement, Near, Off, On, Counts, DEFAULT_MINIMUM_BASE_QUALITY, DEFAULT_MINIMUM_MAPPING_QUALITY, DEFAULT_NEAR_DISTANCE (+37 more)
 
 ### Community 24 - "estimate_library_complexity_conformance.rs"
 Cohesion: 0.32
@@ -647,36 +658,36 @@ Cohesion: 0.07
 Nodes (36): a_null_multilevel_field_is_the_empty_string(), a_rare_orientation_is_dropped_below_the_minimum_percentage(), an_explicit_histogram_width_overrides_the_computed_one(), collect(), COLUMNS, Distributors, DUPLICATE, duplicates_are_excluded_by_default_and_included_on_request() (+28 more)
 
 ### Community 26 - "CompareMetrics.rs"
-Cohesion: 0.08
-Nodes (34): bucket(), CLASSES, CommandLine, Comparison, Difference, Failure, Histogram, java_double_to_string() (+26 more)
+Cohesion: 0.11
+Nodes (18): bucket(), CLASSES, Comparison, Difference, Failure, Histogram, keys_equal(), Kind (+10 more)
 
 ### Community 27 - "crosscheck_run.rs"
-Cohesion: 0.08
-Nodes (45): main(), a_concurrent_map_resizes_at_three_quarters(), COLUMNS, concurrent_hash_order(), DataType, File, Library, ReadGroup (+37 more)
+Cohesion: 0.09
+Nodes (42): main(), a_concurrent_map_resizes_at_three_quarters(), COLUMNS, concurrent_hash_order(), DataType, File, Library, ReadGroup (+34 more)
 
 ### Community 28 - "collect_arrays_variant_calling_metrics_conformance.rs"
 Cohesion: 0.06
 Nodes (36): assay_counts(), AssayCounts, call_rate(), CALL_RATE_PF_THRESHOLD_MESSAGE, CONTROL_CODES, CONTROL_FILE_EXTENSION, ControlCode, DEFAULT_CALL_RATE_PF_THRESHOLD (+28 more)
 
 ### Community 29 - "Refusal"
-Cohesion: 0.10
-Nodes (31): attribute_must_agree(), check_attributes(), check_step(), DEPTH_KEY, EXEMPT_ATTRIBUTES, header_line_is_kept(), Refusal, AlternateAllele (+23 more)
+Cohesion: 0.07
+Nodes (36): merge(), refuse(), SAMPLE_SPECIFIC, site(), text(), attribute_must_agree(), check_attributes(), check_step() (+28 more)
 
 ### Community 30 - "CallState"
-Cohesion: 0.09
-Nodes (27): CALL_DECLARATION_ORDER, CallState, GtFiltered, HetRefVar1, HetRefVar2, HetRefVar3, HetVar1Var2, HetVar1Var3 (+19 more)
+Cohesion: 0.08
+Nodes (24): CALL_ORDER, call_state(), CallState, GtFiltered, HetRefVar1, HetRefVar2, HetRefVar3, HetVar1Var2 (+16 more)
 
 ### Community 31 - "compare_sams.rs"
-Cohesion: 0.05
+Cohesion: 0.06
 Nodes (63): AHEAD, BATCH, decode(), Input, Records, Text, main(), parsed() (+55 more)
 
 ### Community 32 - "wgs_walk.rs"
-Cohesion: 0.13
-Nodes (20): the_query_reads_what_a_scan_keeps(), Collector, COUNTER_BOUNDS, DUPLICATE, EdgeIntervals, Entry, Filters, Locus (+12 more)
+Cohesion: 0.10
+Nodes (24): the_query_reads_what_a_scan_keeps(), aligned_bases(), Collector, COUNTER_BOUNDS, DUPLICATE, EdgeIntervals, Entry, Filters (+16 more)
 
 ### Community 33 - "extract_sequences.rs"
 Cohesion: 0.09
-Nodes (32): a_length_that_is_a_multiple_of_line_length_has_no_trailing_blank_line(), a_parse_error_anywhere_wins_over_an_unknown_contig_before_it(), an_unknown_contig_is_an_error(), check(), Contig, extract_sequences(), extract_sequences_to(), ExtractError (+24 more)
+Nodes (33): main(), a_length_that_is_a_multiple_of_line_length_has_no_trailing_blank_line(), a_parse_error_anywhere_wins_over_an_unknown_contig_before_it(), an_unknown_contig_is_an_error(), check(), Contig, extract_sequences(), extract_sequences_to() (+25 more)
 
 ### Community 34 - "collect_rrbs_metrics_conformance.rs"
 Cohesion: 0.07
@@ -695,68 +706,68 @@ Cohesion: 0.09
 Nodes (26): a_reverse_read_reverses_its_quality_profile(), an_unpaired_file_emits_only_read_end_one(), BASE_DIST_COLUMNS, base_percentages_are_out_of_a_hundred(), base_to_int(), BaseDistributionByCycleMetrics, case_folding_exists_but_no_bam_can_exercise_it(), CollectBaseDistributionByCycle (+18 more)
 
 ### Community 38 - "RevertSam.rs"
-Cohesion: 0.25
-Nodes (4): collection(), main(), thrown(), validation()
+Cohesion: 0.21
+Nodes (5): collection(), main(), thrown(), validation(), revert_primary()
 
 ### Community 39 - "fingerprint.rs"
-Cohesion: 0.06
-Nodes (40): a_gvcf_site_reads_as_its_subset(), add_from_vc(), Block, block_terms(), BlockKey, BlockTerms, calculate_match_lods(), calculate_match_results() (+32 more)
+Cohesion: 0.09
+Nodes (27): a_gvcf_site_reads_as_its_subset(), add_from_vc(), BlockKey, BlockTerms, check_dictionary(), diploid_genotype(), Fingerprint, fingerprint_sam_input() (+19 more)
 
 ### Community 40 - "with"
 Cohesion: 0.06
 Nodes (48): name, runs-on, steps, name, runs-on, steps, name, runs-on (+40 more)
 
 ### Community 41 - "arg"
-Cohesion: 0.04
-Nodes (39): CHUNK, main(), phase(), dictionary_text(), flag(), main(), refuse(), args_all() (+31 more)
+Cohesion: 0.05
+Nodes (31): CHUNK, main(), phase(), DUPLICATE_FLAG, PROPER_PAIR_FLAG, READ_PAIRED_FLAG, READ_UNMAPPED_FLAG, SECONDARY_FLAG (+23 more)
 
 ### Community 42 - "sort_sam.rs"
 Cohesion: 0.09
 Nodes (25): a_spilled_sort_writes_what_the_in_memory_sort_writes(), body(), carry(), Compare, coordinate_sorts_by_reference_then_position(), Head, INPUT, MAX_OPEN_RUNS (+17 more)
 
 ### Community 43 - "stream_output.rs"
-Cohesion: 0.13
-Nodes (18): a_dropped_output_is_removed_or_emptied(), a_finished_sam_is_the_whole_file_writers(), a_sam_gets_the_current_version(), an_unclosed_sam_keeps_its_header(), assert_directory_is_writable(), close(), index_path(), leave() (+10 more)
+Cohesion: 0.15
+Nodes (14): a_dropped_output_is_removed_or_emptied(), a_finished_sam_is_the_whole_file_writers(), a_sam_gets_the_current_version(), an_unclosed_sam_keeps_its_header(), assert_directory_is_writable(), close(), index_path(), leave() (+6 more)
 
 ### Community 44 - "position_based_downsample_sam_conformance.rs"
 Cohesion: 0.18
 Nodes (19): a_fraction_out_of_range_is_an_exit_code(), a_fraction_over_a_half_inverts_the_mask(), a_second_run_is_refused_unless_allowed(), an_unparseable_name_is_not_refused(), CASES, corpus(), each_tile_is_masked_by_its_own_extent(), every_case_keeps_the_same_reads() (+11 more)
 
-### Community 45 - "Packed"
-Cohesion: 0.14
-Nodes (11): a_pair_takes_each_read_barcode_from_its_own_read(), barcode_key(), chunks(), EndList, Merge, Order, Packed, .BYTES (+3 more)
+### Community 45 - "Probs"
+Cohesion: 0.16
+Nodes (7): block_terms(), calculate_match_results(), log_evidence(), NormalGivenTumor, p_normalize_log_probability(), Probs, shifted_log_evidence_given_tumor()
 
 ### Community 46 - "CollectOxoGMetrics.rs"
-Cohesion: 0.08
-Nodes (18): Base, Calculator, DUPLICATE, library_of(), main(), NO_READ_GROUP, PAIRED, QC_FAIL (+10 more)
+Cohesion: 0.05
+Nodes (27): Base, Calculator, DUPLICATE, NO_READ_GROUP, PAIRED, QC_FAIL, REVERSE, Row (+19 more)
 
 ### Community 47 - "tag"
-Cohesion: 0.09
-Nodes (17): DUPLICATE_READ, main(), molecular_identifier(), strand(), string_tag(), top_strand_normalized_umi(), DUPLICATE_READ, main() (+9 more)
+Cohesion: 0.10
+Nodes (17): dictionary_text(), flag(), main(), refuse(), DUPLICATE_READ, main(), molecular_identifier(), strand() (+9 more)
 
 ### Community 48 - "InputError"
-Cohesion: 0.11
-Nodes (19): Box<dyn std::error::Error>, Decoded, Input, InputError, Bam, Bgzf, Io, Sam (+11 more)
+Cohesion: 0.14
+Nodes (15): decode_ahead(), Decoded, Input, Piece, Batch, End, Records, Records (+7 more)
 
 ### Community 49 - "illumina_reader.rs"
-Cohesion: 0.22
-Nodes (14): absolute(), clocs(), clocs_positions_are_offset_by_their_bin(), Cluster, elements(), filter(), locs(), no_file() (+6 more)
+Cohesion: 0.12
+Nodes (21): main(), cycle_dirs(), expected_tiles(), Layout, log_info(), long_lane(), PerTilePerCycle, absolute() (+13 more)
 
 ### Community 50 - "VcfToAdpc.rs"
-Cohesion: 0.13
-Nodes (18): main(), genotype_string(), DIFFERING_LOCI_MESSAGE, HEADER, IlluminaGenotype, Aa, Ab, Bb (+10 more)
+Cohesion: 0.17
+Nodes (14): DIFFERING_LOCI_MESSAGE, HEADER, IlluminaGenotype, Aa, Ab, Bb, Nn, MAX_UNSIGNED_SHORT (+6 more)
 
 ### Community 51 - "metricsfile"
 Cohesion: 0.07
-Nodes (19): CLASS, DATA_TYPES, TOOL, adapter_marker(), AdapterPair, copy_of_range(), FastqWriter, main() (+11 more)
+Nodes (18): CLASS, DATA_TYPES, main(), TOOL, adapter_marker(), AdapterPair, copy_of_range(), FastqWriter (+10 more)
 
 ### Community 52 - "CollectMultipleMetrics.rs"
 Cohesion: 0.07
 Nodes (26): BATCH, Collector, AlignmentSummary, BaseDistributionByCycle, InsertSize, MeanQualityByCycle, QualityScoreDistribution, instance() (+18 more)
 
 ### Community 53 - "targeted_metrics.rs"
-Cohesion: 0.08
-Nodes (36): aligned_bases(), bases_aligned_any(), clipped_cigar(), collect(), ContigSpans, Coverage, Distributor, DUPLICATE (+28 more)
+Cohesion: 0.10
+Nodes (28): aligned_bases(), bases_aligned_any(), clipped_cigar(), collect(), ContigSpans, Coverage, DUPLICATE, FIRST_OF_PAIR (+20 more)
 
 ### Community 54 - "run_array.py"
 Cohesion: 0.06
@@ -766,41 +777,41 @@ Nodes (30): as_cli(), build_fixtures(), canonical(), decompressed(), first_error
 Cohesion: 0.11
 Nodes (9): MakeBigArrays, ArraysBpm, ArraysEgt, ArraysGtc, ArraysManifest, Locus, MakeArraysFixtures, Row (+1 more)
 
-### Community 56 - "gc.rs"
-Cohesion: 0.14
-Nodes (18): a_contig_shorter_than_the_window_is_skipped(), BINS, calculate_all_gcs(), calculate_gc(), calculate_ref_windows_by_gc(), CalculateGcState, DETAIL_COLUMNS, dropout_metrics() (+10 more)
+### Community 56 - "TruthState"
+Cohesion: 0.09
+Nodes (22): call_code(), HET_TRUTH_STATES, HOM_VAR_TRUTH_STATES, is_var(), truth_code(), TRUTH_DECLARATION_ORDER, TRUTH_ORDER, truth_state() (+14 more)
 
 ### Community 57 - "Iv"
-Cohesion: 0.12
-Nodes (21): write_list(), a_merge_keeps_a_dot_name_and_each_name_once(), a_refusal_gives_way_to_a_later_read_failure(), agrees_with_htsjdk_interval(), break_at_band_multiples(), compare_coordinate(), Contigs, drain() (+13 more)
+Cohesion: 0.10
+Nodes (26): a_merge_keeps_a_dot_name_and_each_name_once(), a_refusal_gives_way_to_a_later_read_failure(), agrees_with_htsjdk_interval(), break_at_band_multiples(), compare_coordinate(), Contigs, drain(), Header (+18 more)
 
 ### Community 58 - "revert_original_quals_add_mate_cigar.rs"
 Cohesion: 0.13
 Nodes (20): FIRST_OF_PAIR, INPUT, MATE_NEGATIVE_STRAND, MATE_UNMAPPED, original_qualities_are_restored_and_oq_dropped(), READ_NEGATIVE_STRAND, READ_PAIRED, READ_UNMAPPED (+12 more)
 
 ### Community 59 - "collect_umi_prevalence_metrics_conformance.rs"
-Cohesion: 0.14
-Nodes (19): main(), string_tag(), decode_barcode_qualities(), a_lower_floor_reports_less(), an_absent_quality_tag_is_the_other_way_past(), an_empty_result_is_still_a_histogram(), arguments(), CASES (+11 more)
+Cohesion: 0.09
+Nodes (29): main(), string_tag(), Arguments, barcode_quality_filters_out(), barcode_tag_filters_out(), decode_barcode_qualities(), DEFAULT_BARCODE_QUALITY_TAG, DEFAULT_BARCODE_TAG (+21 more)
 
 ### Community 60 - "rnaseq_metrics.rs"
 Cohesion: 0.10
 Nodes (18): COLUMNS, DEFAULT_END_BIAS_BASES, DEFAULT_MINIMUM_LENGTH, DEFAULT_RRNA_FRAGMENT_PERCENTAGE, divide_guards_a_zero_denominator(), FIRST_OF_PAIR, MATE_UNMAPPED, mathutil_divide() (+10 more)
 
 ### Community 61 - "mate_cigar_duplicates_conformance.rs"
-Cohesion: 0.10
-Nodes (33): Marking, marking_from(), describe_with_contig(), mark_with_mate_cigar(), mate_cigar(), MateCigarOptions, needs_mate_cigar(), Refusal (+25 more)
+Cohesion: 0.11
+Nodes (34): mark(), Marking, marking_from(), describe_with_contig(), mark_with_mate_cigar(), mate_cigar(), MateCigarOptions, needs_mate_cigar() (+26 more)
 
 ### Community 62 - "sam_to_fastq_full.rs"
-Cohesion: 0.16
-Nodes (21): clip(), fastq_block(), file_name_safe(), FIRST_OF_PAIR, in_directory(), Options, quality_trim_point(), READ_FAILS_VENDOR_QUALITY (+13 more)
+Cohesion: 0.09
+Nodes (28): fastq_block(), file_name_safe(), FIRST_OF_PAIR, in_directory(), main_with(), Options, Outputs, quality_trim_point() (+20 more)
 
 ### Community 63 - "reorder_sam.rs"
 Cohesion: 0.11
 Nodes (36): a_length_mismatch_without_allow_discordance_is_an_error(), a_mate_on_a_dropped_contig_becomes_unmapped_and_loses_its_mate_cigar(), a_missing_contig_without_allow_incomplete_is_an_error(), a_read_on_a_dropped_contig_becomes_unmapped(), build_new_index(), DICT, field(), incomplete() (+28 more)
 
 ### Community 64 - "metrics_cli.rs"
-Cohesion: 0.13
-Nodes (12): Args, DbSnpMask, fail(), interval_list_dictionary(), IntervalMask, NO_R_IN_GATK_LITE, read_group(), read_input() (+4 more)
+Cohesion: 0.07
+Nodes (30): main(), reverse_complement(), main(), Level, AllReads, Library, ReadGroup, Sample (+22 more)
 
 ### Community 65 - "fix_mate_information.rs"
 Cohesion: 0.13
@@ -812,7 +823,7 @@ Nodes (26): assigned_umi(), cluster(), effective_number_of_bases(), log_4(), mar
 
 ### Community 67 - "basecalls_converter.rs"
 Cohesion: 0.10
-Nodes (23): At, Barcodes, ClusterData, Converter, Loaded, Options, COLUMNS, Counts (+15 more)
+Nodes (22): At, Barcodes, ClusterData, Converter, Loaded, Options, COLUMNS, Counts (+14 more)
 
 ### Community 68 - "collect_sam_error_metrics.rs"
 Cohesion: 0.09
@@ -831,12 +842,12 @@ Cohesion: 0.08
 Nodes (7): BasecallingMetricsDump, BasecallsToFastqDump, BasecallsToSamDump, CheckIlluminaDirectoryDump, ExtractIlluminaBarcodesDump, MakeIlluminaFixtures, PfFailMetricsDump
 
 ### Community 73 - "cram_output.rs"
-Cohesion: 0.15
-Nodes (21): a_cram_past_the_limit_is_refused_with_its_size(), boolean_argument(), cram_memory(), CRAM_MEMORY, CramBuffer, create_index_argument(), encode(), file_id() (+13 more)
+Cohesion: 0.17
+Nodes (20): a_cram_past_the_limit_is_refused_with_its_size(), boolean_argument(), cram_memory(), CRAM_MEMORY, create_index_argument(), encode(), file_id(), is_cram() (+12 more)
 
 ### Community 74 - "view_sam.rs"
-Cohesion: 0.10
-Nodes (32): aligned_drops_the_unmapped_read_only(), AlignmentStatus, Aligned, All, Unaligned, header_only_stops_after_the_header(), INPUT, keep() (+24 more)
+Cohesion: 0.14
+Nodes (23): aligned_drops_the_unmapped_read_only(), AlignmentStatus, Aligned, All, Unaligned, header_only_stops_after_the_header(), INPUT, keep() (+15 more)
 
 ### Community 75 - "illumina_arrays.rs"
 Cohesion: 0.15
@@ -847,12 +858,12 @@ Cohesion: 0.13
 Nodes (18): collect(), COLUMNS, cycle_count(), CYCLE_LENGTH, flow_qualities(), flow_quality(), MAX_QUAL, MIN_QUAL (+10 more)
 
 ### Community 77 - "main"
-Cohesion: 0.11
-Nodes (18): COLUMNS, Distance, Free, Hamming, Lenient, Extractor, finalize(), is_no_call() (+10 more)
+Cohesion: 0.10
+Nodes (19): COLUMNS, Distance, Free, Hamming, Lenient, Extractor, finalize(), is_no_call() (+11 more)
 
 ### Community 78 - "collect_sequencing_artifact_metrics.rs"
-Cohesion: 0.11
-Nodes (24): Alignment, ALT_TRANSITIONS, ArtifactCounter, bait_bias(), BAIT_BIAS_DETAILS_EXT, bait_bias_error_rates(), BAIT_BIAS_SUMMARY_EXT, BaitBiasCounts (+16 more)
+Cohesion: 0.10
+Nodes (25): Alignment, ALT_TRANSITIONS, ArtifactCounter, bait_bias(), BAIT_BIAS_DETAILS_EXT, bait_bias_error_rates(), BAIT_BIAS_SUMMARY_EXT, BaitBiasCounts (+17 more)
 
 ### Community 79 - "SortSam.rs"
 Cohesion: 0.09
@@ -862,13 +873,13 @@ Nodes (16): alignment_end(), BamStream, check_of(), FIRST_OF_PAIR, index_path(),
 Cohesion: 0.06
 Nodes (34): java_g(), Stratifier, All, BaseQuality, BinnedCycle, BinnedHomopolymer, Consensus, Cycle (+26 more)
 
-### Community 81 - ".push"
-Cohesion: 0.16
-Nodes (10): Compare, emitted(), EncodedBatch, Entry, Head, Merge, Owned, sort_entries() (+2 more)
+### Community 81 - "Run"
+Cohesion: 0.20
+Nodes (6): Compare, Head, Merge, Owned, Run, Ram
 
 ### Community 82 - "Record"
-Cohesion: 0.12
-Nodes (19): best(), build_read_ends(), crowded(), decided(), Decisions, duplicate_score(), duplicate_score_with(), increment() (+11 more)
+Cohesion: 0.11
+Nodes (19): best(), build_read_ends(), crowded(), decided(), Decisions, duplicate_score(), duplicate_score_with(), Flags (+11 more)
 
 ### Community 83 - "mate_cigar_iterator.rs"
 Cohesion: 0.16
@@ -879,16 +890,16 @@ Cohesion: 0.09
 Nodes (19): above_threshold(), accept(), Detail, is_c(), Level, AllReads, Library, ReadGroup (+11 more)
 
 ### Community 85 - "bam_stream.rs"
-Cohesion: 0.08
-Nodes (38): answers_as_the_whole_file_read_did(), BATCH, BATCHES_AHEAD, bgzf(), block_end(), BlockInflater, Blocks, budget_threads() (+30 more)
+Cohesion: 0.09
+Nodes (40): answers_as_the_whole_file_read_did(), BATCH, BATCHES_AHEAD, bgzf(), block_end(), block_length(), BlockInflater, Blocks (+32 more)
 
 ### Community 86 - "collect_raw_wgs_metrics_conformance.rs"
-Cohesion: 0.11
-Nodes (20): base_fate(), raw_arguments(), an_n_base_is_still_excluded(), arguments(), CASES, corpus(), every_case_reaches_the_same_metrics(), field() (+12 more)
+Cohesion: 0.12
+Nodes (10): arguments(), CASES, every_case_reaches_the_same_metrics(), field(), metrics(), Record, records(), reference() (+2 more)
 
 ### Community 87 - "scatter_intervals_by_ns.rs"
-Cohesion: 0.12
-Nodes (24): a_dot_is_a_no_call_like_n(), a_short_n_run_folds_its_flanking_acgt_runs_together(), abuts(), ACGTMER, alternating_blocks_become_labelled_intervals(), DICT, header(), is_no_call() (+16 more)
+Cohesion: 0.11
+Nodes (26): dictionary_path(), main(), a_dot_is_a_no_call_like_n(), a_short_n_run_folds_its_flanking_acgt_runs_together(), abuts(), ACGTMER, alternating_blocks_become_labelled_intervals(), DICT (+18 more)
 
 ### Community 88 - "HeaderLinesDump"
 Cohesion: 0.14
@@ -903,36 +914,36 @@ Cohesion: 0.12
 Nodes (24): bool_arg(), convert(), fail(), histogram_section(), HS_COLUMNS, int_arg(), main_for(), not_null() (+16 more)
 
 ### Community 91 - "CollectIndependentReplicateMetrics.rs"
-Cohesion: 0.10
-Nodes (18): byte_histogram(), COLUMNS, FIRST, has_index(), main(), MATE_UNMAPPED, Metric, PAIRED (+10 more)
+Cohesion: 0.09
+Nodes (17): byte_histogram(), COLUMNS, FIRST, has_index(), main(), MATE_UNMAPPED, Metric, PAIRED (+9 more)
 
 ### Community 92 - "GtcToVcf.rs"
-Cohesion: 0.09
-Nodes (14): main(), raise(), by_name(), CONTROLS, file_name(), finish_tribble(), main(), raise() (+6 more)
+Cohesion: 0.14
+Nodes (11): by_name(), CONTROLS, file_name(), finish_tribble(), main(), raise(), read_gtc(), TOOL (+3 more)
 
 ### Community 93 - "interval_list_tools.rs"
-Cohesion: 0.16
-Nodes (23): break_bands_splits_the_final_intervals(), concat_sorted_orders_by_coordinate(), dictionary(), dont_merge_abutting_keeps_abutting_intervals_apart(), IN1, IN2, intersect_keeps_the_overlap_with_the_second_over_first_name(), intersection() (+15 more)
+Cohesion: 0.15
+Nodes (23): Action, Concat, Intersect, Overlaps, Subtract, Symdiff, Union, break_bands_splits_the_final_intervals() (+15 more)
 
 ### Community 94 - "CollectVariantCallingMetrics.rs"
 Cohesion: 0.11
 Nodes (14): alleles_of(), DETAIL_COLUMNS, DetailRow, hidden_transversions(), Interval, main(), read_intervals(), site_of() (+6 more)
 
 ### Community 95 - "convert_artifact_to_oxog_conformance.rs"
-Cohesion: 0.18
-Nodes (17): derived_names(), bait_bias(), corpus(), every_library_meets_every_context(), field(), naming_neither_is_refused(), only_the_oxog_transitions_and_the_c_contexts(), pre_adapter() (+9 more)
+Cohesion: 0.12
+Nodes (17): CPCG_COLUMNS, TOOL, derived_names(), bait_bias(), corpus(), every_library_meets_every_context(), field(), naming_neither_is_refused() (+9 more)
 
 ### Community 96 - "cluster_crosscheck_metrics_conformance.rs"
-Cohesion: 0.24
-Nodes (17): CrosscheckMetric, a_duplicated_row_appears_once(), a_low_row_comes_back_inside_its_cluster(), an_orphan_group_reaches_no_cluster(), cases(), chain(), corpus(), every_case_reaches_the_same_rows() (+9 more)
+Cohesion: 0.25
+Nodes (15): a_duplicated_row_appears_once(), a_low_row_comes_back_inside_its_cluster(), an_orphan_group_reaches_no_cluster(), cases(), chain(), corpus(), every_case_reaches_the_same_rows(), field() (+7 more)
 
 ### Community 97 - "HeaderLinesDump.java"
-Cohesion: 0.08
-Nodes (5): CommandLineDeclarationsDump, CommandLineDump, Declarations, RejectionDump, Runner
+Cohesion: 0.09
+Nodes (4): CommandLineDeclarationsDump, Declarations, RejectionDump, Runner
 
 ### Community 98 - "SamHeader"
-Cohesion: 0.17
-Nodes (15): Batches, batches(), BlockInflater<R>, clean_header(), ended_clean(), Failure, Bam, Io (+7 more)
+Cohesion: 0.18
+Nodes (14): Batches, batches(), clean_header(), ended_clean(), Failure, Bam, Io, FileStream (+6 more)
 
 ### Community 99 - "bam_writer"
 Cohesion: 0.20
@@ -975,12 +986,12 @@ Cohesion: 0.12
 Nodes (20): ALLOCATOR, an_empty_input_reports_zero_read_length_rather_than_dividing(), an_empty_oq_falls_back_to_the_primary_qualities(), collect(), COLUMNS, fastq_to_phred(), fastq_to_phred_uses_offset_thirty_three(), Options (+12 more)
 
 ### Community 109 - "split_sam_by_number_of_reads.rs"
-Cohesion: 0.20
-Nodes (18): a_queryname_group_straddling_the_boundary_stays_together(), bam_shards_decode_to_the_same_records_as_the_sam_shards(), ceil_div(), check_options(), H, no_split_target_is_rejected(), rec(), Shards (+10 more)
+Cohesion: 0.15
+Nodes (24): a_queryname_group_straddling_the_boundary_stays_together(), bam_shards_decode_to_the_same_records_as_the_sam_shards(), ceil_div(), check_options(), H, no_split_target_is_rejected(), rec(), Shards (+16 more)
 
 ### Community 110 - "MergeBamAlignment.rs"
-Cohesion: 0.09
-Nodes (25): add_soft_clipped_bases_to_ends_of_cigar(), alignment_blocks(), cigar_is_valid(), cigar_list(), cigar_maps_no_bases_to_ref(), DUPLICATE, FIRST_OF_PAIR, is_valid_cigar() (+17 more)
+Cohesion: 0.07
+Nodes (30): add_soft_clipped_bases_to_ends_of_cigar(), alignment_blocks(), cigar_is_valid(), cigar_list(), cigar_maps_no_bases_to_ref(), DUPLICATE, FIRST_OF_PAIR, is_valid_cigar() (+22 more)
 
 ### Community 111 - "bed_to_interval_list.rs"
 Cohesion: 0.14
@@ -991,8 +1002,8 @@ Cohesion: 0.09
 Nodes (30): main(), a_probability_of_one_keeps_every_read(), a_probability_of_zero_keeps_nothing(), an_earlier_run_without_a_seed_reseeds_from_its_record(), ConstantMemory, DEFAULT_SEED, downsample_sam(), half_keeps_the_reads_whose_name_hashes_at_or_below_zero() (+22 more)
 
 ### Community 113 - "gtc_to_vcf.rs"
-Cohesion: 0.15
-Nodes (32): AA_CALL, AB_CALL, assay_alleles(), attribute(), BB_CALL, Call, called_alleles(), chromosome_counts() (+24 more)
+Cohesion: 0.16
+Nodes (31): AA_CALL, AB_CALL, assay_alleles(), attribute(), BB_CALL, Call, called_alleles(), chromosome_counts() (+23 more)
 
 ### Community 114 - "split_sam_by_library.rs"
 Cohesion: 0.15
@@ -1003,7 +1014,7 @@ Cohesion: 0.11
 Nodes (22): ScoringStrategy, Random, SumOfBaseQualities, TotalMappedReferenceLength, allowed_umi(), effective_number_of_bases(), hamming_distance(), integer_hash_order() (+14 more)
 
 ### Community 116 - "CollectSamErrorMetrics.rs"
-Cohesion: 0.10
+Cohesion: 0.09
 Nodes (13): attribute(), BASE_COLUMNS, end(), file_of(), has_index(), INDEL_COLUMNS, int(), long() (+5 more)
 
 ### Community 117 - "javascript.rs"
@@ -1011,16 +1022,16 @@ Cohesion: 0.11
 Nodes (9): Answer, Array, Bool, Double, Int, Null, Str, JavascriptFilter (+1 more)
 
 ### Community 118 - "check_fingerprint_conformance.rs"
-Cohesion: 0.12
+Cohesion: 0.13
 Nodes (19): block_contribution(), BlockContribution, DETAIL_FILE_SUFFIX, EXIT_CODE_WHEN_EXPECTED_SAMPLE_NOT_FOUND, EXIT_CODE_WHEN_NO_VALID_CHECKS, match_result(), MatchResult, posterior_likelihoods() (+11 more)
 
-### Community 119 - "BamToBfq.rs"
-Cohesion: 0.06
-Nodes (38): base_code(), encode(), encode_base_and_quality(), is_unknown_base(), MAX_SEED_REGION_NOCALL_FIXES, MUTUALLY_EXCLUSIVE_MESSAGE, no_call_quality(), output_file_name() (+30 more)
+### Community 119 - "bam_to_bfq_conformance.rs"
+Cohesion: 0.13
+Nodes (21): base_code(), encode(), encode_base_and_quality(), is_unknown_base(), MAX_SEED_REGION_NOCALL_FIXES, MUTUALLY_EXCLUSIVE_MESSAGE, no_call_quality(), output_file_name() (+13 more)
 
 ### Community 120 - "Hits"
-Cohesion: 0.21
-Nodes (7): AlignedIterator, combine_mapqs(), compare_mapqs(), Hits, is_secondary_or_supplementary(), JavaRandom, Picker
+Cohesion: 0.19
+Nodes (8): hi(), main(), combine_mapqs(), compare_mapqs(), Hits, is_secondary_or_supplementary(), JavaRandom, Picker
 
 ### Community 121 - "calculate_fingerprint_metrics.rs"
 Cohesion: 0.14
@@ -1035,15 +1046,15 @@ Cohesion: 0.11
 Nodes (23): DataType, File, FileAndSample, Library, ReadGroup, Sample, exit_code(), Fingerprint (+15 more)
 
 ### Community 124 - "ReadError"
-Cohesion: 0.17
-Nodes (10): BpmLocus, illumina_strand(), locus_entry(), Reader, Reader<R>, Reader<std::fs::File>, Reader<std::io::Cursor<&'a [u8]>>, ReadError (+2 more)
+Cohesion: 0.11
+Nodes (17): Bpm, BpmLocus, check_utf8(), csv(), Egt, ExtendedManifest, illumina_strand(), locus_entry() (+9 more)
 
 ### Community 125 - "merge_ped_into_vcf_conformance.rs"
-Cohesion: 0.13
-Nodes (16): a_vcf_of_only_gt_is_not_processable(), a_zero_allele_is_a_no_call(), both_genotypes_are_kept(), code(), corpus(), every_failure_is_swallowed(), field(), genotype_field() (+8 more)
+Cohesion: 0.12
+Nodes (16): genotype_string(), a_vcf_of_only_gt_is_not_processable(), a_zero_allele_is_a_no_call(), both_genotypes_are_kept(), code(), corpus(), every_failure_is_swallowed(), field() (+8 more)
 
 ### Community 126 - "gtc_to_vcf_conformance.rs"
-Cohesion: 0.16
+Cohesion: 0.17
 Nodes (15): a_call_becomes_a_genotype_against_the_build(), a_flag_and_a_duplicate_are_not_the_same(), a_no_call_is_written(), base(), calls(), clusters(), corpus(), field() (+7 more)
 
 ### Community 127 - "Path"
@@ -1051,24 +1062,24 @@ Cohesion: 0.13
 Nodes (9): main(), parse(), strength_of(), generate(), main(), order_of(), rust_str(), unescape() (+1 more)
 
 ### Community 128 - "collect_sequencing_artifact_metrics_conformance.rs"
-Cohesion: 0.14
-Nodes (18): detail_rows(), transitions(), artifact(), corpus(), detail(), each_filter_drops_its_read(), field(), keyed() (+10 more)
+Cohesion: 0.12
+Nodes (19): detail_rows(), transitions(), artifact(), corpus(), detail(), each_filter_drops_its_read(), field(), keyed() (+11 more)
 
 ### Community 129 - "CollectGcBiasMetrics.rs"
-Cohesion: 0.09
-Nodes (20): add_read(), clusters(), Distributor, DUPLICATE, FIRST, Level, AllReads, Library (+12 more)
+Cohesion: 0.06
+Nodes (39): add_read(), clusters(), Distributor, DUPLICATE, FIRST, Level, AllReads, Library (+31 more)
 
 ### Community 130 - "args.rs"
-Cohesion: 0.09
-Nodes (20): a_boolean_is_true_in_any_case_and_false_otherwise(), a_short_or_lower_case_name_reads_as_the_full_one(), an_empty_value_takes_the_next_word(), arg(), canonical(), every_input_is_read_in_order(), inputs(), is_true() (+12 more)
+Cohesion: 0.15
+Nodes (14): a_boolean_is_true_in_any_case_and_false_otherwise(), a_short_or_lower_case_name_reads_as_the_full_one(), an_empty_value_takes_the_next_word(), arg(), canonical(), every_input_is_read_in_order(), inputs(), is_true() (+6 more)
 
 ### Community 131 - "CollectArraysVariantCallingMetrics.rs"
 Cohesion: 0.13
 Nodes (17): CONTROLS, Counts, days_from_civil(), DETAIL_OWN, header_value(), main(), new_york_offset(), number() (+9 more)
 
 ### Community 132 - "convert_artifact_to_oxog.rs"
-Cohesion: 0.21
-Nodes (15): BAIT_BIAS_DETAILS_EXT, BaitBiasDetail, convert(), CpcgMetrics, is_oxo_g(), NO_BAIT_BIAS_MESSAGE, NO_OXOG_OUT_MESSAGE, NO_PRE_ADAPTER_MESSAGE (+7 more)
+Cohesion: 0.11
+Nodes (22): base(), long(), main(), read_beans(), Row, text(), BAIT_BIAS_DETAILS_EXT, BaitBiasDetail (+14 more)
 
 ### Community 133 - "duplicate_set.rs"
 Cohesion: 0.21
@@ -1078,16 +1089,16 @@ Nodes (25): compare(), compare_orientation_collapsed(), duplicate_set_compare(),
 Cohesion: 0.17
 Nodes (9): PairedRead, PairMerge, PairSorter, read_pair(), seed_key(), seed_order(), Slot, spilled_runs_come_back_in_the_in_memory_order() (+1 more)
 
-### Community 135 - "CollectSequencingArtifactMetrics.rs"
-Cohesion: 0.10
-Nodes (14): DUPLICATE, main(), new_metrics_file(), PAIRED, QC_FAIL, REVERSE, SECOND, SECONDARY (+6 more)
+### Community 135 - "BamToBfq.rs"
+Cohesion: 0.21
+Nodes (11): BfqWriter, count_writable_records(), fails_vendor_quality(), first_of_pair(), has_tag(), int_tag(), is_noise(), java_floor_to_int() (+3 more)
 
 ### Community 136 - "snvq.rs"
 Cohesion: 0.11
 Nodes (10): a_zero_denominator_leaves_the_ratio_zero(), BASE_ORDER, COLUMNS, QualityCounts, READ_FAILS_VENDOR_QUALITY, SECONDARY_ALIGNMENT, SNVQ_TAGS, SnvqCollector (+2 more)
 
 ### Community 137 - "collect_independent_replicate_metrics_conformance.rs"
-Cohesion: 0.11
+Cohesion: 0.12
 Nodes (13): barcodes_are_usable(), classify_set(), edit_distance(), three_allele_sites_from_the_tail(), a_run_that_examined_nothing_reports_one_three_allele_site(), a_set_of_four_is_neither_a_double_nor_a_triple(), a_set_that_disagrees_is_an_independent_replicate(), corpus() (+5 more)
 
 ### Community 138 - "annotation.rs"
@@ -1100,7 +1111,7 @@ Nodes (21): absolute(), assert_same_samples_and_valid_ordering(), block_compress
 
 ### Community 140 - "parse_read_structure"
 Cohesion: 0.12
-Nodes (28): DataType, Barcodes, BaseCalls, PF, Position, QualityScores, default_data_types(), failures() (+20 more)
+Nodes (30): DataType, Barcodes, BaseCalls, PF, Position, QualityScores, default_data_types(), failures() (+22 more)
 
 ### Community 141 - "flow_based.rs"
 Cohesion: 0.14
@@ -1111,12 +1122,12 @@ Cohesion: 0.12
 Nodes (20): a_sort_order_mismatch_is_an_error(), an_absent_sort_order_reads_as_unsorted_on_both_sides(), HEADER, INPUT, replace_sam_header(), ReplaceHeaderError, Parse, SortOrderMismatch (+12 more)
 
 ### Community 143 - "sam_to_fastq.rs"
-Cohesion: 0.20
+Cohesion: 0.18
 Nodes (22): a_forward_read_is_emitted_verbatim(), a_negative_strand_read_is_reverse_complemented_and_its_quals_reversed(), a_pair_is_split_across_the_two_files_by_first_second_of_pair(), a_pair_with_a_dropped_mate_is_not_written(), a_paired_read_is_rejected(), base_quality_string(), FIRST_OF_PAIR, is_dropped() (+14 more)
 
 ### Community 144 - "illumina_barcodes_conformance.rs"
 Cohesion: 0.23
-Nodes (10): segment_cycles(), cluster(), corpus(), field(), observed(), the_barcodes_are_the_goldens(), the_match_is_two_tests(), the_quality_floor_makes_no_calls() (+2 more)
+Nodes (8): cluster(), corpus(), field(), observed(), the_barcodes_are_the_goldens(), the_match_is_two_tests(), the_quality_floor_makes_no_calls(), the_join_is_transitive_and_the_overflow_is_the_references()
 
 ### Community 145 - "validate_sam_file.rs"
 Cohesion: 0.09
@@ -1131,7 +1142,7 @@ Cohesion: 0.17
 Nodes (12): main(), refuse(), a_non_bam_input_is_rejected(), build_bam_index(), build_bam_index_from(), consume_header(), coord_bam(), index_bin_for() (+4 more)
 
 ### Community 148 - "collect_wgs_metrics_conformance.rs"
-Cohesion: 0.20
+Cohesion: 0.19
 Nodes (22): genome_territory(), a_file_with_no_reads_still_has_a_territory(), a_whole_read_goes_to_one_counter(), an_unmapped_mate_is_unpaired(), arguments(), CASES, corpus(), every_case_reaches_the_same_metrics() (+14 more)
 
 ### Community 149 - "vcf_gz_conformance.rs"
@@ -1147,8 +1158,8 @@ Cohesion: 0.12
 Nodes (15): a_streamed_cram_hands_over_every_container_in_order(), argv_reference(), as_bgzf_bam(), CRAM_MAGIC, CramStream, decode(), fail(), is_cram() (+7 more)
 
 ### Community 152 - "collect_duplicate_metrics_conformance.rs"
-Cohesion: 0.10
-Nodes (26): collect(), COLUMNS, DuplicationMetrics, Record, UNKNOWN_LIBRARY, writes_a_histogram(), a_half_mapped_pair_splits_between_two_counters(), a_library_gets_a_row_whether_it_is_used_or_not() (+18 more)
+Cohesion: 0.23
+Nodes (20): a_half_mapped_pair_splits_between_two_counters(), a_library_gets_a_row_whether_it_is_used_or_not(), a_read_group_with_no_library_has_a_name_of_its_own(), as_written(), CASES, corpus(), every_case_writes_the_same_rows(), field() (+12 more)
 
 ### Community 153 - "Part"
 Cohesion: 0.13
@@ -1163,16 +1174,16 @@ Cohesion: 0.08
 Nodes (24): GH_TOKEN, NEW, PR_URL, PREVIOUS, UPDATE_TYPE, jobs, queue, name (+16 more)
 
 ### Community 156 - "MergePedIntoVcf.rs"
-Cohesion: 0.14
-Nodes (14): add_compound(), attribute_string(), format_allele(), java_split(), lines(), main(), merge_record(), parse_ped() (+6 more)
+Cohesion: 0.16
+Nodes (13): add_compound(), attribute_string(), format_allele(), java_split(), lines(), main(), merge_record(), parse_ped() (+5 more)
 
 ### Community 157 - "refflat.rs"
 Cohesion: 0.18
 Nodes (20): a_gene_whose_transcripts_disagree_on_strand_is_skipped(), a_wrong_column_count_is_a_hard_error(), an_unrecognized_chromosome_is_skipped(), coordinates_become_one_based_inclusive(), LINE, load(), make_gene(), overlapping_exons_reject_the_gene() (+12 more)
 
 ### Community 158 - "bam_index_stats.rs"
-Cohesion: 0.21
-Nodes (10): bam_index_stats(), bam_index_stats_with_index(), BamIndexStatsError, Bai, Bgzf, Build, index_stats(), m10() (+2 more)
+Cohesion: 0.15
+Nodes (16): bam_index_stats(), bam_index_stats_with_index(), BamIndexStatsError, Bai, Bgzf, Build, index_stats(), m10() (+8 more)
 
 ### Community 159 - "ClusterCrosscheckMetrics.rs"
 Cohesion: 0.13
@@ -1183,8 +1194,8 @@ Cohesion: 0.13
 Nodes (15): accumulate(), collect(), Counts, is_transition(), site(), sites_are_typed_as_variant_context_types_them(), Variant, variant_type() (+7 more)
 
 ### Community 161 - "filter_sam_reads.rs"
-Cohesion: 0.06
-Nodes (65): aligned_pairwise_step(), AlignedFilter, ExcludeAligned, IncludeAligned, alignment_pairwise_indices(), an_overlap_is_found_whatever_the_intervals_nest(), bam_matches_sam(), blank_lines_in_the_list_are_ignored() (+57 more)
+Cohesion: 0.14
+Nodes (31): bam_matches_sam(), blank_lines_in_the_list_are_ignored(), exclude_aligned_keeps_templates_with_an_unmapped_read(), exclude_keeps_the_unlisted_reads_in_input_order(), exclude_tag_values_keeps_reads_whose_tag_does_not_match_including_absent(), filter_by_tag(), filter_read_list(), filter_sam_reads() (+23 more)
 
 ### Community 162 - "ContingencyState"
 Cohesion: 0.29
@@ -1196,31 +1207,31 @@ Nodes (11): is_valid_record(), Options, PairEndInfo, read_group_present(), Repor
 
 ### Community 164 - "Thrown"
 Cohesion: 0.21
-Nodes (5): compare(), LocusIterator<'a>, Mask, the_window_drops_only_unheld_records_before_the_limit(), Thrown
+Nodes (6): compare(), LocusIterator<'a>, Mask, Intervals, Whole, Thrown
 
 ### Community 165 - "FindMendelianViolations.rs"
-Cohesion: 0.15
-Nodes (10): args_of(), COLUMNS, genotype_of(), main(), parse_interval(), read_pedigree(), Row, site_of() (+2 more)
+Cohesion: 0.14
+Nodes (9): args_of(), COLUMNS, genotype_of(), main(), parse_interval(), read_pedigree(), Row, site_of() (+1 more)
 
 ### Community 166 - "fastq_to_sam.rs"
-Cohesion: 0.11
-Nodes (25): main(), a_read_is_unmapped_with_its_rg_tag_and_decoded_quals(), best_guess(), build_header(), convert_quality(), determine_quality_format(), fastq_exception(), fastq_records() (+17 more)
+Cohesion: 0.09
+Nodes (30): main(), iso8601(), a_read_is_unmapped_with_its_rg_tag_and_decoded_quals(), best_guess(), build_header(), convert_quality(), determine_quality_format(), fastq_exception() (+22 more)
 
 ### Community 167 - "genotype_concordance.rs"
-Cohesion: 0.05
-Nodes (50): call_code(), call_het(), call_hom(), CALL_NAMES, CALL_ORDER, CONTINGENCY_METRICS_FILE_EXTENSION, CONTINGENCY_STATE_DESCRIPTION, CONTINGENCY_STATE_TAG (+42 more)
+Cohesion: 0.10
+Nodes (26): CALL_DECLARATION_ORDER, call_het(), call_hom(), CALL_NAMES, CONTINGENCY_METRICS_FILE_EXTENSION, CONTINGENCY_STATE_DESCRIPTION, CONTINGENCY_STATE_TAG, ContingencyCounts (+18 more)
 
 ### Community 168 - "adapter.rs"
-Cohesion: 0.15
+Cohesion: 0.16
 Nodes (16): a_read_shorter_than_the_match_length_is_never_an_adapter(), a_reverse_strand_read_is_matched_from_the_other_end(), ADAPTER_MATCH_LENGTH, AdapterUtility, complement(), DEFAULT_ADAPTER_SEQUENCE, every_kmer_has_its_reverse_complement(), kmers_with_more_than_one_n_are_dropped() (+8 more)
 
 ### Community 169 - "genotype_concordance_conformance.rs"
 Cohesion: 0.14
-Nodes (13): call_state(), contingency_values(), call(), corpus(), every_row_carries_the_schemes_cell(), every_row_may_be_kept(), field(), ignoring_the_filter_reads_the_call() (+5 more)
+Nodes (12): contingency_string(), contingency_values(), corpus(), every_row_carries_the_schemes_cell(), every_row_may_be_kept(), field(), ignoring_the_filter_reads_the_call(), table() (+4 more)
 
 ### Community 171 - "lift_over_interval_list.rs"
-Cohesion: 0.17
-Nodes (13): a_negative_chain_flips_the_strand_and_coordinates(), a_same_strand_interval_lifts_by_the_block_offset(), an_interval_outside_the_chain_is_rejected_and_sets_rc_1(), lift(), lift_over_interval_list(), Lifted, LiftOverIntervalListError, Chain (+5 more)
+Cohesion: 0.13
+Nodes (18): a_negative_chain_flips_the_strand_and_coordinates(), a_same_strand_interval_lifts_by_the_block_offset(), an_interval_outside_the_chain_is_rejected_and_sets_rc_1(), lift(), lift_over_interval_list(), Lifted, LiftOverIntervalListError, Chain (+10 more)
 
 ### Community 172 - "MergeSamFiles.rs"
 Cohesion: 0.14
@@ -1232,35 +1243,35 @@ Nodes (7): BaitBiasDetail, ch(), CounterMetrics, error_summaries(), ErrorSummary
 
 ### Community 174 - "collect_wgs_metrics.rs"
 Cohesion: 0.10
-Nodes (20): Arguments, DEFAULT_COVERAGE_CAP, DEFAULT_LOCUS_ACCUMULATION_CAP, DEFAULT_MINIMUM_BASE_QUALITY, DEFAULT_MINIMUM_MAPPING_QUALITY, Fate, Adapter, BaseQuality (+12 more)
+Nodes (19): DEFAULT_COVERAGE_CAP, DEFAULT_LOCUS_ACCUMULATION_CAP, DEFAULT_MINIMUM_BASE_QUALITY, DEFAULT_MINIMUM_MAPPING_QUALITY, Fate, Adapter, BaseQuality, Capped (+11 more)
 
 ### Community 175 - "MergeVcfs.rs"
-Cohesion: 0.08
-Nodes (18): assert_same_samples(), main(), MISSING, same_line(), a_device_is_a_stream_and_an_unknown_name_has_no_type(), absolute(), admit(), collection() (+10 more)
+Cohesion: 0.10
+Nodes (12): a_device_is_a_stream_and_an_unknown_name_has_no_type(), absolute(), admit(), collection(), contig_lines(), NPE_UNKNOWN_CONTIG, output_type(), OutputType (+4 more)
 
 ### Community 177 - "quality_score_distribution.rs"
 Cohesion: 0.20
 Nodes (15): Bins, failed_and_unmapped_reads_are_kept_unless_asked_otherwise(), no_call_bases_are_excluded_by_default(), Options, original_base_qualities(), qualities_are_counted_per_value(), quality_zero_is_a_bin_like_any_other(), QualityScoreDistribution (+7 more)
 
 ### Community 178 - ".open"
-Cohesion: 0.10
-Nodes (24): Ahead, decode_at(), die(), fail_all(), Failure, Bytes, Parse, Utf8 (+16 more)
+Cohesion: 0.15
+Nodes (15): Ahead, decode_at(), Failure, Bytes, Parse, Utf8, Lines, Bgzf (+7 more)
 
 ### Community 180 - "add_comments_to_bam.rs"
-Cohesion: 0.16
-Nodes (14): a_damaged_block_after_the_header_is_copied_as_it_is(), a_newline_in_a_comment_is_rejected(), a_non_bam_input_is_rejected(), add_comments_to_bam(), add_comments_to_bam_file(), AddCommentsError, Bgzf, NewlineInComment (+6 more)
+Cohesion: 0.09
+Nodes (26): a_damaged_block_after_the_header_is_copied_as_it_is(), a_newline_in_a_comment_is_rejected(), a_non_bam_input_is_rejected(), add_comments_to_bam(), add_comments_to_bam_file(), AddCommentsError, Bgzf, NewlineInComment (+18 more)
 
-### Community 181 - "collect_targeted_pcr_metrics_conformance.rs"
-Cohesion: 0.21
-Nodes (13): bait_column(), corpus(), field(), hs_corpus(), metrics(), number(), read(), the_amplicon_numbers_are_the_bait_numbers() (+5 more)
+### Community 181 - "btreemap"
+Cohesion: 0.15
+Nodes (6): collect(), COLUMNS, DuplicationMetrics, Record, UNKNOWN_LIBRARY, writes_a_histogram()
 
 ### Community 182 - "argument_check.rs"
 Cohesion: 0.19
 Nodes (25): a_mutex_partner_given_answers_for_the_required_one(), a_required_argument_missing_from_a_name_value_line(), Answer, answer(), ARRAY_ONLY, banner(), barclay(), check() (+17 more)
 
 ### Community 183 - "stratify"
-Cohesion: 0.21
-Nodes (13): are_mates(), bases_equal(), consumes_read(), consumes_reference(), cycle(), cycle_signed(), element(), indel_element() (+5 more)
+Cohesion: 0.15
+Nodes (18): are_mates(), Attribute, Absent, Float, Int, Other, bases_equal(), consumes_read() (+10 more)
 
 ### Community 184 - "add_or_replace_read_groups.rs"
 Cohesion: 0.26
@@ -1275,8 +1286,8 @@ Cohesion: 0.19
 Nodes (12): extract_contamination_for_identify(), corpus(), field(), minor_allele_frequency(), ours(), records(), the_cap_defaults_to_two_hundred(), the_default_is_the_other_tools_opposite() (+4 more)
 
 ### Community 187 - "CheckFingerprint.rs"
-Cohesion: 0.16
-Nodes (12): compare_all(), contains_reads(), DETAIL, is_het(), main(), refuse(), Results, Row (+4 more)
+Cohesion: 0.14
+Nodes (14): compare_all(), contains_reads(), DETAIL, is_het(), main(), refuse(), Results, Row (+6 more)
 
 ### Community 188 - "set_nm_md_and_uq_tags.rs"
 Cohesion: 0.13
@@ -1287,19 +1298,19 @@ Cohesion: 0.20
 Nodes (14): dictionary_from_header(), each_interval_becomes_a_zero_based_bed_line(), interval_list_to_bed(), Options, read(), score_is_configurable(), sort_off_keeps_file_order(), sort_orders_by_dictionary_index_not_string() (+6 more)
 
 ### Community 191 - "java_writer.rs"
-Cohesion: 0.15
-Nodes (9): CHUNK, main(), a_sam_keeps_its_header_and_whole_buffers_of_records(), a_small_bam_leaves_nothing(), bam_on_disk(), BUFFER_SIZE, first_out_of_order(), sam_on_disk() (+1 more)
+Cohesion: 0.22
+Nodes (7): a_sam_keeps_its_header_and_whole_buffers_of_records(), a_small_bam_leaves_nothing(), bam_on_disk(), BUFFER_SIZE, first_out_of_order(), sam_on_disk(), sort_key()
 
 ### Community 192 - "vcf_to_interval_list.rs"
 Cohesion: 0.26
 Nodes (16): main(), a_filtered_site_takes_a_number_only_when_it_is_kept(), abutting_sites_merge_and_their_names_join_in_order(), Interval, merge(), merge_intervals(), Merger, push_interval() (+8 more)
 
 ### Community 193 - "create_verify_id_intensity_metrics_conformance.rs"
-Cohesion: 0.06
-Nodes (52): FILE_EXTENSION, HEADER, invalid_entry_count_message(), Metrics, parse(), ParseError, EndedEarly, EntryCount (+44 more)
+Cohesion: 0.20
+Nodes (15): a_file_of_no_rows_writes_no_table(), a_file_that_ends_early_is_a_null_pointer(), ACCEPTED, an_unrecognised_line_quotes_itself(), as_written(), corpus(), every_accepted_case_parses_to_the_same_rows(), field() (+7 more)
 
 ### Community 194 - "quality_yield_flow_conformance.rs"
-Cohesion: 0.21
+Cohesion: 0.23
 Nodes (16): a_skipped_read_is_counted_nowhere(), an_empty_file_writes_zeros(), as_written(), CASES, collected(), corpus(), every_case_reaches_the_same_metrics(), field() (+8 more)
 
 ### Community 195 - "run_suite.py"
@@ -1319,24 +1330,24 @@ Cohesion: 0.12
 Nodes (19): base_is_counted(), DEFAULT_BARCODE_QUALITY_TAG, DEFAULT_BARCODE_TAG, DEFAULT_MINIMUM_BARCODE_BQ, DEFAULT_MINIMUM_BQ, DEFAULT_MINIMUM_GQ, DEFAULT_MINIMUM_MQ, DOUBLETON_SIZE (+11 more)
 
 ### Community 199 - "JavaHashMap"
-Cohesion: 0.21
-Nodes (6): a_removed_key_is_gone_and_the_table_keeps_its_width(), iteration_is_bucket_order_not_insertion_order(), JavaHashMap, JavaHashMap<V>, spread(), string_hash_code_matches_java()
+Cohesion: 0.17
+Nodes (8): a_hash_order_is_by_bucket_then_insertion(), a_removed_key_is_gone_and_the_table_keeps_its_width(), iteration_is_bucket_order_not_insertion_order(), JavaHashMap, JavaHashMap<V>, spread(), string_hash_code(), string_hash_code_matches_java()
 
-### Community 200 - "collect_oxo_g_metrics_conformance.rs"
-Cohesion: 0.18
-Nodes (17): contexts(), validate_context(), a_context_no_read_covered_writes_a_question_mark(), a_g_site_is_folded_into_the_reverse_complement(), assayed(), corpus(), each_filter_drops_its_read_and_leaves_the_pair(), field() (+9 more)
+### Community 200 - "create_baf_regress_metrics_conformance.rs"
+Cohesion: 0.24
+Nodes (15): ACCEPTED, an_empty_file_is_a_null_pointer(), as_written(), corpus(), every_accepted_case_parses_to_the_same_rows(), field(), input(), number() (+7 more)
 
 ### Community 201 - "collect_wgs_metrics_with_non_zero_coverage_conformance.rs"
-Cohesion: 0.22
-Nodes (13): a_fully_covered_reference_makes_the_rows_identical(), a_territory_of_nought_writes_a_question_mark(), corpus(), field(), histogram(), number(), table(), the_chart_is_optional_and_written_when_asked_for() (+5 more)
-
-### Community 202 - "ConvertSequencingArtifactToOxoG.rs"
 Cohesion: 0.13
-Nodes (8): base(), CPCG_COLUMNS, long(), main(), read_beans(), Row, text(), TOOL
+Nodes (22): drop_the_zero_bin(), mean_coverage(), NON_ZERO_COLUMN, non_zero_column(), NON_ZERO_REGIONS, rows(), territory(), WHOLE_GENOME (+14 more)
+
+### Community 202 - "filter_sam_reads_conformance.rs"
+Cohesion: 0.18
+Nodes (15): Filter, ExcludeReadList, IncludeReadList, assert_aligned_byte_identical(), assert_byte_identical(), assert_tag_byte_identical(), corpus(), payload() (+7 more)
 
 ### Community 203 - "read_sam_with"
-Cohesion: 0.21
-Nodes (13): bam_to_sam(), sam_to_bam(), corpus(), from_hex(), payload(), the_converted_sam_is_byte_identical(), unescape(), corpus() (+5 more)
+Cohesion: 0.11
+Nodes (16): flag(), main(), main(), bam_to_sam(), sam_to_bam(), corpus(), from_hex(), payload() (+8 more)
 
 ### Community 204 - "bam_query.rs"
 Cohesion: 0.20
@@ -1351,8 +1362,8 @@ Cohesion: 0.14
 Nodes (14): call_of_code(), StateCode, GtFiltered, HetRefVar1, HetVar1Var2, HomRef, HomVar1, IsMixed (+6 more)
 
 ### Community 207 - "SpoolLines"
-Cohesion: 0.18
-Nodes (9): a_spilled_sort_is_the_stable_sort(), drain(), Head, LineSpool, read_spilled(), Spilled, SpoolLines, Merge (+1 more)
+Cohesion: 0.17
+Nodes (10): a_spilled_sort_is_the_stable_sort(), drain(), format_vcf_double(), Head, LineSpool, read_spilled(), Spilled, SpoolLines (+2 more)
 
 ### Community 208 - "liftover_vcf_conformance.rs"
 Cohesion: 0.39
@@ -1360,10 +1371,10 @@ Nodes (8): emit(), every_run_ends_as_picards(), golden(), LENGTH, records(), run
 
 ### Community 209 - "merge_ped_into_vcf.rs"
 Cohesion: 0.13
-Nodes (17): HALF_NA_MESSAGE, LONG_ALLELE_MESSAGE, MergeError, AlleleNotInContext, HalfNa, LongAllele, MultiSamplePed, MultiSampleVcf (+9 more)
+Nodes (18): HALF_NA_MESSAGE, LONG_ALLELE_MESSAGE, MergeError, AlleleNotInContext, HalfNa, LongAllele, MultiSamplePed, MultiSampleVcf (+10 more)
 
 ### Community 210 - "calculate_fingerprint_metrics_conformance.rs"
-Cohesion: 0.18
+Cohesion: 0.20
 Nodes (10): a_read_group_is_a_row_of_its_own(), a_read_is_counted_once(), a_row_is_one_fingerprint(), blocks(), corpus(), field(), fingerprint(), rolling_up_merges_the_evidence() (+2 more)
 
 ### Community 211 - "check_duplicate_marking_conformance.rs"
@@ -1383,16 +1394,16 @@ Cohesion: 0.12
 Nodes (19): compare(), differences(), file_error(), float_keys(), getters(), Got, Bytes, Double (+11 more)
 
 ### Community 217 - "main"
-Cohesion: 0.19
-Nodes (7): assert_same_dictionary(), CommandLine, dedup_sorted(), is_same_sequence(), main(), sequence_string(), Writer
+Cohesion: 0.14
+Nodes (15): aligned_file(), aligned_files(), assert_same_dictionary(), assert_sequence_lists_equal(), CommandLine, dedup_sorted(), is_same_sequence(), main() (+7 more)
 
 ### Community 218 - "create_sequence_dictionary.rs"
-Cohesion: 0.14
-Nodes (18): a_contig_reports_its_name_length_and_uppercased_md5(), calculate_md5(), create_sequence_dictionary(), create_sequence_dictionary_with(), FASTA, Options, sq(), the_header_leads_with_hd_and_no_pg() (+10 more)
+Cohesion: 0.20
+Nodes (14): a_contig_reports_its_name_length_and_uppercased_md5(), calculate_md5(), create_sequence_dictionary(), create_sequence_dictionary_with(), FASTA, Options, sq(), the_header_leads_with_hd_and_no_pg() (+6 more)
 
 ### Community 219 - "crosscheck_read_group_fingerprints_conformance.rs"
-Cohesion: 0.15
-Nodes (13): main(), main(), Destination, destination(), expect_all_groups_to_match(), mutex_refusal(), Options, refusals() (+5 more)
+Cohesion: 0.10
+Nodes (17): main(), main(), DUPLICATE_READ, main(), string_tag(), tag_of(), Destination, destination() (+9 more)
 
 ### Community 220 - "Path"
 Cohesion: 0.10
@@ -1402,17 +1413,17 @@ Nodes (11): load_floors(), main(), measure(), ratio(), self_test(), sources(), t
 Cohesion: 0.20
 Nodes (13): Arguments, compare(), Difference, Histogram, MissingColumn, MissingRow, Value, exit_code() (+5 more)
 
-### Community 222 - "main_with"
-Cohesion: 0.15
-Nodes (8): main_with(), Outputs, Sink, Failed, Gzip, Text, track(), untrack()
+### Community 222 - "ViewSam.rs"
+Cohesion: 0.19
+Nodes (10): CHUNK, assert_byte_identical(), corpus(), payload(), the_aligned_view_is_byte_identical(), the_default_view_is_byte_identical(), the_nonpf_view_is_byte_identical(), the_pf_view_is_byte_identical() (+2 more)
 
 ### Community 223 - "Encoded"
 Cohesion: 0.40
 Nodes (3): coordinate_compare(), Encoded, queryname_compare()
 
-### Community 224 - "hashmap"
-Cohesion: 0.18
-Nodes (14): corpus(), rows(), the_combined_metrics_file_is_byte_identical(), unescape(), Case, cases(), corpus(), every_interval_list_is_byte_identical() (+6 more)
+### Community 224 - "bed_to_interval_list_conformance.rs"
+Cohesion: 0.60
+Nodes (5): Case, cases(), corpus(), every_interval_list_is_byte_identical(), unescape()
 
 ### Community 225 - "find_mendelian_violations_conformance.rs"
 Cohesion: 0.35
@@ -1422,9 +1433,9 @@ Nodes (14): a_lopsided_parent_is_still_a_parent(), a_violation_is_named_as_well_
 Cohesion: 0.20
 Nodes (23): steps, steps, steps, steps, steps, steps, steps, steps (+15 more)
 
-### Community 228 - "bgzf.rs"
-Cohesion: 0.21
-Nodes (11): agrees_with_the_serial_reader_on_a_clean_file(), bgzf(), damage_is_answered_by_the_serial_reader(), decompress_all(), decompress_owned(), empty_input_is_empty_output(), FOOTER, HEADER (+3 more)
+### Community 228 - "BamRecord"
+Cohesion: 0.29
+Nodes (13): aligned_pairwise_step(), AlignedFilter, ExcludeAligned, IncludeAligned, alignment_pairwise_indices(), filter_aligned(), is_aligned(), keep_by_alignment_pairwise() (+5 more)
 
 ### Community 230 - "merge_streams"
 Cohesion: 0.24
@@ -1435,8 +1446,8 @@ Cohesion: 0.70
 Nodes (4): corpus(), payload(), the_tagged_sam_is_byte_identical(), unescape()
 
 ### Community 232 - "CollectDuplicateMetrics.rs"
-Cohesion: 0.05
-Nodes (33): drive(), main(), DUPLICATE, main(), MATE_UNMAPPED, READ_PAIRED, READ_UNMAPPED, SECONDARY (+25 more)
+Cohesion: 0.06
+Nodes (32): drive(), main(), DUPLICATE, MATE_UNMAPPED, READ_PAIRED, READ_UNMAPPED, SECONDARY, SUPPLEMENTARY (+24 more)
 
 ### Community 233 - "Kind"
 Cohesion: 0.15
@@ -1455,12 +1466,12 @@ Cohesion: 0.21
 Nodes (13): base(), body(), emit(), header(), inflate_bgzf(), inputs(), put(), java_exception() (+5 more)
 
 ### Community 241 - "IntervalListTools.rs"
-Cohesion: 0.18
-Nodes (7): open(), Case, cases(), corpus(), every_interval_list_is_byte_identical_after_stripping_pg(), strip_pg(), unescape()
+Cohesion: 0.16
+Nodes (9): main(), open(), write_list(), Case, cases(), corpus(), every_invert_path_is_byte_identical_after_stripping_pg(), strip_pg() (+1 more)
 
 ### Community 242 - "bamrecord"
-Cohesion: 0.08
-Nodes (5): check_inputs(), main(), named(), reads_file_path(), ReadsFile
+Cohesion: 0.06
+Nodes (6): check_inputs(), main(), named(), reads_file_path(), ReadsFile, main()
 
 ### Community 243 - "CollectJumpingLibraryMetrics.rs"
 Cohesion: 0.16
@@ -1468,15 +1479,11 @@ Nodes (11): DUPLICATE, FileReads, FIRST_OF_PAIR, main(), MATE_REVERSE, MATE_UNMA
 
 ### Community 245 - "merge_pass"
 Cohesion: 0.24
-Nodes (12): clip_3prime_end_of_read(), clip_3prime_end_of_read_maybe_hard(), Failure, IllegalState, Other, merge_dictionaries(), merge_pass(), picard() (+4 more)
-
-### Community 246 - "walk"
-Cohesion: 0.18
-Nodes (9): aligned_bases(), interval_base(), Intervals, Whole, SamStream<'a>, Source, Intervals, WholeFile (+1 more)
+Nodes (13): AlignedIterator<'a>, clip_3prime_end_of_read(), clip_3prime_end_of_read_maybe_hard(), describe(), Failure, IllegalState, Other, merge_dictionaries() (+5 more)
 
 ### Community 247 - "Window"
-Cohesion: 0.21
-Nodes (4): Collector<'a>, CounterManager, is_no_call(), Window
+Cohesion: 0.23
+Nodes (7): Collector<'a>, CounterManager, is_no_call(), Source, Intervals, WholeFile, walk()
 
 ### Community 248 - "timer.py"
 Cohesion: 0.18
@@ -1487,24 +1494,24 @@ Cohesion: 0.18
 Nodes (20): a_pair_is_merged_as_picard_merges_it(), acgt(), aligned_header_200(), ALIGNED_HEADER_40, aligned_p1(), Dump, every_merged_record_is_picards(), golden() (+12 more)
 
 ### Community 250 - "ValidationStringency"
-Cohesion: 0.21
-Nodes (7): adding_a_read_group_changes_the_digest(), calculate_read_group_checksum(), the_digest_is_a_bare_32_char_hex_string(), corpus(), payload(), the_read_group_checksum_is_byte_identical(), unescape()
+Cohesion: 0.16
+Nodes (8): CHUNK, adding_a_read_group_changes_the_digest(), calculate_read_group_checksum(), the_digest_is_a_bare_32_char_hex_string(), corpus(), payload(), the_read_group_checksum_is_byte_identical(), unescape()
 
-### Community 252 - "collect_hs_metrics_conformance.rs"
-Cohesion: 0.33
-Nodes (13): corpus(), field(), metrics(), number(), table(), the_baits_and_the_targets_are_counted_separately(), the_clipping_default_is_the_tools_own(), the_derived_columns_follow_from_the_counts() (+5 more)
+### Community 252 - "Snp"
+Cohesion: 0.16
+Nodes (9): Block, error_probability(), Evidence, Capped, Contaminator, Genotype, GenotypeLikelihoods, Sequence (+1 more)
 
 ### Community 253 - "fasta_records.rs"
 Cohesion: 0.23
 Nodes (6): read_fasta(), Records, records(), Records<R>, stops_at_the_error_read_fasta_reports(), yields_what_read_fasta_reads()
 
-### Community 254 - "SamHeader"
-Cohesion: 0.18
-Nodes (11): aligned_file(), aligned_files(), AlignedIterator<'a>, assert_sequence_lists_equal(), describe(), merge_for_iteration(), separate_ends(), Source (+3 more)
+### Community 254 - "Source"
+Cohesion: 0.33
+Nodes (4): AlignedIterator, Source, File, Held
 
-### Community 255 - "extract_run.rs"
-Cohesion: 0.09
-Nodes (18): COLUMNS, metrics(), randomized(), Row, TOOL, java_decimal(), java_double_to_string(), java_float_to_string() (+10 more)
+### Community 255 - "CalculateFingerprintMetrics.rs"
+Cohesion: 0.21
+Nodes (5): COLUMNS, metrics(), randomized(), Row, TOOL
 
 ### Community 256 - "oracle"
 Cohesion: 0.15
@@ -1522,25 +1529,25 @@ Nodes (7): canonicalize(), CANONICALIZED, corpus(), every_detail_and_summary_fil
 Cohesion: 0.16
 Nodes (17): a_base_before_a_header_is_an_error(), a_short_line_length_wraps_each_sequence(), default_keeps_the_full_name_preserves_case_and_wraps_at_100(), INPUT, normalize_fasta(), normalize_fasta_to(), NormalizeError, ExpectedHeader (+9 more)
 
-### Community 263 - "DetailMetrics"
-Cohesion: 0.16
-Nodes (3): ContingencyMetrics, DetailMetrics, SummaryMetrics
+### Community 263 - "refuse_validation"
+Cohesion: 0.20
+Nodes (6): main(), Row, Summary, SUMMARY, TOOL, walk_has()
 
 ### Community 264 - "accumulate_variant_calling_metrics_conformance.rs"
 Cohesion: 0.23
 Nodes (15): a_missing_input_names_the_file(), a_single_input_is_already_lossy(), a_summary_of_two_rows_is_refused(), corpus(), detail(), even(), field(), number() (+7 more)
 
 ### Community 265 - "VcfToAdpc.rs"
-Cohesion: 0.14
-Nodes (5): run(), sample_record(), sample_records(), text(), illumina_genotype()
+Cohesion: 0.11
+Nodes (15): main(), run(), sample_record(), sample_records(), illumina_genotype(), markers_file(), samples_file(), a_record_is_eighteen_bytes() (+7 more)
 
 ### Community 266 - "comments_only.py"
 Cohesion: 0.20
 Nodes (6): base_text(), git(), main(), python_code(), rust_code(), without_docstrings()
 
 ### Community 267 - "mark_duplicates_conformance.rs"
-Cohesion: 0.32
-Nodes (13): mark(), CASES, corpus(), every_case_marks_what_the_reference_marked(), field(), histogram(), marked(), metrics() (+5 more)
+Cohesion: 0.27
+Nodes (12): CASES, corpus(), every_case_marks_what_the_reference_marked(), field(), histogram(), marked(), metrics(), options() (+4 more)
 
 ### Community 269 - "picard-rs"
 Cohesion: 0.14
@@ -1551,24 +1558,20 @@ Cohesion: 0.22
 Nodes (12): check(), check_summary(), check_with_ref(), corpus(), every_header_and_record_case_is_byte_identical(), every_isvalid_case_is_byte_identical(), every_mate_case_is_byte_identical(), every_nm_value_case_is_byte_identical() (+4 more)
 
 ### Community 279 - "mod.rs"
-Cohesion: 0.10
-Nodes (24): CLUSTERS, CYCLES, Dump, extract_barcodes(), locs(), put(), Ran, run() (+16 more)
+Cohesion: 0.17
+Nodes (16): extract_barcodes(), table(), written(), basecalls_to_fastq_matches_the_golden(), basecalls_to_sam_matches_the_golden(), fastq(), sam(), lane() (+8 more)
 
 ### Community 280 - "GroupCollector"
-Cohesion: 0.23
-Nodes (6): an_empty_input_gives_one_row_of_zeros(), GroupCollector, LevelCollectors, Options, the_pair_row_takes_its_bad_cycles_from_the_two_ends(), Unit
+Cohesion: 0.18
+Nodes (7): GroupCollector, LevelCollectors, Options, Unit, args_all(), main(), phase()
 
 ### Community 281 - "BamRecord"
 Cohesion: 0.28
 Nodes (12): main(), add_mate_info(), can_skip(), is_primary(), Options, restore_original_qualities(), revert_original_records(), revert_original_records_with() (+4 more)
 
-### Community 282 - "CheckIlluminaDirectory.rs"
-Cohesion: 0.13
-Nodes (8): main(), cycle_dirs(), expected_tiles(), Layout, log_info(), long_lane(), PerTile, PerTilePerCycle
-
 ### Community 283 - ".get"
 Cohesion: 0.11
-Nodes (31): alignment_end(), clip_3prime_ends_to_5prime_ends(), clip_for_overlapping_reads(), flag(), int_tag(), is_proper_pair(), is_reserved_tag(), is_unmapped() (+23 more)
+Nodes (30): alignment_end(), clip_3prime_ends_to_5prime_ends(), clip_for_overlapping_reads(), flag(), int_tag(), is_proper_pair(), is_reserved_tag(), is_unmapped() (+22 more)
 
 ### Community 284 - "header_lines_conformance.rs"
 Cohesion: 0.28
@@ -1579,32 +1582,32 @@ Cohesion: 0.08
 Nodes (11): args_of(), FIRST_OF_PAIR_FLAG, main(), read_groups(), READ_PAIRED_FLAG, READ_STRAND_FLAG, SECOND_OF_PAIR_FLAG, SECONDARY_FLAG (+3 more)
 
 ### Community 286 - "sort_vcf.rs"
-Cohesion: 0.17
-Nodes (12): add_header_lines(), allele_balance(), attribute_as_double(), filter_record(), Thresholds, a_count_disagreement_promotes_the_kept_line_to_unbounded(), merge_key(), smart_merge_header_lines() (+4 more)
+Cohesion: 0.14
+Nodes (14): add_header_lines(), allele_balance(), attribute_as_double(), filter_record(), Thresholds, a_count_disagreement_promotes_the_kept_line_to_unbounded(), merge_key(), smart_merge_header_lines() (+6 more)
 
 ### Community 287 - "find_mendelian_violations.rs"
-Cohesion: 0.15
-Nodes (17): collect(), HEADER, Interval, is_in_pseudo_autosomal_region(), Metrics, metrics_for(), Options, render() (+9 more)
+Cohesion: 0.29
+Nodes (10): collect(), HEADER, Interval, is_in_pseudo_autosomal_region(), Metrics, metrics_for(), Options, render() (+2 more)
 
 ### Community 288 - "illumina_arrays_conformance.rs"
-Cohesion: 0.25
-Nodes (7): corpus(), field(), loci(), the_comparison_excludes_what_two_runs_may_differ_in(), the_normalization_id_folds_in_the_assay_type(), the_refusals_are_the_goldens(), the_rows_are_the_goldens()
+Cohesion: 0.14
+Nodes (9): main(), raise(), corpus(), field(), loci(), the_comparison_excludes_what_two_runs_may_differ_in(), the_normalization_id_folds_in_the_assay_type(), the_refusals_are_the_goldens() (+1 more)
 
-### Community 289 - "decode_ahead"
-Cohesion: 0.53
-Nodes (5): decode_ahead(), Piece, Batch, End, Records
+### Community 289 - "Value"
+Cohesion: 0.20
+Nodes (10): java_double_to_string(), parse_value(), rows_equal(), Value, Double, Enum, Int, Long (+2 more)
 
 ### Community 297 - "overlap.rs"
 Cohesion: 0.22
 Nodes (3): a_stretch_overlaps_an_interval_that_started_long_before(), Spans, Spans<K>
 
 ### Community 299 - "rec"
-Cohesion: 0.26
-Nodes (10): a_cigar_with_no_aligned_operator_gives_no_three_prime_clip(), a_paired_read_is_counted_in_two_categories(), a_supplementary_record_reaches_neither_counter_through_the_group_collector(), bad_cycles_bins_by_block_offset_not_read_index(), only_soft_clips_after_an_aligned_operator_count(), read_group_of(), reads_with_none_passing_filter_is_an_error(), rec() (+2 more)
+Cohesion: 0.23
+Nodes (12): a_cigar_with_no_aligned_operator_gives_no_three_prime_clip(), a_paired_read_is_counted_in_two_categories(), a_supplementary_record_reaches_neither_counter_through_the_group_collector(), an_empty_input_gives_one_row_of_zeros(), bad_cycles_bins_by_block_offset_not_read_index(), only_soft_clips_after_an_aligned_operator_count(), read_group_of(), reads_with_none_passing_filter_is_an_error() (+4 more)
 
 ### Community 300 - "accumulate"
-Cohesion: 0.30
-Nodes (8): accumulate(), Genotype, is_mendelian_violation(), is_variant(), Outcome, Counted, Skipped, Violated
+Cohesion: 0.47
+Nodes (4): accumulate(), Genotype, is_mendelian_violation(), is_variant()
 
 ### Community 301 - "crosscheck_fingerprints_conformance.rs"
 Cohesion: 0.42
@@ -1618,9 +1621,9 @@ Nodes (10): canonicalization_does_not_hide_a_data_difference(), canonicalize(), 
 Cohesion: 0.14
 Nodes (11): Flag, Dupe, IlluminaFlagged, IndelConflict, IndelNotFound, LiftoverFailed, MissingAlleleBProbeseq, Pass (+3 more)
 
-### Community 304 - "infinium.rs"
-Cohesion: 0.24
-Nodes (6): check_utf8(), csv(), Egt, ExtendedManifest, text_lines(), utf8_is_checked_across_the_pieces()
+### Community 304 - "Cell"
+Cohesion: 0.30
+Nodes (5): Cell, Unreachable, Values, contingency(), Counts
 
 ### Community 305 - "sam_to_fastq_conformance.rs"
 Cohesion: 0.33
@@ -1635,20 +1638,20 @@ Cohesion: 0.21
 Nodes (6): probe_args(), every_binary_checks_its_command_line_as_its_own_tool(), every_probe_is_answered_as_the_reference_answered_it(), gunzip(), no_covering_array_row_is_refused(), ports()
 
 ### Community 310 - "Sink"
-Cohesion: 0.20
+Cohesion: 0.22
 Nodes (6): JavaBuffered, .SIZE, Sink, Bcf, Bgzf, Text
 
 ### Community 311 - "RnaSeqMetricsCollector<'a>"
 Cohesion: 0.23
 Nodes (4): has(), mathutil_mean_ints(), PickedTranscript, RnaSeqMetricsCollector<'a>
 
-### Community 312 - "vcf_to_adpc_conformance.rs"
-Cohesion: 0.27
-Nodes (8): a_record_is_eighteen_bytes(), an_intensity_is_truncated_and_never_widened(), corpus(), field(), fixture(), output(), the_genotype_is_the_arrays(), the_text_files_carry_the_samples_and_the_count()
+### Community 312 - "mod.rs"
+Cohesion: 0.19
+Nodes (8): CLUSTERS, CYCLES, Dump, locs(), put(), Ran, run(), write_run()
 
 ### Community 313 - "reference_path"
-Cohesion: 0.10
-Nodes (12): main(), median(), Row, run_info(), Tile, COLUMNS, main(), Row (+4 more)
+Cohesion: 0.24
+Nodes (7): main(), median(), Row, run_info(), Tile, file_uri(), reference_path()
 
 ### Community 314 - "Mode"
 Cohesion: 0.29
@@ -1675,24 +1678,20 @@ Cohesion: 0.36
 Nodes (6): a_buffer_of_one_byte_copies_everything(), corpus(), field(), long_input(), output(), the_bytes_come_out_unchanged()
 
 ### Community 327 - "accumulate_quality_yield_metrics.rs"
-Cohesion: 0.29
-Nodes (11): a_file_without_a_metrics_table_is_an_error(), a_single_input_reproduces_its_counters(), accumulate_quality_yield_metrics(), AccumulateError, BadValue, MissingColumn, NoMetricsTable, it_sums_counters_and_recomputes_read_length() (+3 more)
+Cohesion: 0.19
+Nodes (15): a_file_without_a_metrics_table_is_an_error(), a_single_input_reproduces_its_counters(), accumulate_quality_yield_metrics(), AccumulateError, BadValue, MissingColumn, NoMetricsTable, it_sums_counters_and_recomputes_read_length() (+7 more)
 
 ### Community 328 - "ScatterMode"
 Cohesion: 0.24
-Nodes (8): main(), scatter(), ScatterMode, BalancingWithoutIntervalSubdivision, BalancingWithoutIntervalSubdivisionWithOverflow, IntervalCount, IntervalCountWithDistributedRemainder, IntervalSubdivision
+Nodes (8): dictionary(), scatter(), ScatterMode, BalancingWithoutIntervalSubdivision, BalancingWithoutIntervalSubdivisionWithOverflow, IntervalCount, IntervalCountWithDistributedRemainder, IntervalSubdivision
 
 ### Community 329 - "ReplaceSamHeader.rs"
 Cohesion: 0.22
 Nodes (13): flag(), main(), read_as_sam(), read_dictionary(), block_copy(), check_sort_order(), check_writable(), is_bam() (+5 more)
 
-### Community 330 - "CheckDuplicateMarking.rs"
-Cohesion: 0.20
-Nodes (8): DUPLICATE_FLAG, hi(), main(), PROPER_PAIR_FLAG, READ_PAIRED_FLAG, READ_UNMAPPED_FLAG, SECONDARY_FLAG, SUPPLEMENTARY_FLAG
-
-### Community 331 - "collect_wgs_metrics_with_non_zero_coverage.rs"
-Cohesion: 0.27
-Nodes (9): drop_the_zero_bin(), mean_coverage(), NON_ZERO_COLUMN, non_zero_column(), NON_ZERO_REGIONS, rows(), territory(), WHOLE_GENOME (+1 more)
+### Community 331 - "InputError"
+Cohesion: 0.19
+Nodes (9): Box<dyn std::error::Error>, InputError, Bam, Bgzf, Io, Sam, Utf8, report() (+1 more)
 
 ### Community 332 - "pump"
 Cohesion: 0.31
@@ -1702,9 +1701,9 @@ Nodes (3): CircularBuffer, copy(), pump()
 Cohesion: 0.26
 Nodes (6): a_tally_adds_what_incrementing_adds(), divide(), divide_returns_zero_below_a_millionth(), IndividualCollector, Tally, .LARGEST
 
-### Community 334 - "collect_umi_prevalence_metrics.rs"
-Cohesion: 0.30
-Nodes (10): Arguments, barcode_quality_filters_out(), barcode_tag_filters_out(), DEFAULT_BARCODE_QUALITY_TAG, DEFAULT_BARCODE_TAG, DEFAULT_MINIMUM_BARCODE_BASE_QUALITY, DEFAULT_MINIMUM_MAPPING_QUALITY, filters_out() (+2 more)
+### Community 334 - ".create"
+Cohesion: 0.22
+Nodes (6): CramBuffer, Sink, Bam, Cram, IndexedBam, Sam
 
 ### Community 335 - "cycle_conformance.rs"
 Cohesion: 0.23
@@ -1723,7 +1722,7 @@ Cohesion: 0.28
 Nodes (4): barcode_files(), barcode_set(), illumina_run(), write()
 
 ### Community 348 - "estimate_library_complexity.rs"
-Cohesion: 0.17
+Cohesion: 0.15
 Nodes (15): DEFAULT_MAX_DIFF_RATE, DEFAULT_MAX_GROUP_RATIO, DEFAULT_MAX_PAIRS_IN_RAM, DEFAULT_MIN_GROUP_COUNT, DEFAULT_MIN_IDENTICAL_BASES, DEFAULT_MIN_MEAN_QUALITY, groups(), LibraryHistograms (+7 more)
 
 ### Community 349 - "JumpingLibraryMetrics"
@@ -1782,17 +1781,25 @@ Nodes (8): 0003. The within-stratum delta at the large end: measured, and negati
 Cohesion: 0.25
 Nodes (7): 0009. The first covering-array run measures the argument surface, and it is 0%, Constraints closed the rejection problem, Rejected rows are outputs, not failures, The port matches the reference on 0 of 16 rows, The rejections became their own suite, Two things this exposed about the method, What was run
 
+### Community 377 - "create_baf_regress_metrics.rs"
+Cohesion: 0.19
+Nodes (11): FILE_EXTENSION, HEADER, invalid_entry_count_message(), Metrics, parse(), ParseError, EndedEarly, EntryCount (+3 more)
+
+### Community 378 - "PositionBasedDownsampleSam.rs"
+Cohesion: 0.22
+Nodes (3): DUPLICATE_READ, main(), fraction_out_of_range_message()
+
 ### Community 380 - "Bucket"
 Cohesion: 0.29
 Nodes (7): Bucket, Chimera, Fragment, Jump, NonJump, Skipped, Terminator
 
 ### Community 381 - "check_terminator_block.rs"
-Cohesion: 0.24
+Cohesion: 0.20
 Nodes (8): main(), a_bam(), a_bam_missing_its_terminator_has_a_healthy_last_block(), a_truncated_bam_is_defective_and_exits_100(), a_well_formed_bam_has_a_terminator_block(), check_terminator_block(), DEFECTIVE_EXIT_CODE, termination_name()
 
-### Community 382 - "interval_list_tools_invert_conformance.rs"
-Cohesion: 0.52
-Nodes (6): Case, cases(), corpus(), every_invert_path_is_byte_identical_after_stripping_pg(), strip_pg(), unescape()
+### Community 382 - "create_verify_id_intensity_metrics.rs"
+Cohesion: 0.26
+Nodes (11): FILE_EXTENSION, is_dashes(), is_header(), Metrics, parse(), parse_row(), ParseError, EndedEarly (+3 more)
 
 ### Community 383 - "interval_list_tools_setops_conformance.rs"
 Cohesion: 0.52
@@ -1823,7 +1830,7 @@ Cohesion: 0.29
 Nodes (6): Branches and worktrees, Budget, Fanning the port out across parallel agents, The loop, per tool, The rule that makes parallelism work, What an agent may decide alone, and what it may not
 
 ### Community 402 - "read_sam"
-Cohesion: 0.29
+Cohesion: 0.33
 Nodes (5): assert_files(), corpus(), every_tag_fastq_is_byte_identical(), parse(), unescape()
 
 ### Community 403 - "gather_bam_files.rs"
@@ -1838,17 +1845,17 @@ Nodes (8): Commenting standard, Density, and why it is measured rather than mand
 Cohesion: 0.36
 Nodes (8): C1, C2, fmix(), hash_unencoded_chars(), matches_htsjdks_hash(), mix_h1(), mix_k1(), the_low_fourteen_bits_are_what_the_score_uses()
 
-### Community 406 - "Attribute"
-Cohesion: 0.33
-Nodes (5): Attribute, Absent, Float, Int, Other
+### Community 406 - "Violation"
+Cohesion: 0.15
+Nodes (12): Outcome, Counted, Skipped, Violated, Violation, DiploidDenovo, HaploidDenovo, HaploidOther (+4 more)
 
 ### Community 408 - "Sex"
 Cohesion: 0.33
 Nodes (4): Sex, Female, Male, Unknown
 
-### Community 409 - "read"
-Cohesion: 0.09
-Nodes (12): main(), read_any(), unroll(), main(), corpus(), field(), table(), the_edge_cases_match_the_reference() (+4 more)
+### Community 409 - "read_sam"
+Cohesion: 0.39
+Nodes (3): main(), read_any(), unroll()
 
 ### Community 410 - "input_shapes_conformance.rs"
 Cohesion: 0.60
@@ -1888,11 +1895,15 @@ Nodes (5): 0015. The reader holds little and reads each file once, The measureme
 
 ### Community 419 - "printstream"
 Cohesion: 0.05
-Nodes (11): AddOaBamDump, AddOaDump, DictDump, DownsampleDump, ReorderDump, ReplaceHeaderDump, RevertOrigDump, RevertSamDump (+3 more)
+Nodes (11): AddOaDump, CleanSamDump, DictDump, DownsampleDump, ReorderDump, ReplaceHeaderDump, RevertOrigDump, RevertSamDump (+3 more)
 
 ### Community 430 - "The picard-rs oracle"
 Cohesion: 0.33
 Nodes (5): Note on the entry point, The contract, The picard-rs oracle, Usage, Why the fat jar
+
+### Community 431 - "BamRecord"
+Cohesion: 0.29
+Nodes (7): parallel_and_serial_reverts_agree(), reverse_complement_record(), reverse_complement_record_with(), revert_record(), revert_record_with(), Sanitizer, tag_name()
 
 ### Community 432 - "parse"
 Cohesion: 0.32
@@ -1903,35 +1914,35 @@ Cohesion: 0.25
 Nodes (6): SortOrder, Coordinate, Duplicate, Queryname, Unknown, Unsorted
 
 ### Community 437 - "cluster_metrics"
-Cohesion: 0.29
-Nodes (6): cluster_metrics(), ClusteredCrosscheckMetric, DEFAULT_LOD_THRESHOLD, find(), Graph, join()
+Cohesion: 0.26
+Nodes (8): cluster_metrics(), ClusteredCrosscheckMetric, CrosscheckMetric, DEFAULT_LOD_THRESHOLD, find(), Graph, join(), ours()
 
 ### Community 438 - "SetClassification"
 Cohesion: 0.40
 Nodes (5): SetClassification, AlternateAllele, DifferentAlleles, MismatchingAllele, ReferenceAllele
 
 ### Community 439 - "Checker"
-Cohesion: 0.43
+Cohesion: 0.52
 Nodes (4): Checker, Key, Coordinate, Queryname
 
 ### Community 440 - "Blocks<R>"
 Cohesion: 0.32
-Nodes (4): block_length(), Blocks<R>, MultithreadedInflater<R>, read_up_to()
+Nodes (3): BlockInflater<R>, Blocks<R>, MultithreadedInflater<R>
 
 ### Community 441 - "mate_is_to_the_right"
 Cohesion: 0.40
 Nodes (3): mate_is_to_the_right(), read(), the_mate_end_comes_from_its_cigar_and_a_tie_is_inward()
 
-### Community 442 - "Action"
-Cohesion: 0.29
-Nodes (7): Action, Concat, Intersect, Overlaps, Subtract, Symdiff, Union
+### Community 442 - "base_fate"
+Cohesion: 0.32
+Nodes (11): Arguments, base_fate(), raw_arguments(), an_n_base_is_still_excluded(), corpus(), the_base_quality_floor_is_three(), the_cap_is_out_of_reach(), the_four_defaults_are_the_whole_difference() (+3 more)
 
-### Community 443 - "bam_index_stats_conformance.rs"
-Cohesion: 0.52
-Nodes (6): Case, cases(), corpus(), every_bam_index_stats_case_is_byte_identical(), unescape(), unhex()
+### Community 443 - "Options"
+Cohesion: 0.21
+Nodes (9): default_tags(), Options, RecordComparator, revert_header(), sort_before_writing(), SortOrder, Coordinate, Queryname (+1 more)
 
 ### Community 444 - "position_based_downsample_sam.rs"
-Cohesion: 0.22
+Cohesion: 0.24
 Nodes (10): ACCEPTABLE_FUDGE_FACTOR, CircleSelector, Coord, keep(), misses_the_fraction(), PG_PROGRAM_NAME, PhysicalLocation, tile_extents() (+2 more)
 
 ### Community 445 - "0006. The per-record transforms parallelize without touching the bytes"
@@ -1946,9 +1957,9 @@ Nodes (5): 0014. SortSam reads and sorts on every core, and the deflater is the 
 Cohesion: 0.25
 Nodes (8): if, name, needs, runs-on, steps, RESULTS, ci, env
 
-### Community 448 - "collect_oxo_g_metrics.rs"
-Cohesion: 0.21
-Nodes (12): accept(), context_at(), Counts, DEFAULT_CONTEXT_SIZE, DEFAULT_MAXIMUM_INSERT_SIZE, DEFAULT_MINIMUM_INSERT_SIZE, DEFAULT_MINIMUM_MAPPING_QUALITY, DEFAULT_MINIMUM_QUALITY_SCORE (+4 more)
+### Community 448 - "Codec"
+Cohesion: 0.18
+Nodes (3): assert_file_is_writable(), Codec, gzip_writer()
 
 ### Community 449 - "oracle-probes"
 Cohesion: 0.50
@@ -1958,41 +1969,45 @@ Nodes (4): oracle-probes, name, needs, runs-on
 Cohesion: 0.40
 Nodes (5): on, pull_request, push, workflow_dispatch, branches
 
-### Community 457 - "snvq_conformance.rs"
-Cohesion: 0.48
-Nodes (6): canonicalize(), CANONICALIZED, corpus(), payload(), the_metrics_row_is_byte_identical(), unescape()
+### Community 452 - "CreateBafRegressMetricsFile.rs"
+Cohesion: 0.25
+Nodes (3): COLUMNS, main(), Row
+
+### Community 457 - "metricsfile"
+Cohesion: 0.19
+Nodes (7): main(), canonicalize(), CANONICALIZED, corpus(), payload(), the_metrics_row_is_byte_identical(), unescape()
 
 ### Community 458 - "AlignmentType"
 Cohesion: 0.50
 Nodes (4): AlignmentType, Deletion, Insertion, Match
 
-### Community 459 - "Strategy"
-Cohesion: 0.40
-Nodes (5): Strategy, BestEndMapq, BestMapq, EarliestFragment, MostDistant
+### Community 459 - "extract_run.rs"
+Cohesion: 0.33
+Nodes (7): java_decimal(), java_double_to_string(), java_float_to_string(), pls(), records(), run(), variant()
 
 ### Community 460 - "Orientation"
 Cohesion: 0.50
 Nodes (4): Orientation, Fr, Rf, Tandem
 
-### Community 461 - "split_sam_by_number_of_reads_conformance.rs"
-Cohesion: 0.52
-Nodes (6): Case, cases(), corpus(), every_split_case_is_byte_identical(), parse_opts(), unescape()
+### Community 461 - "CreateVerifyIDIntensityContaminationMetricsFile.rs"
+Cohesion: 0.29
+Nodes (3): COLUMNS, main(), Row
 
-### Community 462 - "main"
+### Community 462 - "read_metrics"
 Cohesion: 0.33
-Nodes (3): main(), fraction_out_of_range_message(), OutputDir
+Nodes (6): CommandLine, java_parse_double(), java_split(), main(), read_lines(), read_metrics()
 
-### Community 463 - "CollectRnaSeqMetrics.rs"
-Cohesion: 0.08
-Nodes (17): main(), main(), dictionary_of(), Level, AllReads, Library, ReadGroup, Sample (+9 more)
+### Community 463 - "ReadGroup"
+Cohesion: 0.17
+Nodes (12): main(), library_of(), dictionary_of(), main(), Distributor, key_of(), Level, AllReads (+4 more)
 
 ### Community 465 - "CanSkip"
 Cohesion: 0.33
 Nodes (5): CanSkip, CanSkip, FoundNoEvidence, FoundNoMateCigar, FoundOq
 
-### Community 474 - "hash_map_order"
-Cohesion: 0.26
-Nodes (11): row_order(), build(), Entry, hash_map_order(), hash_spread(), java_string_hash(), line(), render() (+3 more)
+### Community 474 - "main"
+Cohesion: 0.54
+Nodes (3): CommandLine, main(), validate()
 
 ### Community 482 - "SortOrder"
 Cohesion: 0.40
@@ -2002,9 +2017,9 @@ Nodes (4): SortOrder, Coordinate, Queryname, Unchecked
 Cohesion: 0.70
 Nodes (4): corpus(), payload(), the_reheadered_sam_is_byte_identical(), unescape()
 
-### Community 484 - "clean_sam_conformance.rs"
-Cohesion: 0.70
-Nodes (4): corpus(), payload(), the_cleaned_sam_is_byte_identical(), unescape()
+### Community 484 - "RevertError"
+Cohesion: 0.29
+Nodes (5): percent(), RevertError, DiscardedTooMuch, HardclipsWithoutRemovingAlignment, Parse
 
 ### Community 485 - "fix_mate_conformance.rs"
 Cohesion: 0.70
@@ -2051,28 +2066,56 @@ Cohesion: 0.67
 Nodes (3): oracle-image, name, runs-on
 
 ### Community 555 - "the_index_is_the_one_a_pointer_per_record_gives"
-Cohesion: 0.12
-Nodes (6): Addresses, EncodedBamWriter<W>, Logged, Logged<W>, push_encoded(), the_index_is_the_one_a_pointer_per_record_gives()
+Cohesion: 0.11
+Nodes (10): a_run_gives_back_what_it_was_given_for_less_than_its_names(), Addresses, EncodedBamWriter, EncodedBamWriter<W>, Logged, Logged<W>, Pending, File (+2 more)
+
+### Community 569 - "ReadNameRegex"
+Cohesion: 0.29
+Nodes (4): ReadNameRegex, Default, Off, Pattern
+
+### Community 570 - "bcf_partial_conformance.rs"
+Cohesion: 0.43
+Nodes (4): digest(), golden(), partial_outputs_match_picard(), vcf()
+
+### Community 571 - "interval_list_tools_conformance.rs"
+Cohesion: 0.52
+Nodes (6): Case, cases(), corpus(), every_interval_list_is_byte_identical_after_stripping_pg(), strip_pg(), unescape()
+
+### Community 576 - "collect_variant_calling_metrics_edge_conformance.rs"
+Cohesion: 0.70
+Nodes (4): corpus(), field(), table(), the_edge_cases_match_the_reference()
+
+### Community 577 - "revert_sam_conformance.rs"
+Cohesion: 0.70
+Nodes (4): corpus(), payload(), the_reverted_sam_is_byte_identical(), unescape()
+
+### Community 578 - "Step"
+Cohesion: 0.50
+Nodes (4): Step, Drop, DropWithMate, Keep
+
+### Community 579 - "TaggingPolicy"
+Cohesion: 0.50
+Nodes (4): TaggingPolicy, All, DontTag, OpticalOnly
 
 ## Knowledge Gaps
-- **514 isolated node(s):** `picard-analysis`, `NewlineInComment`, `Io`, `Utf8`, `Bgzf` (+509 more)
-  These have ≤1 connection - possible missing edges or undocumented components. (Counts symbols only; 2737 node(s) total have ≤1 connection when file, concept and rationale nodes are included.)
-- **193 thin communities (<3 nodes) omitted from report** — run `graphify query` to explore isolated nodes.
+- **514 isolated node(s):** `None`, `Tabix`, `Tribble`, `Other`, `DuplicateProgramId` (+509 more)
+  These have ≤1 connection - possible missing edges or undocumented components. (Counts symbols only; 2739 node(s) total have ≤1 connection when file, concept and rationale nodes are included.)
+- **196 thin communities (<3 nodes) omitted from report** — run `graphify query` to explore isolated nodes.
 
 ## Suggested Questions
 _Questions this graph is uniquely positioned to answer:_
 
 - **Why does `coverage` connect `manifest.json` to `targeted_metrics.rs`?**
-  _High betweenness centrality (0.023) - this node is a cross-community bridge._
-- **What connects `picard-analysis`, `NewlineInComment`, `Io` to the rest of the system?**
+  _High betweenness centrality (0.022) - this node is a cross-community bridge._
+- **What connects `None`, `Tabix`, `Tribble` to the rest of the system?**
   _514 weakly-connected nodes found - possible documentation gaps or missing edges._
 - **Should `arg` be split into smaller, more focused modules?**
-  _Cohesion score 0.07312925170068027 - nodes in this community are weakly interconnected._
-- **Why does `Stratifier` connect `Stratifier` to `stratify`, `collect_sam_error_metrics_conformance.rs`, `CollectSamErrorMetrics.rs`, `collect_sam_error_metrics.rs`?**
-  _High betweenness centrality (0.015) - this node is a cross-community bridge._
+  _Cohesion score 0.056314699792960665 - nodes in this community are weakly interconnected._
+- **Why does `C` connect `C` to `CollectIndependentReplicateMetrics.rs`?**
+  _High betweenness centrality (0.022) - this node is a cross-community bridge._
 - **Should `vcf_io.rs` be split into smaller, more focused modules?**
-  _Cohesion score 0.060144346431435444 - nodes in this community are weakly interconnected._
-- **Why does `QualityYieldMetricsCollector` connect `quality_yield.rs` to `downsample_sam.rs`, `arg`, `quality_yield_conformance.rs`?**
-  _High betweenness centrality (0.014) - this node is a cross-community bridge._
+  _Cohesion score 0.06281920326864147 - nodes in this community are weakly interconnected._
+- **Why does `Stratifier` connect `Stratifier` to `stratify`, `collect_sam_error_metrics_conformance.rs`, `CollectSamErrorMetrics.rs`, `collect_sam_error_metrics.rs`?**
+  _High betweenness centrality (0.013) - this node is a cross-community bridge._
 - **Should `convert_haplotype_database_to_vcf_conformance.rs` be split into smaller, more focused modules?**
-  _Cohesion score 0.05335628227194492 - nodes in this community are weakly interconnected._
+  _Cohesion score 0.05266106442577031 - nodes in this community are weakly interconnected._
