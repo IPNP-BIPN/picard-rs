@@ -38,6 +38,15 @@ fn string_tag(record: &BamRecord, name: &[u8; 2]) -> Option<String> {
         .with_str(Tag::new(name), |s| s.map(str::to_string))
 }
 
+/// `setAttribute(tag, null)`, which makes a record stale whether or not it holds the tag: a block
+/// read that is not canonical is written back canonical. Any other record is written the same with
+/// or without the call, and a list for it costs more than looking.
+fn remove_tag(record: &mut BamRecord, tag: Tag) {
+    if record.tags.holds_raw() || record.tags.contains(tag) {
+        record.tags.remove(tag);
+    }
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     picard_analysis::argument_check::check("MarkDuplicatesWithMateCigar");
     picard_analysis::output::install();
@@ -280,7 +289,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if done.duplicate {
                 written.flags |= DUPLICATE_READ;
             }
-            written.tags.remove(Tag::new(b"DT"));
+            remove_tag(&mut written, Tag::new(b"DT"));
             if let Some(code) = tag {
                 written.tags.insert(Tag::new(b"DT"), TagValue::Str(code));
             }
