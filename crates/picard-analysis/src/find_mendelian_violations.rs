@@ -176,6 +176,8 @@ pub enum Outcome {
     Counted,
     /// The site counted as a variant site and was not.
     Violated(Violation),
+    /// `kidGt.getPL()[0]` on a child with no PL: the `NullPointerException` the detector throws.
+    NoLikelihoods,
 }
 
 /// One row of the metrics file.
@@ -353,7 +355,7 @@ pub fn accumulate(site: &Site, trio: &Trio, options: &Options, metrics: &mut Met
     }
     if mother.is_hom_ref() && father.is_hom_ref() && !child.is_hom_ref() {
         let Some(likelihoods) = &child.pl else {
-            return Outcome::Skipped;
+            return Outcome::NoLikelihoods;
         };
         if likelihoods[0] < options.min_gq {
             return Outcome::Skipped;

@@ -17,7 +17,7 @@ use htsjdk_bam::cigar::{Cigar, Op};
 use htsjdk_bam::header::SamHeader;
 use htsjdk_bam::reader::{BamReader, ReadError};
 use htsjdk_bam::record::BamRecord;
-use htsjdk_bam::tag::{Tag, TagValue};
+use htsjdk_bam::tag::Tag;
 
 /// htsjdk's `ValidationStringency`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -359,14 +359,17 @@ impl Validator {
                 }
             }
         }
-        if let Some(TagValue::Str(id)) = rec.tags.get(Tag::new(b"RG")) {
-            if !self.read_groups.iter().any(|rg| rg == id)
-                && add(
-                    &mut ret,
-                    "READ_GROUP_NOT_FOUND",
-                    format!("RG ID on SAMRecord not found in header: {id}"),
-                )
-            {
+        // `with_str` reads the block as it is: `get` would decode every tag of every record.
+        let missing = rec.tags.with_str(Tag::new(b"RG"), |id| {
+            id.filter(|id| !self.read_groups.iter().any(|rg| rg == id))
+                .map(str::to_string)
+        });
+        if let Some(id) = missing {
+            if add(
+                &mut ret,
+                "READ_GROUP_NOT_FOUND",
+                format!("RG ID on SAMRecord not found in header: {id}"),
+            ) {
                 return Ok(ret);
             }
         }

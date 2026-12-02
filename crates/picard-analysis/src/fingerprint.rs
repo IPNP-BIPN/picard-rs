@@ -1719,7 +1719,7 @@ pub fn fingerprint_sam_file(
     make: &dyn Fn(&HaplotypeMap, usize) -> Probs,
     add: &dyn Fn(&mut Probs, &Snp, u8, u8),
 ) -> Result<Vec<(IdDetails, Fingerprint)>, String> {
-    let input = crate::metrics_cli::open_input(path);
+    let input = crate::metrics_cli::open_input(path).keeping_tags(&[]);
     fingerprint_sam_input(input, path, map, options, random, make, add)
 }
 
@@ -1851,7 +1851,7 @@ pub fn fingerprint_sam_input(
         }
         if shown {
             // The header's read group, by its place, which is its place among `groups` too.
-            let read_group = match r.tags.get(Tag::new(b"RG")) {
+            let read_group = match r.tags.find(Tag::new(b"RG")).as_deref() {
                 Some(TagValue::Str(id)) => header.read_groups.iter().position(|g| g.id == *id),
                 _ => None,
             };

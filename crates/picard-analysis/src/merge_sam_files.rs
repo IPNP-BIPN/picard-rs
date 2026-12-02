@@ -14,7 +14,7 @@
 //! (`SamFileHeaderMerger.java:415`): records are binned by ID in file order, and within an ID by
 //! identical content. An ID seen only with one content is kept as-is; an ID reused with **different**
 //! content collides, and every content after the first is **renamed** `ID.<n>` where `n` is a
-//! base36 render (`positiveFourDigitBase36Str`, digits `0-9a-z`) of a per-merge counter. The `@RG` and
+//! base36 render (`positiveFourDigitBase36Str`, digits `0-9A-Z`) of a per-merge counter. The `@RG` and
 //! `@PG` results are each finally **sorted by ID** (`RECORD_ID_COMPARATOR`, `String.compareTo`). When a
 //! record's read group (`RG:Z`) or program (`PG:Z`) was renamed, the reading iterator rewrites that tag
 //! to the new ID; this port remaps each input's records the same way before merging them. `@CO` is
@@ -52,6 +52,8 @@ use crate::sort_sam::SortOrder;
 #[derive(Debug)]
 pub enum MergeError {
     Parse(ParseError),
+    /// The sort threw, as `TimSort` does on records the comparator does not order.
+    Sort(crate::java_sort::ContractViolated),
     /// One input declares two `@RG` records with the same ID. `mergeReadGroups` throws
     /// `contains more than one RG with the same id`.
     DuplicateReadGroupId(String),
@@ -74,10 +76,11 @@ impl From<ParseError> for MergeError {
     }
 }
 
-/// `positiveFourDigitBase36Str`: render `n` in base 36 with digits `0-9a-z`, no leading zeros
+/// `positiveFourDigitBase36Str`: render `n` in base 36 with digits `0-9A-Z`, no leading zeros
 /// (`0` -> `"0"`, `1` -> `"1"`, `36` -> `"10"`). Despite the name it is not zero-padded.
 pub fn base36(mut n: u32) -> String {
-    const DIGITS: &[u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz";
+    // htsjdk's `INT_TO_BASE36` is upper case: Picard 3.5.0 names the 32nd colliding id `.V`.
+    const DIGITS: &[u8; 36] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
     if n == 0 {
         return "0".to_string();
     }
@@ -332,13 +335,26 @@ fn merge_programs(
 /// Apply a read-group/program ID translation to one record's `RG:Z` or `PG:Z` tag, as
 /// `MergingSamRecordIterator` does while reading.
 fn remap_tag(record: &mut BamRecord, tag: &[u8; 2], translation: &HashMap<String, String>) {
-    let new_value = match record.tags.get(Tag::new(tag)) {
-        Some(TagValue::Str(value)) => translation.get(value).filter(|n| *n != value).cloned(),
-        _ => None,
-    };
+    // Only the renames are kept (see `renames`): one that renames nothing leaves every record
+    // as it is, unlooked at.
+    if translation.is_empty() {
+        return;
+    }
+    // `with_str` reads the block as it is, where `get` would decode every tag of the record.
+    let new_value = record
+        .tags
+        .with_str(Tag::new(tag), |value| translation.get(value?).cloned());
     if let Some(value) = new_value {
         record.tags.insert(Tag::new(tag), TagValue::Str(value));
     }
+}
+
+/// The entries of a translation that change an ID: an ID mapped to itself is left as it is.
+fn renames(translation: HashMap<String, String>) -> HashMap<String, String> {
+    translation
+        .into_iter()
+        .filter(|(from, to)| from != to)
+        .collect()
 }
 
 /// `SAMSequenceRecord.UNKNOWN_SEQUENCE_LENGTH`.
@@ -475,7 +491,8 @@ pub fn merge_parsed(
     // A stable sort so wholly-identical records keep input order (decision 0021). Skipped
     // entirely when the writer was presorted, because then nothing reordered the merge.
     if let Some(order) = sort_with {
-        records.sort_by(order.comparator());
+        crate::sort_sam::sort_records(&mut records, order.comparator())
+            .map_err(MergeError::Sort)?;
     }
     Ok((header, records))
 }
@@ -548,8 +565,8 @@ pub fn merge_headers(
         .zip(pg_translation)
         .map(|((sequences, read_groups), programs)| Remap {
             sequences,
-            read_groups,
-            programs,
+            read_groups: renames(read_groups),
+            programs: renames(programs),
         })
         .collect();
 
@@ -836,7 +853,9 @@ mod tests {
         assert_eq!(base36(0), "0");
         assert_eq!(base36(1), "1");
         assert_eq!(base36(2), "2");
-        assert_eq!(base36(35), "z");
+        assert_eq!(base36(10), "A");
+        assert_eq!(base36(31), "V");
+        assert_eq!(base36(35), "Z");
         assert_eq!(base36(36), "10");
     }
 

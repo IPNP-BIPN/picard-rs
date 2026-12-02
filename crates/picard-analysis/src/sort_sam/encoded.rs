@@ -26,6 +26,7 @@ use htsjdk_bgzf::{BgzfWriter, DEFAULT_UNCOMPRESSED_BLOCK_SIZE};
 use rayon::prelude::*;
 
 use super::{carry, SortOrder};
+use crate::java_sort;
 
 const READ_PAIRED: u16 = 0x1;
 const READ_UNMAPPED: u16 = 0x4;
@@ -176,7 +177,7 @@ fn push_encoded(
         arena.truncate(offset);
         return Err(error);
     }
-    let hit = match record.tags.get(Tag::new(b"HI")) {
+    let hit = match record.tags.find(Tag::new(b"HI")).as_deref() {
         Some(TagValue::Int(v)) => Some(*v),
         _ => None,
     };
@@ -251,8 +252,7 @@ impl SortingCollection {
         SortingCollection {
             compare: order.encoded_comparator(),
             // The coordinate comparator is a total preorder, so every stable sort orders as the
-            // serial one does; the queryname one is not transitive (see the tests), and keeps the
-            // serial sort's answer.
+            // serial one does; the queryname one need not be (`java_sort`).
             parallel: order == SortOrder::Coordinate,
             max_records_in_ram: max_records_in_ram.max(1),
             tmp_dir,
@@ -311,8 +311,8 @@ impl SortingCollection {
     }
 
     /// The batch in RAM, sorted.
-    fn sort(&mut self) {
-        sort_entries(&mut self.entries, &self.arenas, self.compare, self.parallel);
+    fn sort(&mut self) -> io::Result<()> {
+        sort_entries(&mut self.entries, &self.arenas, self.compare, self.parallel)
     }
 
     /// Sorts the batch in RAM and writes it to a run, both on a thread of its own while the next
@@ -327,7 +327,7 @@ impl SortingCollection {
         let mut entries = std::mem::replace(&mut self.entries, Vec::with_capacity(records));
         let (compare, parallel) = (self.compare, self.parallel);
         self.writing = Some(std::thread::spawn(move || {
-            sort_entries(&mut entries, &arenas, compare, parallel);
+            sort_entries(&mut entries, &arenas, compare, parallel)?;
             for entry in &entries {
                 run.push(view(&arenas, entry))?;
             }
@@ -360,14 +360,14 @@ impl SortingCollection {
         mut emit: impl FnMut(Encoded) -> Result<(), E>,
     ) -> Result<(), E> {
         if self.spills() == 0 {
-            self.sort();
+            self.sort()?;
             for entry in &self.entries {
                 emit(view(&self.arenas, entry))?;
             }
             return Ok(());
         }
         // The last batch is merged from RAM, as the run it would have been spilled to: the last.
-        self.sort();
+        self.sort()?;
         self.wait_for_run()?;
         let mut runs: Vec<Run> = self
             .runs
@@ -385,13 +385,24 @@ impl SortingCollection {
 }
 
 /// Sorts a batch's entries. Stable, so equal records keep input order (decision 0021).
-fn sort_entries(entries: &mut [Entry], arenas: &[Vec<u8>], compare: Compare, parallel: bool) {
+fn sort_entries(
+    entries: &mut Vec<Entry>,
+    arenas: &[Vec<u8>],
+    compare: Compare,
+    parallel: bool,
+) -> io::Result<()> {
     let by = |a: &Entry, b: &Entry| compare(&view(arenas, a), &view(arenas, b));
     if parallel {
         entries.par_sort_by(by);
+    } else if entries
+        .iter()
+        .any(|entry| java_sort::orders_loosely(view(arenas, entry).flags()))
+    {
+        java_sort::sort(entries, by)?;
     } else {
         entries.sort_by(by);
     }
+    Ok(())
 }
 
 fn view<'a>(arenas: &'a [Vec<u8>], entry: &Entry) -> Encoded<'a> {
@@ -724,6 +735,8 @@ pub fn read_in_parallel(
 pub struct EncodedBamWriter<W: Write> {
     bgzf: BgzfWriter<Logged<W>>,
     reference_lengths: Vec<i32>,
+    /// For the record a refused index entry names.
+    reference_names: Vec<String>,
     indexer: Option<BamIndexer>,
     /// Where each block reached the file, read off the stream under the writer.
     addresses: Rc<RefCell<Addresses>>,
@@ -740,7 +753,6 @@ struct Pending {
     reference: i32,
     alignment_start: i32,
     end: i32,
-    index_bin: i32,
     unmapped: bool,
     from: u64,
     to: u64,
@@ -753,17 +765,20 @@ impl<W: Write> EncodedBamWriter<W> {
         let text =
             crate::bgzf::decompress_owned(block).map_err(|e| io::Error::other(format!("{e:?}")))?;
         let addresses = Rc::new(RefCell::new(Addresses::default()));
-        let mut bgzf = crate::output::bgzf_writer(Logged {
+        let (level, deflater) = crate::output::bam();
+        let logged = Logged {
             inner,
             // Only an index needs them.
             addresses: index.then(|| Rc::clone(&addresses)),
-        });
+        };
+        let mut bgzf = BgzfWriter::with_deflater(logged, level, deflater);
         bgzf.write_all(&text)?;
         let reference_lengths: Vec<i32> = header.sequences.iter().map(|s| s.length).collect();
         Ok(EncodedBamWriter {
             bgzf,
             indexer: index.then(|| BamIndexer::new(reference_lengths.clone())),
             reference_lengths,
+            reference_names: header.sequences.iter().map(|s| s.name.clone()).collect(),
             addresses,
             written: text.len() as u64,
             pending: VecDeque::new(),
@@ -779,21 +794,30 @@ impl<W: Write> EncodedBamWriter<W> {
         if self.indexer.is_none() {
             return Ok(());
         }
+        let (reference, alignment_start) = (record.reference_index(), record.alignment_start());
+        // `BamIndexer::process` refuses only a bin past `BIN_GENOMIC_SPAN`; it is asked here, as
+        // the record is written, because the entry itself waits for its blocks.
+        if alignment_start != bin::NO_ALIGNMENT_START
+            && bin::compute_indexing_bin(alignment_start, record.end).is_err()
+        {
+            // `BAMFileWriter.writeAlignment`: the record is in the stream, the indexer is dropped.
+            self.indexer = None;
+            self.pending.clear();
+            let line = BamRecord::decode(record.bytes)
+                .ok()
+                .flatten()
+                .map(|(r, _)| htsjdk_bam::text::sam_string(&r, &self.reference_names))
+                .unwrap_or_default();
+            return Err(io::Error::other(format!(
+                "Exception when processing alignment for BAM index {line}"
+            )));
+        }
         // `file_pointer` before and after the record would wait for every block in flight, so
         // the chunk is kept as inflated positions until the blocks they fall in are written.
-        let (reference, alignment_start) = (record.reference_index(), record.alignment_start());
-        let index_bin = if bin_zero(&self.reference_lengths, reference)
-            || alignment_start == bin::NO_ALIGNMENT_START
-        {
-            0
-        } else {
-            bin::compute_indexing_bin(alignment_start, record.end).unwrap_or(0)
-        };
         self.pending.push_back(Pending {
             reference,
             alignment_start,
             end: record.end,
-            index_bin,
             unmapped: record.has(READ_UNMAPPED),
             from,
             to: self.written,
@@ -814,14 +838,15 @@ impl<W: Write> EncodedBamWriter<W> {
             else {
                 break;
             };
-            indexer.process(
-                next.reference,
-                next.alignment_start,
-                next.end,
-                next.index_bin,
-                next.unmapped,
-                Chunk { start, end },
-            );
+            indexer
+                .process(
+                    next.reference,
+                    next.alignment_start,
+                    next.end,
+                    next.unmapped,
+                    Chunk { start, end },
+                )
+                .expect("its bin was checked as the record was written");
             self.pending.pop_front();
         }
         addresses.forget_before(self.pending.front().map_or(self.written, |p| p.from));
@@ -984,7 +1009,7 @@ mod tests {
     /// The records sorted decoded, by htsjdk's comparator, as the collection used to hold them.
     fn sorted_decoded(sam: &str, order: SortOrder) -> Vec<Vec<u8>> {
         let (_, mut records) = read_sam(sam).unwrap();
-        records.sort_by(order.comparator());
+        crate::sort_sam::sort_records(&mut records, order.comparator()).unwrap();
         records.iter().map(|r| r.encode().unwrap()).collect()
     }
 
@@ -1069,7 +1094,65 @@ mod tests {
 
     #[test]
     fn the_encoded_comparators_order_as_htsjdks_do() {
-        // Every field either comparator reads, varied so that each of them decides some pairs.
+        let sam = every_field_varied(600);
+        // Every pair, rather than one sorted result: the queryname comparator is not transitive
+        // over these flags (a record flagged both first and second of pair is less and greater
+        // than its mate), and what a sort makes of that depends on the size of what it moves.
+        let (_, records) = read_sam(&sam).unwrap();
+        for order in [SortOrder::Coordinate, SortOrder::Queryname] {
+            let mut sorting =
+                SortingCollection::new(order, DEFAULT_MAX_RECORDS_IN_RAM, std::env::temp_dir());
+            for record in &records {
+                sorting.add(record, false).unwrap();
+            }
+            let encoded: Vec<Encoded> = sorting
+                .entries
+                .iter()
+                .map(|e| view(&sorting.arenas, e))
+                .collect();
+            for (a, ea) in records.iter().zip(&encoded) {
+                for (b, eb) in records.iter().zip(&encoded) {
+                    let want = order.comparator()(a, b);
+                    assert_eq!(order.encoded_comparator()(ea, eb), want, "{order:?}");
+                }
+            }
+        }
+        for order in [SortOrder::Coordinate, SortOrder::Queryname] {
+            let whole = sorted_names(&sam, order, DEFAULT_MAX_RECORDS_IN_RAM).0;
+            assert_eq!(whole, sorted_decoded(&sam, order), "{order:?}");
+        }
+        // The queryname comparator is not transitive over these flags (a record flagged both first
+        // and second of pair is less and greater than its mate), so merged runs order as the merge
+        // decides; the coordinate one is a total preorder, and spilling changes nothing.
+        let spilled = sorted_names(&sam, SortOrder::Coordinate, 13).0;
+        assert_eq!(spilled, sorted_decoded(&sam, SortOrder::Coordinate));
+    }
+
+    /// FNV-1a over the records' `XI`s, in the order the queryname sort left them.
+    fn queryname_order_of(n: usize) -> Result<u64, crate::java_sort::ContractViolated> {
+        let (_, mut records) = read_sam(&every_field_varied(n)).unwrap();
+        crate::sort_sam::sort_records(&mut records, SortOrder::Queryname.comparator())?;
+        Ok(records.iter().fold(0xcbf29ce484222325, |hash, record| {
+            match record.tags.find(Tag::new(b"XI")).as_deref() {
+                Some(TagValue::Int(xi)) => (hash ^ *xi as u64).wrapping_mul(0x100000001b3),
+                _ => panic!("every record has an XI"),
+            }
+        }))
+    }
+
+    #[test]
+    fn records_the_queryname_comparator_cannot_order_sort_as_picard_sorts_them() {
+        // From `SortSam SORT_ORDER=queryname` in the Picard 3.5.0 oracle container, on these inputs.
+        assert_eq!(queryname_order_of(600), Ok(0x86a4751ccb9c398d));
+        assert_eq!(queryname_order_of(5000), Ok(0xedd22057bbe5cac1));
+        assert_eq!(
+            queryname_order_of(8000),
+            Err(crate::java_sort::ContractViolated)
+        );
+    }
+
+    /// `n` records with every field either comparator reads varied, so that each decides some pairs.
+    fn every_field_varied(n: usize) -> String {
         let mut sam = String::from(
             "@HD\tVN:1.6\tSO:unsorted\n@SQ\tSN:chr1\tLN:1000\n@SQ\tSN:chr2\tLN:1000\n",
         );
@@ -1088,7 +1171,7 @@ mod tests {
             113,
             177,
         ];
-        for i in 0..600usize {
+        for i in 0..n {
             let name = ["q", "p", "q2", "p"][i % 4];
             let flag = flags[i % flags.len()];
             let (rname, pos) = match i % 5 {
@@ -1117,15 +1200,7 @@ mod tests {
                 "{name}\t{flag}\t{rname}\t{pos}\t{mq}\t{cigar}\t{mref}\t{mpos}\t{tlen}\tACGT\tIIII\tXI:i:{i}{hi}\n"
             ));
         }
-        for order in [SortOrder::Coordinate, SortOrder::Queryname] {
-            let whole = sorted_names(&sam, order, DEFAULT_MAX_RECORDS_IN_RAM).0;
-            assert_eq!(whole, sorted_decoded(&sam, order), "{order:?}");
-        }
-        // The queryname comparator is not transitive over these flags (a record flagged both first
-        // and second of pair is less and greater than its mate), so merged runs order as the merge
-        // decides; the coordinate one is a total preorder, and spilling changes nothing.
-        let spilled = sorted_names(&sam, SortOrder::Coordinate, 13).0;
-        assert_eq!(spilled, sorted_decoded(&sam, SortOrder::Coordinate));
+        sam
     }
 
     /// A BAM of `n` valid records, many of them equal under both comparators, written to a file
@@ -1231,6 +1306,27 @@ mod tests {
         }
         let (spilled, _) = sorted_names(&sam, SortOrder::Coordinate, 1);
         assert_eq!(spilled, sorted_decoded(&sam, SortOrder::Coordinate));
+    }
+
+    #[test]
+    fn a_read_past_the_bai_span_drops_the_index_as_bam_file_writer_does() {
+        // Past 2^29 a BAI has no bin: `BAMFileWriter.writeAlignment` writes the record, drops the
+        // indexer and throws, naming the record.
+        let sam = "@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:chr1\tLN:1000000000\n\
+                   r0\t0\tchr1\t600000000\t60\t4M\t*\t0\t0\tACGT\tIIII\n";
+        let (header, records) = read_sam(sam).unwrap();
+        let mut writer = EncodedBamWriter::new(Vec::new(), &header, true).unwrap();
+        match writer.write_record(&records[0]) {
+            Err(WriteError::Io(e)) => assert!(
+                e.to_string().starts_with(
+                    "Exception when processing alignment for BAM index r0\t0\tchr1\t600000000"
+                ),
+                "{e}"
+            ),
+            other => panic!("{other:?}"),
+        }
+        let (_, index) = writer.finish().unwrap();
+        assert!(index.is_none());
     }
 
     #[test]

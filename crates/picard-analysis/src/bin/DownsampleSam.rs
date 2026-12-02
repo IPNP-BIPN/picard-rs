@@ -58,9 +58,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     )?;
     let streamed = opened.streams();
     let (header, records) = opened.into_parts();
-    // The decisions need every name first, so the records are read twice: once for the names, then
-    // again to write the ones kept.
-    let names: Vec<String> = records.map(|r| r.read_name).collect();
 
     // The seed is moved off any an earlier run recorded, and this run's `@PG` records the one used.
     let seed = picard_analysis::downsample_sam::reseed(&header, strategy, seed);
@@ -72,24 +69,37 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     header.programs.push(pg);
 
-    let keep = match keep_flags(&names, strategy, probability, accuracy, seed) {
-        Ok(keep) => keep,
-        Err(thrown) => {
-            eprintln!("Exception in thread \"main\" {thrown}");
-            std::process::exit(1);
-        }
+    // ConstantMemory decides each read from its name alone, so it reads the input once. The other
+    // two need every name first, so they read it twice: once for the names, then for the records.
+    let (keep, records) = if strategy == Strategy::ConstantMemory {
+        (None, records)
+    } else {
+        let names: Vec<String> = records.map(|r| r.read_name).collect();
+        let keep = match keep_flags(&names, strategy, probability, accuracy, seed) {
+            Ok(keep) => keep,
+            Err(thrown) => {
+                eprintln!("Exception in thread \"main\" {thrown}");
+                std::process::exit(1);
+            }
+        };
+        let records = picard_analysis::bam_stream::Input::reopen(&input, streamed)?
+            .into_parts()
+            .1;
+        (Some(keep), records)
     };
-    let records = picard_analysis::bam_stream::Input::reopen(&input, streamed)?
-        .into_parts()
-        .1;
+    let keeps = picard_analysis::downsample_sam::keeps(probability, seed);
     // `SAMFileWriterFactory.makeWriter` again: `.sam` is SAM, and anything else a BAM (or a CRAM).
     let mut out = Output::create(&output, &header, false)?;
     // `QualityYieldMetricsCollector(true, false, false)` over what was written.
     let mut collector = metrics_file
         .as_ref()
         .map(|_| QualityYieldMetricsCollector::new(Options::default()));
-    for (record, keep) in records.zip(keep) {
-        if keep {
+    for (index, record) in records.enumerate() {
+        let kept = match &keep {
+            Some(keep) => keep[index],
+            None => keeps(&record.read_name),
+        };
+        if kept {
             out.write(&record)?;
             if let Some(collector) = &mut collector {
                 collector.accept(&record);

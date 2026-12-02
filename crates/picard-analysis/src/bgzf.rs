@@ -28,7 +28,7 @@ pub fn decompress_owned(bytes: Vec<u8>) -> Result<Vec<u8>, BgzfError> {
         return htsjdk_bgzf::decompress_all(&bytes);
     };
     let bytes = Arc::new(bytes);
-    let workers = std::thread::available_parallelism().unwrap_or(NonZeroUsize::MIN);
+    let workers = NonZeroUsize::new(crate::bam_stream::cores()).unwrap_or(NonZeroUsize::MIN);
     let mut reader = noodles_bgzf::io::MultithreadedReader::with_worker_count(
         workers,
         Shared {

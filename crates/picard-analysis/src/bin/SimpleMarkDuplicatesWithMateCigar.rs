@@ -24,7 +24,7 @@ use picard_analysis::stream_output::Output;
 const DUPLICATE_READ: u16 = 0x400;
 
 fn string_tag(record: &BamRecord, name: &[u8; 2]) -> Option<String> {
-    match record.tags.get(Tag::new(name)) {
+    match record.tags.find(Tag::new(name)).as_deref() {
         Some(TagValue::Str(s)) => Some(s.clone()),
         _ => None,
     }
@@ -154,6 +154,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // the header, which is what `closeEnough` compares. One shared string per read group, so the
     // records of a library hold a pointer each rather than a copy.
     let unknown_library: Arc<str> = Arc::from("Unknown Library");
+    let group_ids: Vec<Arc<str>> = header
+        .read_groups
+        .iter()
+        .map(|group| Arc::from(group.id.as_str()))
+        .collect();
     let libraries: Vec<Arc<str>> = header
         .read_groups
         .iter()
@@ -163,7 +168,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         })
         .collect();
     let library_of = |record: &BamRecord| -> (Arc<str>, i32) {
-        let id = match record.tags.get(Tag::new(b"RG")) {
+        let group = record.tags.find(Tag::new(b"RG"));
+        let id = match group.as_deref() {
             Some(TagValue::Str(s)) => Some(s.as_str()),
             _ => None,
         };
@@ -198,7 +204,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }),
                 existing_dt: string_tag(record, b"DT"),
-                mate_span: match record.tags.get(Tag::new(b"MC")) {
+                read_group_id: picard_analysis::mark_duplicates::read_group_id(record, &group_ids),
+                mate_span: match record.tags.find(Tag::new(b"MC")).as_deref() {
                     Some(TagValue::Str(text)) => htsjdk_bam::text_parse::parse_cigar(text)
                         .ok()
                         .as_ref()
@@ -281,7 +288,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // `finalizeAndWriteMetrics`, shared with `MarkDuplicates`.
     if let Some(path) = metrics_file {
         let text = picard_analysis::mark_duplicates::duplication_metrics_text(
-            "SimpleMarkDuplicatesWithMateCigar",
+            &picard_analysis::command_line::default_headers("SimpleMarkDuplicatesWithMateCigar"),
             &marking.metrics,
             &header
                 .read_groups

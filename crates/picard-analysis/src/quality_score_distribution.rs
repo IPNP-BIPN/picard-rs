@@ -82,6 +82,15 @@ impl QualityScoreDistribution {
         let bases = &rec.read_bases;
         let quals = &rec.base_qualities;
         let oq = original_base_qualities(rec);
+        if oq.is_none() {
+            // The loop below without the OQ count, as the common record has no OQ: the zip ends
+            // where the bases do, as its `break` does.
+            let include_no_calls = self.options.include_no_calls;
+            for (&qual, &base) in quals.iter().zip(bases) {
+                self.q_counts[qual as usize] += i64::from(include_no_calls || !is_no_call(base));
+            }
+            return;
+        }
 
         // The loop bound is the *qualities'* length while the no-call test indexes the bases.
         // htsjdk would throw on a record whose SEQ is `*` and whose QUAL is not; reproduced by
@@ -150,7 +159,7 @@ pub type Bins = Vec<(u8, f64)>;
 ///
 /// Returns `None` when the tag is absent, which is what makes the second histogram appear or not.
 pub fn original_base_qualities(rec: &BamRecord) -> Option<Vec<u8>> {
-    match rec.tags.get(Tag::new(b"OQ")) {
+    match rec.tags.find(Tag::new(b"OQ")).as_deref() {
         Some(TagValue::Str(s)) => Some(s.bytes().map(|b| b.wrapping_sub(33)).collect()),
         _ => None,
     }

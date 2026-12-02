@@ -36,8 +36,9 @@
 //! decoded record is re-encoded whatever the sample order was.
 
 use htsjdk_vcf::encoder::{EncodeError, MissingFields, VcfEncoder};
+use htsjdk_vcf::genotype_parse::VcfGenotypeSource;
 use htsjdk_vcf::header::{HeaderLine, VcfHeader};
-use htsjdk_vcf::reader::{read_vcf, ReadFailure, VcfFile};
+use htsjdk_vcf::reader::{read_vcf, GenotypeParsing, ReadFailure, VcfFile};
 use htsjdk_vcf::record_parse::{split_condensed, NUM_STANDARD_FIELDS};
 use htsjdk_vcf::variant::VariantContext;
 
@@ -203,7 +204,7 @@ impl Encoders {
         match &record.lazy_genotypes {
             Some(block) => {
                 let mut site = record.variant.clone();
-                site.genotypes.clear();
+                site.genotypes = Default::default();
                 VcfEncoder::new(&self.sites_header)
                     .with_missing_fields(self.missing)
                     .encode_into(&site, out)?;
@@ -515,12 +516,96 @@ enum Sink {
     /// The byte count, which is a text line's position.
     Text { out: JavaBuffered, at: u64 },
     /// `VCFWriter` over a `BlockCompressedOutputStream` at the installed level and deflater.
-    Bgzf(htsjdk_bgzf::BgzfWriter<std::io::BufWriter<std::fs::File>>),
+    Bgzf(Box<htsjdk_bgzf::BgzfWriter<std::io::BufWriter<std::fs::File>>>),
     Bcf {
         out: JavaBuffered,
         writer: Box<htsjdk_vcf::bcf2::writer::Bcf2Writer>,
         at: u64,
+        /// The INFO fields written as a list of integers: see [`refuse_null_in_integer_list`].
+        integer_lists: std::collections::HashSet<String>,
     },
+}
+
+/// The INFO ids `BCF2FieldWriterManager` gives a `GenericInts` encoder: Integer, not `Number=1`,
+/// by the first line of each id.
+fn integer_list_fields(header: &VcfHeader) -> std::collections::HashSet<String> {
+    use htsjdk_vcf::header::{Cardinality, LineType};
+    let index = htsjdk_vcf::bcf2::decode::FieldIndex::new(header);
+    header
+        .lines
+        .iter()
+        .filter_map(|line| match line {
+            HeaderLine::Compound { key, id, .. } if key == "INFO" => {
+                index.compound(header, "INFO", id)
+            }
+            _ => None,
+        })
+        .filter(|c| c.line_type == LineType::Integer && c.number != Cardinality::Fixed(1))
+        .map(|c| c.id.to_string())
+        .collect()
+}
+
+/// Picard 3.5.0 runs htsjdk 5.0.0, whose `BCF2FieldEncoder.GenericInts.getType` unboxes every
+/// element of an Integer INFO list (`for (final int value : values)`), and the VCF codec decodes a
+/// `.` among the values to null: `AC=1,.` throws this `NullPointerException` and the tool stops,
+/// its output cut before the record. htsjdk-rs writes the record since its #295, as htsjdk 6.0.0
+/// does (samtools/htsjdk #1828), so the refusal Picard 3.5.0 makes is made here, at the write.
+///
+/// What the encoder refuses before it reaches the list still comes first: a sites-only writer is
+/// asked for the attributes up to the list, and when it refuses, the caller's own encode gives
+/// that refusal.
+// shortcut: only a record read from VCF text is checked. A BCF input's MISSING inside a vector,
+// which 5.0.0's reader dropped and htsjdk-rs #295 keeps, is still written in its place; matching
+// that needs htsjdk-rs to read and write as 5.0.0 does.
+fn refuse_null_in_integer_list(
+    writer: &htsjdk_vcf::bcf2::writer::Bcf2Writer,
+    integer_lists: &std::collections::HashSet<String>,
+    variant: &VariantContext,
+) -> Result<(), WriteError> {
+    use htsjdk_vcf::bcf2::writer::{Bcf2Writer, Origin};
+    use htsjdk_vcf::variant::Value;
+    // The common record has no such list: nothing is decoded for it.
+    let dotted = |value: &Value| match value {
+        Value::Str(text) => text.contains(',') && text.split(',').any(|piece| piece == "."),
+        Value::List(items) => items.iter().any(|item| {
+            matches!(item, Value::Missing) || matches!(item, Value::Str(s) if s == ".")
+        }),
+        _ => false,
+    };
+    if !variant
+        .attributes
+        .iter()
+        .any(|(field, value)| integer_lists.contains(field) && dotted(value))
+    {
+        return Ok(());
+    }
+    // A record `fullyDecode` refuses is refused by the encode that follows, in its own words.
+    let Ok(decoded) = htsjdk_vcf::bcf2::decode::fully_decode(variant, writer.header()) else {
+        return Ok(());
+    };
+    let Some(list) = decoded.attributes.iter().position(|(field, value)| {
+        integer_lists.contains(field)
+            && matches!(value, Value::List(items) if items.contains(&Value::Missing))
+    }) else {
+        return Ok(());
+    };
+    let up_to_the_list = VariantContext {
+        attributes: decoded.attributes[..=list].to_vec(),
+        ..decoded
+    };
+    if Bcf2Writer::new(writer.header(), true)
+        .and_then(|mut sites_only| sites_only.encode(&up_to_the_list, Origin::Bcf2Codec))
+        .is_err()
+    {
+        return Ok(());
+    }
+    Err(WriteError::Exception(
+        htsjdk_vcf::bcf2::Bcf2Error::null_pointer(
+            "Cannot invoke \"java.lang.Integer.intValue()\" because the return value of \
+             \"java.util.Iterator.next()\" is null",
+        )
+        .to_string(),
+    ))
 }
 
 enum Index {
@@ -582,6 +667,7 @@ impl VcfWriter {
             }
             Sink::Bcf {
                 out,
+                integer_lists: integer_list_fields(writer.header()),
                 writer: Box::new(writer),
                 at: at as u64,
             }
@@ -589,7 +675,7 @@ impl VcfWriter {
             let mut bgzf =
                 crate::output::bgzf_writer(std::io::BufWriter::with_capacity(BUFFER_SIZE, file));
             std::io::Write::write_all(&mut bgzf, &latin1(&header.write()))?;
-            Sink::Bgzf(bgzf)
+            Sink::Bgzf(Box::new(bgzf))
         } else {
             let text = header.write();
             let bytes = latin1(&text);
@@ -611,6 +697,15 @@ impl VcfWriter {
 
     /// `IndexingVariantContextWriter.add`: the indexer, then the writer.
     pub fn add(&mut self, record: &Record) -> Result<(), WriteError> {
+        // Anything but a copied block encodes the genotypes, which is when a deferred one is
+        // refused, before the record reaches the index or the file.
+        if record.lazy_genotypes.is_none() || matches!(self.sink, Sink::Bcf { .. }) {
+            record
+                .variant
+                .genotypes
+                .try_peek()
+                .map_err(|refused| WriteError::Exception(refused.to_string()))?;
+        }
         let at = self.position()?;
         self.index(record, at)?;
         self.write(record)
@@ -690,11 +785,17 @@ impl VcfWriter {
                 self.encoders.encode(record, &mut self.line)?;
                 std::io::Write::write_all(bgzf, &latin1(&self.line))?;
             }
-            Sink::Bcf { out, writer, at } => {
+            Sink::Bcf {
+                out,
+                writer,
+                at,
+                integer_lists,
+            } => {
                 use htsjdk_vcf::bcf2::writer::Origin;
                 let origin = if record.fully_decoded {
                     Origin::Bcf2Codec
                 } else {
+                    refuse_null_in_integer_list(writer, integer_lists, &record.variant)?;
                     Origin::VcfCodec
                 };
                 let encoded = writer
@@ -992,6 +1093,9 @@ struct TextSource {
     sorted: bool,
     /// Whether [`read_lazy`] keeps the genotype block.
     lazy: bool,
+    /// The codec a block is parsed by on first access, for a reader opened to defer them. A file
+    /// whose samples are not sorted has none: `parseVCFLine` decodes each of its records.
+    genotypes: Option<std::sync::Arc<VcfGenotypeSource>>,
     line: Vec<u8>,
     /// Set once a failure was reported: nothing further is read.
     done: bool,
@@ -1115,18 +1219,20 @@ fn without_terminator(line: &str) -> &str {
 
 /// [`TextSource::decode`] for a line whose counter is `line_number`: free of the source, so the
 /// lines read ahead decode on every core.
+#[allow(clippy::too_many_arguments)]
 fn decode_at(
     file: &VcfFile,
     samples: &std::sync::Arc<[String]>,
     sorted: bool,
     lazy: bool,
+    deferred: Option<&std::sync::Arc<VcfGenotypeSource>>,
     line_number: usize,
     buffer: &[u8],
     offset: u64,
 ) -> Result<Option<Record>, Failure> {
-    use htsjdk_vcf::genotype_parse::{parse_genotypes, GenotypeContext};
+    use htsjdk_vcf::genotype_parse::{parse_genotypes, DeferredVcfGenotypes, GenotypeContext};
     use htsjdk_vcf::genotypes_context::GenotypesContext;
-    use htsjdk_vcf::record_parse::{decode_line, split_condensed_borrowed};
+    use htsjdk_vcf::record_parse::decode_line;
 
     let text = utf8_at(buffer, offset).map_err(Failure::Utf8)?;
     let line = without_terminator(&text);
@@ -1140,6 +1246,16 @@ fn decode_at(
     let line_number = line_number + 1;
     let mut variant = decoded.variant;
     if let Some(block) = decoded.genotype_block {
+        if let Some(source) = deferred {
+            let parser = DeferredVcfGenotypes::new(
+                source,
+                variant.alleles.clone(),
+                &variant.contig,
+                variant.start,
+            );
+            variant.genotypes = GenotypesContext::deferred_vcf(block, samples.clone(), parser);
+            return Ok(Some(finish_record(variant, lazy, line)));
+        }
         let context = GenotypeContext {
             line,
             header: &file.header,
@@ -1155,6 +1271,12 @@ fn decode_at(
             variant.genotypes.decode();
         }
     }
+    Ok(Some(finish_record(variant, lazy, line)))
+}
+
+/// A decoded line's record, with the copy of its block [`read_lazy`] keeps.
+fn finish_record(variant: VariantContext, lazy: bool, line: &str) -> Record {
+    use htsjdk_vcf::record_parse::split_condensed_borrowed;
     let lazy_genotypes = lazy
         .then(|| {
             split_condensed_borrowed(line, '\t', NUM_STANDARD_FIELDS + 1, true)
@@ -1163,11 +1285,11 @@ fn decode_at(
                 .map(str::to_string)
         })
         .flatten();
-    Ok(Some(Record {
+    Record {
         variant,
         lazy_genotypes,
         fully_decoded: false,
-    }))
+    }
 }
 
 impl TextSource {
@@ -1216,6 +1338,7 @@ impl TextSource {
             &self.samples,
             self.sorted,
             self.lazy,
+            self.genotypes.as_ref(),
             self.line_number,
             buffer,
             offset,
@@ -1260,11 +1383,12 @@ impl TextSource {
             lines.push((buffer, offset, at));
         }
         let (samples, sorted, lazy) = (&self.samples, self.sorted, self.lazy);
+        let deferred = self.genotypes.as_ref();
         let decoded: Vec<Ahead> = lines
             .into_par_iter()
             .with_min_len(256)
             .map(|(line, offset, at)| {
-                let decoded = decode_at(file, samples, sorted, lazy, at, &line, offset);
+                let decoded = decode_at(file, samples, sorted, lazy, deferred, at, &line, offset);
                 Ahead {
                     line,
                     offset,
@@ -1300,6 +1424,12 @@ impl TextSource {
             match ahead.decoded {
                 Ok(Some(record)) => {
                     self.line_number += 1;
+                    // What a parse on first access sees: the codec stands on the line it read
+                    // last, which is the one after the record handed out.
+                    if let Some(source) = &self.genotypes {
+                        let text = String::from_utf8_lossy(&self.line);
+                        source.advance(self.line_number, without_terminator(&text));
+                    }
                     return Some(Ok(record));
                 }
                 Ok(None) => continue,
@@ -1313,6 +1443,18 @@ impl VcfReader {
     /// `VCFFileReader(file, false)` up to its header: the file opened and the header read, or the
     /// exception the whole-file read gave.
     pub fn open(path: &str) -> Result<VcfReader, String> {
+        Self::open_with(path, GenotypeParsing::Eager)
+    }
+
+    /// [`VcfReader::open`] for a tool that does not look at the genotypes, or looks through
+    /// `try_get`: a block is parsed on first access, as `LazyGenotypesContext` does, so a malformed
+    /// one is refused only if something looks and a copy passes it through. A BCF input has its
+    /// own reader and is unchanged.
+    pub fn open_deferred(path: &str) -> Result<VcfReader, String> {
+        Self::open_with(path, GenotypeParsing::Deferred)
+    }
+
+    fn open_with(path: &str, parsing: GenotypeParsing) -> Result<VcfReader, String> {
         use std::io::BufRead;
 
         if is_bcf(path) {
@@ -1349,6 +1491,7 @@ impl VcfReader {
             samples: std::sync::Arc::from(Vec::new()),
             sorted: true,
             lazy: false,
+            genotypes: None,
             line: Vec::new(),
             done: false,
             pending: std::collections::VecDeque::new(),
@@ -1396,6 +1539,8 @@ impl VcfReader {
                 != std::cmp::Ordering::Greater
         });
         source.lazy = is_sorted(samples) && !samples.is_empty();
+        source.genotypes = (parsing == GenotypeParsing::Deferred && source.sorted)
+            .then(|| VcfGenotypeSource::new(file.header.clone(), file.codec_version));
         Ok(VcfReader {
             file,
             source: Source::Text(Box::new(source)),

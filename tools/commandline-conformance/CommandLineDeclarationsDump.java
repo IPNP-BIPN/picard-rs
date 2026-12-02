@@ -75,8 +75,10 @@ public class CommandLineDeclarationsDump {
                 final String[] mutex = annotation == null ? new String[0] : annotation.mutex();
                 if (definition.isControlledByPlugin() || (definition.isOptional() && mutex.length == 0)) continue;
                 final Object value = definition.getArgumentValue();
+                // validateArguments counts a scalar missing only while its value is null, so a default satisfies it.
                 final boolean empty = definition.isCollection()
-                    && (value == null || ((java.util.Collection<?>) value).isEmpty());
+                    ? value == null || ((java.util.Collection<?>) value).isEmpty()
+                    : value == null;
                 System.out.println("validate\t" + tool + "\t" + definition.getLongName() + "\t" + definition.isCollection()
                     + "\t" + definition.isOptional() + "\t" + empty + "\t" + String.join(",", mutex));
             }
