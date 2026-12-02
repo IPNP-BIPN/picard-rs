@@ -2,9 +2,35 @@
 //!
 //! Ported from Picard 3.4.0, symbol by symbol, from the pinned clone in `picard/`.
 
-/// Every binary links this crate, so this is the allocator of every tool.
+/// Every binary links this crate, so this is the allocator of every tool, unless it is built with
+/// the `system-allocator` feature.
+#[cfg(not(feature = "system-allocator"))]
 #[global_allocator]
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+/// mimalloc's options, as `(mi_option_t, value)`: freed memory goes back to the OS after 10 ms
+/// (`purge_delay` 10, `purge_decommits` 1; v3's default waits 1000 ms) and is committed only when a
+/// page is first used (`arena_eager_commit` 0, `page_commit_on_demand` 1). On the 23-tool bench
+/// that cuts the peak footprint by 22% for +0.2% CPU; a 0 ms delay cost 3 to 5% CPU in syscalls.
+/// The indices are mimalloc v3's, the C version libmimalloc-sys 0.1.49 builds, which Cargo.toml
+/// pins; the crate exports none of them.
+#[cfg(not(feature = "system-allocator"))]
+pub const MIMALLOC_OPTIONS: [(i32, std::ffi::c_long); 4] = [(15, 10), (5, 1), (4, 0), (40, 1)];
+
+/// Sets [`MIMALLOC_OPTIONS`] before `main`, so before any thread starts, in every binary at once.
+#[cfg(not(feature = "system-allocator"))]
+extern "C" fn set_mimalloc_options() {
+    for (option, value) in MIMALLOC_OPTIONS {
+        // SAFETY: plain C setters, called before any other thread exists.
+        unsafe { libmimalloc_sys::mi_option_set(option, value) };
+    }
+}
+
+#[cfg(not(feature = "system-allocator"))]
+#[used]
+#[cfg_attr(target_os = "macos", link_section = "__DATA,__mod_init_func")]
+#[cfg_attr(not(target_os = "macos"), link_section = ".init_array")]
+static SET_MIMALLOC_OPTIONS: extern "C" fn() = set_mimalloc_options;
 
 pub mod accumulate_quality_yield_metrics;
 pub mod accumulate_variant_calling_metrics;
