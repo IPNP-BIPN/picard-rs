@@ -374,15 +374,20 @@ pub fn read_group_id(
     record
         .tags
         .with_str(htsjdk_bam::tag::Tag::new(b"RG"), |id| {
-            let id = id?;
-            Some(
-                known
-                    .iter()
-                    .find(|k| ***k == *id)
-                    .cloned()
-                    .unwrap_or_else(|| Arc::from(id)),
-            )
+            shared_read_group_id(id, known)
         })
+}
+
+/// [`read_group_id`] of an `RG` value already read.
+pub fn shared_read_group_id(id: Option<&str>, known: &[Arc<str>]) -> Option<Arc<str>> {
+    let id = id?;
+    Some(
+        known
+            .iter()
+            .find(|k| ***k == *id)
+            .cloned()
+            .unwrap_or_else(|| Arc::from(id)),
+    )
 }
 
 /// `SAMUtils.getCanonicalRecordName`: `RG:name`, or the name where there is no `RG`.

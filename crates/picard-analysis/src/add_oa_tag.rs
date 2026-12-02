@@ -20,15 +20,14 @@ const READ_NEGATIVE_STRAND: u16 = 0x10;
 
 /// The existing value of a `Z` string tag, or `""`.
 fn str_tag(rec: &BamRecord, name: &[u8; 2]) -> String {
-    match rec.tags.get(Tag::new(name)) {
-        Some(TagValue::Str(s)) => s.clone(),
-        _ => String::new(),
-    }
+    // `with_str` and `find` read the block as it is, where `get` would decode every tag.
+    rec.tags
+        .with_str(Tag::new(name), |s| s.unwrap_or_default().to_string())
 }
 
 /// `SAMRecord.getAttribute("NM")` rendered as `AddOATag` does: the integer, or `""` when absent.
 fn nm_string(rec: &BamRecord) -> String {
-    match rec.tags.get(Tag::new(b"NM")) {
+    match rec.tags.find(Tag::new(b"NM")).as_deref() {
         Some(TagValue::Int(v)) => v.to_string(),
         _ => String::new(),
     }

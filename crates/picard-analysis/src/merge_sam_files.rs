@@ -335,18 +335,26 @@ fn merge_programs(
 /// Apply a read-group/program ID translation to one record's `RG:Z` or `PG:Z` tag, as
 /// `MergingSamRecordIterator` does while reading.
 fn remap_tag(record: &mut BamRecord, tag: &[u8; 2], translation: &HashMap<String, String>) {
-    // A translation that renames nothing leaves every record as it is, unlooked at.
-    if translation.iter().all(|(from, to)| from == to) {
+    // Only the renames are kept (see `renames`): one that renames nothing leaves every record
+    // as it is, unlooked at.
+    if translation.is_empty() {
         return;
     }
     // `with_str` reads the block as it is, where `get` would decode every tag of the record.
-    let new_value = record.tags.with_str(Tag::new(tag), |value| {
-        let value = value?;
-        translation.get(value).filter(|n| *n != value).cloned()
-    });
+    let new_value = record
+        .tags
+        .with_str(Tag::new(tag), |value| translation.get(value?).cloned());
     if let Some(value) = new_value {
         record.tags.insert(Tag::new(tag), TagValue::Str(value));
     }
+}
+
+/// The entries of a translation that change an ID: an ID mapped to itself is left as it is.
+fn renames(translation: HashMap<String, String>) -> HashMap<String, String> {
+    translation
+        .into_iter()
+        .filter(|(from, to)| from != to)
+        .collect()
 }
 
 /// `SAMSequenceRecord.UNKNOWN_SEQUENCE_LENGTH`.
@@ -557,8 +565,8 @@ pub fn merge_headers(
         .zip(pg_translation)
         .map(|((sequences, read_groups), programs)| Remap {
             sequences,
-            read_groups,
-            programs,
+            read_groups: renames(read_groups),
+            programs: renames(programs),
         })
         .collect();
 

@@ -1272,6 +1272,9 @@ impl Merger<'_> {
                     .to_string(),
             ));
         }
+        // Every tag of the alignment goes in: the list takes each at a binary search, where a
+        // block would be copied whole for each one.
+        let _ = rec.tags.len();
         for (tag, value) in alignment.tags.iter() {
             let name = tag_name(tag);
             if (!is_reserved_tag(&name) || self.settings.retain.contains(&name))
@@ -1743,11 +1746,17 @@ enum Sink {
 }
 
 impl Sink {
-    fn add(&mut self, rec: BamRecord) -> Result<(), Failure> {
+    fn add(&mut self, mut rec: BamRecord) -> Result<(), Failure> {
         match self {
-            Sink::Sort(sorting) => sorting.add(rec).map_err(|e| {
-                Failure::Other(format!("htsjdk.samtools.util.RuntimeIOException: {e}"))
-            }),
+            // Up to `MAX_RECORDS_IN_RAM` records wait here: their tags as bytes cost less than as a list.
+            Sink::Sort(sorting) => sorting
+                .add({
+                    rec.tags.compact();
+                    rec
+                })
+                .map_err(|e| {
+                    Failure::Other(format!("htsjdk.samtools.util.RuntimeIOException: {e}"))
+                }),
             Sink::Write(writer) => {
                 writer.write(&rec);
                 Ok(())

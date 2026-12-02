@@ -20,10 +20,10 @@ use htsjdk_bam::record::BamRecord;
 use htsjdk_bam::tag::{Tag, TagValue};
 use picard_analysis::args::arg;
 use picard_analysis::bam_stream::{Input, Records};
-use picard_analysis::mark_duplicates::Tally;
 use picard_analysis::mark_duplicates::{
     base_quality_score, Options, Record, ScoringStrategy, Span, TaggingPolicy,
 };
+use picard_analysis::mark_duplicates::{shared_read_group_id, Tally};
 use picard_analysis::mate_cigar_duplicates::{
     refuse_up_front, skips, MateCigarOptions, Refusal, SortOrder as MateSortOrder,
 };
@@ -179,18 +179,39 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             None => unknown_library.clone(),
         })
         .collect();
-    let library_of = |record: &BamRecord| -> (Arc<str>, i32) {
-        let position = record.tags.with_str(Tag::new(b"RG"), |id| {
-            id.and_then(|id| header.read_groups.iter().position(|group| group.id == id))
-        });
+    let library_of = |id: Option<&str>| -> (Arc<str>, i32) {
+        let position = id.and_then(|id| header.read_groups.iter().position(|group| group.id == id));
         match position {
             Some(position) => (libraries[position].clone(), position as i32),
             None => (unknown_library.clone(), -1),
         }
     };
+    // The barcode tag, if any, read with the others; without one RG stands in and is ignored.
+    let barcode_tag = options
+        .barcode_tag
+        .as_ref()
+        .map(|tag| Tag::new(tag.as_bytes().try_into().unwrap_or(b"RX")));
 
     let to_record = |record: &BamRecord| -> Record {
-        let (library, read_group) = library_of(record);
+        // One walk of the tag block for the four tags read of every record.
+        let wanted = [
+            Tag::new(b"RG"),
+            Tag::new(b"DT"),
+            Tag::new(b"MC"),
+            barcode_tag.unwrap_or(Tag::new(b"RG")),
+        ];
+        let (rg, existing_dt, mate_span, barcode) =
+            record.tags.with_strs(wanted, |[rg, dt, mc, barcode]| {
+                (
+                    (library_of(rg), shared_read_group_id(rg, &group_ids)),
+                    dt.map(str::to_string),
+                    mc.and_then(|text| htsjdk_bam::text_parse::parse_cigar(text).ok())
+                        .as_ref()
+                        .map(Span::of),
+                    barcode_tag.and(barcode).map(str::to_string),
+                )
+            });
+        let ((library, read_group), read_group_id) = rg;
         Record {
             name: record.read_name.clone(),
             flags: record.flags,
@@ -202,18 +223,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             mate_reference_index: record.mate_reference_index,
             library,
             read_group,
-            barcode: options
-                .barcode_tag
-                .as_ref()
-                .and_then(|tag| string_tag(record, tag.as_bytes().try_into().unwrap_or(b"RX"))),
-            existing_dt: string_tag(record, b"DT"),
-            read_group_id: picard_analysis::mark_duplicates::read_group_id(record, &group_ids),
-            mate_span: record.tags.with_str(Tag::new(b"MC"), |text| {
-                htsjdk_bam::text_parse::parse_cigar(text?)
-                    .ok()
-                    .as_ref()
-                    .map(Span::of)
-            }),
+            barcode,
+            existing_dt,
+            read_group_id,
+            mate_span,
             mate_alignment_start: record.mate_alignment_start,
         }
     };
