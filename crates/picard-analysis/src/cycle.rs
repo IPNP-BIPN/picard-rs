@@ -107,7 +107,7 @@ impl QualityByCycle {
         // CollectQualityYieldMetrics does with the same tag.
         let original;
         let quals: &[u8] = if self.use_original_qualities {
-            match rec.tags.get(Tag::new(b"OQ")) {
+            match rec.tags.find(Tag::new(b"OQ")).as_deref() {
                 Some(TagValue::Str(s)) if !s.is_empty() => {
                     original = fastq_to_phred(s);
                     &original

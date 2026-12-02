@@ -157,7 +157,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         })
         .collect();
     let library_of = |record: &BamRecord| -> (Arc<str>, i32) {
-        let id = match record.tags.get(Tag::new(b"RG")) {
+        let group = record.tags.find(Tag::new(b"RG"));
+        let id = match group.as_deref() {
             Some(TagValue::Str(s)) => Some(s.as_str()),
             _ => None,
         };
@@ -193,7 +194,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }),
                 existing_dt: string_tag(record, b"DT"),
                 read_group_id: picard_analysis::mark_duplicates::read_group_id(record, &group_ids),
-                mate_span: match record.tags.get(Tag::new(b"MC")) {
+                mate_span: match record.tags.find(Tag::new(b"MC")).as_deref() {
                     Some(TagValue::Str(text)) => htsjdk_bam::text_parse::parse_cigar(text)
                         .ok()
                         .as_ref()

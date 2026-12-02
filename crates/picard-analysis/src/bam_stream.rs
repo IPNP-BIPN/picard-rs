@@ -856,9 +856,15 @@ pub struct MultithreadedInflater<R> {
     count: u64,
 }
 
-/// The cores a run may keep busy at once.
-fn cores() -> usize {
-    std::thread::available_parallelism().map_or(1, NonZeroUsize::get)
+/// The cores a run may keep busy at once: `RAYON_NUM_THREADS` when set, as rayon reads it (0 or
+/// unparsable is the default), else every core. Read from the environment, not from rayon, so
+/// [`budget_threads`] can still size the global pool.
+pub(crate) fn cores() -> usize {
+    std::env::var("RAYON_NUM_THREADS")
+        .ok()
+        .and_then(|n| n.parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, NonZeroUsize::get))
 }
 
 /// The inflating workers' share of the cores: half, the other half going to rayon, which deflates

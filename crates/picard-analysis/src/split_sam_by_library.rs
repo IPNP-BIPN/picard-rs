@@ -18,7 +18,6 @@ use htsjdk_bam::header::{ReadGroup, SamHeader};
 use htsjdk_bam::record::BamRecord;
 use htsjdk_bam::sam_file::{read_sam_with, write_sam};
 use htsjdk_bam::tag::Tag;
-use htsjdk_bam::tag::TagValue;
 use htsjdk_bam::text_parse::{ParseError, ValidationStringency};
 
 /// Why `SplitSamByLibrary` could not run.
@@ -56,14 +55,6 @@ fn library_of(rg: &ReadGroup) -> Option<&str> {
     rg.attributes.get("LB")
 }
 
-/// A record's read group id, from its `RG` tag.
-fn read_group_id(rec: &BamRecord) -> Option<&str> {
-    match rec.tags.get(Tag::new(b"RG")) {
-        Some(TagValue::Str(id)) => Some(id.as_str()),
-        _ => None,
-    }
-}
-
 /// The split itself: the outputs as `(file base name, output header, records)`, in output-name
 /// order. Shared by the SAM and BAM renderers so the routing and header filtering cannot drift.
 pub fn split_outputs(
@@ -87,7 +78,10 @@ pub struct Libraries {
 impl Libraries {
     /// The library output `rec` goes to, or `None` for `unknown`.
     pub fn route(&self, rec: &BamRecord) -> Option<usize> {
-        read_group_id(rec).and_then(|id| self.by_read_group.get(id).copied())
+        // The `RG` tag read from the block as it is: `get` would decode every tag of the record.
+        rec.tags.with_str(Tag::new(b"RG"), |id| {
+            id.and_then(|id| self.by_read_group.get(id).copied())
+        })
     }
 }
 

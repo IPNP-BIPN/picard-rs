@@ -278,7 +278,7 @@ fn tag_named(name: &str) -> Option<Tag> {
 
 /// `SAMRecord.getReadGroup()`: the header's record for the read's `RG`, or `None`.
 fn read_group_of(header: &SamHeader, rec: &BamRecord) -> Option<usize> {
-    match rec.tags.get(Tag::new(b"RG")) {
+    match rec.tags.find(Tag::new(b"RG")).as_deref() {
         Some(TagValue::Str(id)) => header.read_groups.iter().position(|g| g.id == *id),
         _ => None,
     }
@@ -372,7 +372,8 @@ fn fastq_block(
     };
     let negative = rec.flags & READ_NEGATIVE_STRAND != 0;
     if let (Some(attribute), Some(action)) = (&opts.clipping_attribute, &opts.clipping_action) {
-        let point = match tag_named(attribute).and_then(|t| rec.tags.get(t)) {
+        let found = tag_named(attribute).and_then(|t| rec.tags.find(t));
+        let point = match found.as_deref() {
             None => None,
             Some(TagValue::Int(v)) => Some(*v as i32),
             Some(_) => {
@@ -442,7 +443,8 @@ fn tag_blocks(rec: &BamRecord, mate: Option<u32>, tags: &TagGroups) -> Result<Ve
         Some(n) => format!("{}/{n}", rec.read_name),
     };
     let value = |tag: &str| -> Result<String, String> {
-        match tag_named(tag).and_then(|t| rec.tags.get(t)) {
+        let found = tag_named(tag).and_then(|t| rec.tags.find(t));
+        match found.as_deref() {
             Some(TagValue::Str(s)) => Ok(s.clone()),
             None => Err(format!(
                 "picard.PicardException: Record: {} does have a value for tag: {tag}",
@@ -581,9 +583,11 @@ fn run_into(
     // `generateAdditionalWriters`: the tag files, after the read files.
     let mut tag_writers: Vec<(Option<usize>, Vec<usize>)> = Vec::new();
     if let Some(tags) = &opts.tags {
+        // `getParentFile()`: null for a bare file name, whose tag files go to the working directory.
         let parent = opts.fastq.as_deref().and_then(|f| {
             std::path::Path::new(f)
                 .parent()
+                .filter(|p| !p.as_os_str().is_empty())
                 .map(|p| p.display().to_string())
         });
         let make = |prefix: &str, out: &mut Outputs| -> Vec<usize> {

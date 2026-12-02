@@ -599,7 +599,7 @@ fn main() {
                 barcode: None,
                 existing_dt: None,
                 read_group_id: picard_analysis::mark_duplicates::read_group_id(record, &[]),
-                mate_span: match record.tags.get(Tag::new(b"MC")) {
+                mate_span: match record.tags.find(Tag::new(b"MC")).as_deref() {
                     Some(TagValue::Str(text)) => htsjdk_bam::text_parse::parse_cigar(text)
                         .ok()
                         .as_ref()
@@ -623,7 +623,7 @@ fn main() {
             let r = &kept[at];
             r.flags & PAIRED != 0
                 && r.flags & (UNMAPPED | MATE_UNMAPPED) == 0
-                && r.tags.get(Tag::new(b"MC")).is_none()
+                && !r.tags.contains(Tag::new(b"MC"))
         }) {
             // The record as SAM, every tag included: read again whole, as the held one is not.
             let whole = open_input(&input)

@@ -121,7 +121,7 @@ fn read_file(
         if rec.flags & FIRST_OF_PAIR == 0 {
             continue;
         }
-        let mate_quality = match rec.tags.get(Tag::new(b"MQ")) {
+        let mate_quality = match rec.tags.find(Tag::new(b"MQ")).as_deref() {
             Some(TagValue::Int(value)) => Some(*value as i32),
             _ => None,
         };
