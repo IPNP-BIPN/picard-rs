@@ -19,8 +19,9 @@
 //! a binary prints the bytes Picard 3.5.0 printed, and the second one is decompressed only when a
 //! command line is refused.
 //!
-//! The port reads `NAME=value` only. A Barclay-syntax argument the tool declares, `--INPUT x`, is
-//! left to the binary, which does not read it.
+//! Both syntaxes run the tool: a Barclay-syntax argument the tool declares, `--INPUT x` or `-I x`,
+//! reaches it as `INPUT=x` (`args::from_barclay`), and Barclay's required-argument checks answer
+//! for it as they do for a `NAME=value` line.
 
 use std::collections::HashSet;
 use std::io::Read;
@@ -113,6 +114,16 @@ pub fn declared(tool: &str) -> Option<Declared> {
             _ => {}
         }
     }
+    // The dump's `barclay` rows hold an empty full name wherever `@Argument` names none, which is
+    // nearly everywhere: Barclay then takes the field's name, which is the legacy parser's full
+    // name. So the full names are the legacy rows' fourth field.
+    for line in gunzip(DECLARATIONS).lines() {
+        let fields: Vec<&str> = line.splitn(4, '\t').collect();
+        if fields.len() == 4 && fields[0] == "legacy" && fields[1] == tool {
+            declared.barclay.insert(fields[3].to_string());
+        }
+    }
+    declared.barclay.remove("");
     for (owner, name) in ARRAY_ONLY {
         if *owner == tool {
             declared.legacy.insert(name.to_string());
@@ -129,6 +140,11 @@ pub fn full_name(tool: &str, name: &str) -> Option<&'static str> {
         (fields.len() == 4 && fields[0] == "legacy" && fields[1] == tool && fields[2] == name)
             .then(|| fields[3])
     })
+}
+
+/// Whether `tool`'s option `full` is a `Boolean`, which Barclay reads as a flag.
+pub fn is_boolean(tool: &str, full: &str) -> bool {
+    checked(tool, full).is_some_and(|option| option.class == "java.lang.Boolean")
 }
 
 /// One probe `CommandLineDump` ran, as the reference answered it.
@@ -267,6 +283,7 @@ pub fn answer(tool: &str, args: &[String]) -> Option<Answer> {
         });
     }
     barclay(tool, &declared, args)
+        .or_else(|| validate(tool, &crate::args::from_barclay(tool, args)))
 }
 
 /// What `LegacyCommandLineArgumentParser.parseOption` checks of one option's value, from the
