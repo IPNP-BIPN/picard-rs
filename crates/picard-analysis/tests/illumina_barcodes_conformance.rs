@@ -1,7 +1,8 @@
 //! Conformance for the Illumina binary formats and `ExtractIlluminaBarcodes` against Picard 3.4.0.
 //!
-//! Goldens from `tools/illumina-conformance/`: the directory check, the lane metrics and the
-//! barcodes, all three over a basecalls directory written byte by byte by the same fixture writer.
+//! Goldens from `tools/illumina-conformance/`: the directory check and the barcodes, both over a
+//! basecalls directory written byte by byte by the same fixture writer. The barcodes are
+//! `ExtractIlluminaBarcodesDump` replayed through the port's `ExtractIlluminaBarcodes` binary.
 //!
 //! # What this suite is for
 //!
@@ -12,9 +13,9 @@
 
 use std::io::Read;
 
-use picard_analysis::extract_illumina_barcodes::{
-    best_match, metrics, mismatches, Observed, Options,
-};
+mod common;
+
+use common::{run, table, write_run, written, Dump};
 use picard_analysis::illumina_files::{
     parse_read_structure, segment_cycles, total_cycles, SegmentKind,
 };
@@ -39,13 +40,6 @@ fn field(text: &str, kind: &str, case: &str) -> Option<String> {
                 .replace("\\t", "\t")
                 .replace("\\n", "\n")
         })
-}
-
-/// The fixture's own bases, which the writer put there: four clusters over four cycles.
-fn cluster(index: usize) -> Vec<u8> {
-    // Cycle one and two are `ACGT`, cycle three is `AACC` and cycle four is `GGTT`.
-    let cycles = ["ACGT", "ACGT", "AACC", "GGTT"];
-    cycles.iter().map(|cycle| cycle.as_bytes()[index]).collect()
 }
 
 /// The read structure cuts the cycles, and the golden's cases are its arithmetic.
@@ -91,142 +85,109 @@ fn the_read_structure_cuts_the_cycles() {
     assert!(parse_read_structure("T").is_none());
 }
 
-/// The barcodes the fixture's clusters carry, read as `2T2B`.
-fn observed(index: usize) -> Observed {
-    let bases = cluster(index);
-    Observed {
-        bases: bases[2..4].to_vec(),
-        qualities: vec![30, 30],
+/// `ExtractIlluminaBarcodesDump.run`: the barcodes as `sequence name library` rows.
+fn barcodes(dump: &mut Dump, case: &str, rows: &[[&str; 3]], extra: &[&str]) {
+    let dir = dump.dir();
+    let basecalls = write_run(&dir.join("run"), 4);
+    let metrics = dir.join("metrics.txt");
+    let out = dir.join("out");
+    std::fs::create_dir_all(&out).unwrap();
+    let mut argv = vec![
+        format!("BASECALLS_DIR={}", basecalls.display()),
+        "LANE=1".to_string(),
+        format!("METRICS_FILE={}", metrics.display()),
+        format!("OUTPUT_DIR={}", out.display()),
+    ];
+    argv.extend(extra.iter().map(|argument| argument.to_string()));
+    if !extra
+        .iter()
+        .any(|argument| argument.starts_with("READ_STRUCTURE="))
+    {
+        argv.push("READ_STRUCTURE=2T2B".to_string());
+    }
+    if !rows.is_empty() {
+        let file = dir.join("barcodes.tsv");
+        let mut text = String::from("barcode_sequence_1\tbarcode_name\tlibrary_name\n");
+        for row in rows {
+            text.push_str(&format!("{}\n", row.join("\t")));
+        }
+        std::fs::write(&file, text).unwrap();
+        argv.push(format!("BARCODE_FILE={}", file.display()));
+    }
+    let ran = run(env!("CARGO_BIN_EXE_ExtractIlluminaBarcodes"), &argv);
+    if dump.failed(case, &dir, &ran, false) {
+        return;
+    }
+    dump.emit("metrics", case, &table(&metrics));
+    let files = written(&out);
+    dump.emit("files", case, &files.join(" "));
+    for file in files {
+        let bytes = std::fs::read(out.join(&file)).unwrap();
+        let mut text = String::new();
+        if bytes.starts_with(&[0x1f, 0x8b]) {
+            flate2::read::GzDecoder::new(&bytes[..])
+                .read_to_string(&mut text)
+                .unwrap();
+        } else {
+            text = String::from_utf8(bytes).unwrap();
+        }
+        dump.emit("barcodes", &format!("{case}.{file}"), &text);
     }
 }
 
-/// Every barcode case of the golden, decided by the port.
+/// Every barcode case of the golden, run through the binary.
 #[test]
 fn the_barcodes_are_the_goldens() {
-    let text = corpus("extract_illumina_barcodes");
-    // The fixture's four clusters carry `AG`, `AG`, `CT` and `CT`.
-    let carried: Vec<String> = (0..4)
-        .map(|index| String::from_utf8(observed(index).bases).expect("bases"))
-        .collect();
-    assert_eq!(carried, ["AG", "AG", "CT", "CT"]);
-
-    // Two declared barcodes: every cluster matches one of them exactly.
-    let two = vec![b"AG".to_vec(), b"CT".to_vec()];
-    for index in 0..4 {
-        let decision = best_match(&observed(index), &two, &Options::default());
-        assert!(decision.matched, "{index}");
-        assert_eq!(decision.mismatches, 0);
-    }
-    let rows = metrics(
-        &(0..4)
-            .map(|index| (observed(index), index != 3))
-            .collect::<Vec<_>>(),
-        &two,
-        &Options::default(),
+    let mut dump = Dump::new("extract_illumina_barcodes");
+    // The fixture's four clusters carry `AG`, `AG`, `CT` and `CT` in cycles three and four.
+    let two = [["AG", "first", "libraryA"], ["CT", "second", "libraryB"]];
+    let equidistant = [["AA", "first", "libraryA"], ["GG", "second", "libraryB"]];
+    let near = [["AT", "near", "libraryA"]];
+    barcodes(&mut dump, "two-barcodes", &two, &[]);
+    barcodes(&mut dump, "one-barcode", &[two[0]], &[]);
+    barcodes(
+        &mut dump,
+        "a-barcode-nobody-has",
+        &[["TT", "absent", "libraryC"]],
+        &[],
     );
-    let recorded = field(&text, "metrics", "two-barcodes").expect("the golden");
-    for row in &rows {
-        let line = recorded
-            .lines()
-            .find(|line| line.starts_with(&format!("{}\t", row.barcode)))
-            .unwrap_or_else(|| panic!("{}", row.barcode));
-        let columns: Vec<&str> = line.split('\t').collect();
-        assert_eq!(columns[4].parse::<i64>().expect("reads"), row.reads);
-        assert_eq!(columns[5].parse::<i64>().expect("pf reads"), row.pf_reads);
-        assert_eq!(
-            columns[6].parse::<i64>().expect("perfect"),
-            row.perfect_matches
-        );
-    }
-
-    // One declared barcode: two clusters match it and two match nothing.
-    let one = vec![b"AG".to_vec()];
-    let matched = (0..4)
-        .filter(|index| best_match(&observed(*index), &one, &Options::default()).matched)
-        .count();
-    assert_eq!(matched, 2);
-}
-
-/// The two thresholds, each side of their cut.
-#[test]
-fn the_match_is_two_tests() {
-    // A barcode one base from every cluster takes them all at the default allowance.
-    let near = vec![b"AT".to_vec()];
-    for index in 0..4 {
-        assert!(best_match(&observed(index), &near, &Options::default()).matched);
-    }
-    // And none at zero.
-    let strict = Options {
-        max_mismatches: 0,
-        ..Options::default()
-    };
-    for index in 0..4 {
-        assert!(!best_match(&observed(index), &near, &strict).matched);
-    }
-
-    // Two barcodes EQUIDISTANT from `AG` match neither, because the better wins by nothing.
-    let equidistant = vec![b"AA".to_vec(), b"GG".to_vec()];
-    let decision = best_match(&observed(0), &equidistant, &Options::default());
-    assert_eq!(decision.mismatches, 1);
-    assert_eq!(decision.mismatch_delta, 0);
-    assert!(!decision.matched);
-    // With no delta required, the FIRST of the two takes it.
-    let no_delta = Options {
-        min_mismatch_delta: 0,
-        ..Options::default()
-    };
-    let decision = best_match(&observed(0), &equidistant, &no_delta);
-    assert!(decision.matched);
-    assert_eq!(decision.barcode, Some(0));
-
-    // And the golden agrees about both, in its per-tile file: `N` with a lower-case barcode where
-    // the delta refused it, `Y` with an upper-case one where it did not.
-    let text = corpus("extract_illumina_barcodes");
-    let refused = field(
-        &text,
-        "barcodes",
-        "two-equidistant-barcodes.s_1_1101_barcode.txt",
-    )
-    .expect("the golden");
-    assert!(refused
-        .lines()
-        .next()
-        .expect("a line")
-        .contains("\tN\taa\t"));
-    let taken = field(
-        &text,
-        "barcodes",
-        "two-equidistant-barcodes-with-no-delta.s_1_1101_barcode.txt",
-    )
-    .expect("the golden");
-    assert!(taken.lines().next().expect("a line").contains("\tY\tAA\t"));
-}
-
-/// A base below the quality floor is a no-call rather than a mismatch.
-#[test]
-fn the_quality_floor_makes_no_calls() {
-    let two = vec![b"AG".to_vec(), b"CT".to_vec()];
-    let floor = Options {
-        minimum_base_quality: 40,
-        ..Options::default()
-    };
-    // The fixture's qualities are thirty, so a floor of forty rejects every base of every cluster.
-    for index in 0..4 {
-        assert_eq!(mismatches(&observed(index), &two[0], 40), 2);
-        assert!(!best_match(&observed(index), &two, &floor).matched);
-    }
-    // Which is what the golden says: every read goes to the unmatched row.
-    let text = corpus("extract_illumina_barcodes");
-    let recorded = field(&text, "metrics", "a-quality-floor-above-the-bases").expect("the golden");
-    let unmatched = recorded
-        .lines()
-        .find(|line| line.starts_with("NN\t"))
-        .expect("the unmatched row");
-    assert_eq!(unmatched.split('\t').nth(4), Some("4"));
-    // And a floor below them changes nothing.
-    let low = Options {
-        minimum_base_quality: 10,
-        ..Options::default()
-    };
-    assert!(best_match(&observed(0), &two, &low).matched);
+    barcodes(&mut dump, "one-mismatch-allowed", &near, &[]);
+    barcodes(
+        &mut dump,
+        "no-mismatch-allowed",
+        &near,
+        &["MAX_MISMATCHES=0"],
+    );
+    barcodes(&mut dump, "two-equidistant-barcodes", &equidistant, &[]);
+    barcodes(
+        &mut dump,
+        "two-equidistant-barcodes-with-no-delta",
+        &equidistant,
+        &["MIN_MISMATCH_DELTA=0"],
+    );
+    barcodes(
+        &mut dump,
+        "a-quality-floor-below-the-bases",
+        &two,
+        &["MINIMUM_BASE_QUALITY=10"],
+    );
+    barcodes(
+        &mut dump,
+        "a-quality-floor-above-the-bases",
+        &two,
+        &["MINIMUM_BASE_QUALITY=40"],
+    );
+    barcodes(
+        &mut dump,
+        "a-barcode-of-the-wrong-length",
+        &[["AGT", "long", "libraryA"]],
+        &[],
+    );
+    barcodes(
+        &mut dump,
+        "barcodes-without-a-file",
+        &[],
+        &["BARCODE=AG", "BARCODE=CT"],
+    );
+    dump.check("extract_illumina_barcodes");
 }

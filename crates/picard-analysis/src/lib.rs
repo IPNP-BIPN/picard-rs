@@ -95,7 +95,6 @@ pub mod downsample_sam;
 pub mod duplicate_set;
 pub mod estimate_library_complexity;
 pub mod extract_fingerprint;
-pub mod extract_illumina_barcodes;
 pub mod extract_run;
 pub mod extract_sequences;
 pub mod fasta_records;
