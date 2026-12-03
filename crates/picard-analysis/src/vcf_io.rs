@@ -1613,8 +1613,9 @@ fn raw_sites(
         }
     };
     // INFO, and the END it may carry.
-    // A tab is a sites-only line's ninth column folded into INFO, which the codec refuses.
-    if info.contains('\t') {
+    // `parseInfo` refuses whitespace in INFO, so such a line is left for the codec to refuse. A
+    // tab is a sites-only line's ninth column folded into INFO; a space is the line's own.
+    if info.contains(['\t', ' ']) {
         return None;
     }
     if info != "." {
@@ -2674,7 +2675,7 @@ mod tests {
             let taken = [
                 "chr1\t100\t.\tA\tG\t.\t.\t.",
                 "chr1\t100\trs1\tA\tG,T\t50\tPASS\tAC=1,2;AF=0.5,0.25;DB",
-                "chr1\t100\trs1\tAC\t.\t12.50\tlowDP;q10\tEND=150;NOTE=a=b c",
+                "chr1\t100\trs1\tAC\t.\t12.50\tlowDP;q10\tEND=150;NOTE=a=b",
                 "chr1\t0\t.\tN\tA\t0\tq10\tAF=.,;NOTE=.",
                 "chr1\t5\t.\tA\tC\t3.14\t.\tDB",
                 "chr1\t100\t.\tA\tG\t50.0\t.\t.",
@@ -2684,6 +2685,8 @@ mod tests {
                 "chr1\t100\t.\tA\tG\t0.001\t.\t.",
             ];
             let left = [
+                // htsjdk 5.0.0's `parseInfo` refuses a space in INFO; the codec raises it.
+                "chr1\t100\trs1\tAC\t.\t12.50\tlowDP;q10\tEND=150;NOTE=a=b c",
                 "chr1\t100\t.\ta\tG\t.\t.\t.",
                 "chr1\t0100\t.\tA\tG\t.\t.\t.",
                 "chr1\t100\t.\tA\tG\t.\tq10;lowDP\t.",
