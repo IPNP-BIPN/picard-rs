@@ -2597,8 +2597,19 @@ mod tests {
             let lazy = is_sorted(&header.samples) && !header.samples.is_empty();
             let decode = |raw| {
                 let at = (self.file, &self.info_types, &self.samples);
-                decode_at(at.0, at.1, at.2, true, lazy, None, 0, line.as_bytes(), 0, raw)
-                    .map(|record| record.expect("a record line"))
+                decode_at(
+                    at.0,
+                    at.1,
+                    at.2,
+                    true,
+                    lazy,
+                    None,
+                    0,
+                    line.as_bytes(),
+                    0,
+                    raw,
+                )
+                .map(|record| record.expect("a record line"))
             };
             let encode = |record: &Record| {
                 let mut out = String::new();

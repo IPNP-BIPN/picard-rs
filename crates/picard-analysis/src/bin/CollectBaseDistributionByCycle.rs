@@ -90,6 +90,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (header, records) = picard_analysis::bam_stream::Input::open(&input)?
         .keeping_tags(&[b"OQ"])
         .into_parts();
+    picard_analysis::metrics_cli::check_reference_dictionary(
+        &input,
+        &header,
+        arg(&args, "REFERENCE_SEQUENCE=").as_deref(),
+    );
 
     let mut collector = CollectBaseDistributionByCycle::default();
     collector.pf_reads_only = flag("PF_READS_ONLY=");

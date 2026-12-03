@@ -483,6 +483,7 @@ fn main() {
 
     // makeItSo's shared refusal: the sort check.
     let (header, records) = open_input(&input).into_parts();
+    picard_analysis::metrics_cli::check_reference_dictionary(&input, &header, reference.as_deref());
     check_coordinate_sorted(&input, &header, assume_sorted);
 
     // The reference, read once for every program here that reads its bases. A failure to read

@@ -52,9 +52,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // `QualityYieldMetricsCollector` reads bases, qualities and flags, never the CIGAR.
     picard_analysis::record_validation::cigar_never_decoded();
-    let (_header, records) = picard_analysis::bam_stream::Input::open(&input)?
+    let (header, records) = picard_analysis::bam_stream::Input::open(&input)?
         .keeping_tags(&[b"OQ"])
         .into_parts();
+    picard_analysis::metrics_cli::check_reference_dictionary(
+        &input,
+        &header,
+        arg(&args, "REFERENCE_SEQUENCE=").as_deref(),
+    );
 
     // `SinglePassSamProgram.makeItSo` counts a record after handing it over, and stops once
     // `STOP_AFTER` of them have been handed over; zero or less reads them all.
