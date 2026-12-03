@@ -163,12 +163,29 @@ impl<'a> Single<'a> {
         let mut i = 0;
         while i < self.barcode.len() && i < self.read.len() && n <= self.max {
             let r = self.read[i];
-            // A different base is a mismatch, and so is an equal one below the quality floor.
-            let poor = self.quals.is_some_and(|q| i32::from(q[i]) < self.minimum);
-            if !is_no_call(r) && (!self.barcode[i].eq_ignore_ascii_case(&r) || poor) {
-                n += 1;
-            }
             i += 1;
+            if is_no_call(r) {
+                continue;
+            }
+            if !self.barcode[i - 1].eq_ignore_ascii_case(&r) {
+                n += 1;
+                continue;
+            }
+            // An equal base below the quality floor is a mismatch too. The qualities are read only
+            // here, as Picard does: the constructor's cache seeding hands a barcode longer than
+            // the read structure qualities of the structure's length, and Picard throws.
+            if let Some(q) = self.quals {
+                let quality = q.get(i - 1).unwrap_or_else(|| {
+                    thrown(&format!(
+                        "java.lang.ArrayIndexOutOfBoundsException: Index {} out of bounds for length {}",
+                        i - 1,
+                        q.len()
+                    ))
+                });
+                if i32::from(*quality) < self.minimum {
+                    n += 1;
+                }
+            }
         }
         n
     }
