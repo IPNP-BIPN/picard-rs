@@ -33,12 +33,18 @@ use htsjdk_bam::record::BamRecord;
 use htsjdk_metrics::file::MetricsFile;
 use picard_analysis::alignment_summary::{LevelCollectors, Options as AlignmentSummaryOptions};
 use picard_analysis::cycle::{CollectBaseDistributionByCycle, MeanQualityByCycle};
+use picard_analysis::gc_bias_collector::{
+    GcBiasCollector, Level as GcLevel, Options as GcBiasOptions,
+};
 use picard_analysis::insert_size::{Distributors, Options as InsertSizeOptions};
 use picard_analysis::metrics_cli::{
     check_coordinate_sorted, fail, open_input, refuse_validation, thrown, Args, ReferenceWalker,
 };
 use picard_analysis::quality_score_distribution::{
     Options as QualityOptions, QualityScoreDistribution,
+};
+use picard_analysis::quality_yield::{
+    Options as QualityYieldOptions, QualityYieldMetricsCollector,
 };
 
 const TOOL: &str = "CollectMultipleMetrics";
@@ -107,6 +113,22 @@ impl Program {
 
     fn needs_refflat_file(self) -> bool {
         self == Program::RnaSeqMetrics
+    }
+
+    /// Whether this tool runs the program in its own pass rather than as its port's process.
+    fn here(self) -> bool {
+        !matches!(
+            self,
+            Program::RnaSeqMetrics | Program::CollectSequencingArtifactMetrics
+        )
+    }
+
+    /// Whether the program, run here, reads the reference's bases.
+    fn reads_bases(self) -> bool {
+        matches!(
+            self,
+            Program::CollectAlignmentSummaryMetrics | Program::CollectGcBiasMetrics
+        )
     }
 
     /// `usesNoRefReads`: only these two stop at the unmapped reads on their own.
@@ -463,14 +485,23 @@ fn main() {
     let (header, records) = open_input(&input).into_parts();
     check_coordinate_sorted(&input, &header, assume_sorted);
 
+    // The reference, read once for every program here that reads its bases. A failure to read
+    // it is each such program's own, in its own words.
+    let in_process = |program: &Program| !extra.iter().any(|(p, _)| p == program) && program.here();
+    let contigs = match &reference {
+        Some(path) if programs.iter().any(|p| in_process(p) && p.reads_bases()) => {
+            read_fasta_file(path).map_err(|e| format!("{e:?}"))
+        }
+        _ => Ok(Vec::new()),
+    };
     // The programs with a collector here take the records of this one pass; the others, and any
     // given arguments of its own, are their port's process over the input, run side by side.
     let mut slots: Vec<Slot> = Vec::new();
     for (program, binary, program_args, _) in &runs {
-        let in_process = !extra.iter().any(|(p, _)| p == program);
         slots.push(
-            match (in_process, Collector::new(*program, &levels, &header)) {
-                (true, Some(collector)) => Slot::Here(Ok(collector)),
+            match in_process(program).then(|| Collector::new(*program, &levels, &header, &contigs))
+            {
+                Some(collector) => Slot::Here(collector),
                 _ => {
                     // An empty `NAME=` is a field left unset; on a command line the legacy parser would
                     // read the next word as its value.
@@ -500,21 +531,7 @@ fn main() {
     }
     // The pass: the reference walker sees every record up to `STOP_AFTER` and, unless every
     // program ignores them, past the first unmapped one.
-    let contigs = match (&reference, slots.iter().any(Slot::wants_bases)) {
-        (Some(path), true) => match read_fasta_file(path) {
-            Ok(contigs) => contigs,
-            Err(e) => {
-                let message = format!("Error: {:?}\n", format!("{e:?}"));
-                for slot in slots.iter_mut() {
-                    if let Slot::Here(state @ Ok(Collector::AlignmentSummary(_))) = slot {
-                        *state = Err(message.clone());
-                    }
-                }
-                Vec::new()
-            }
-        },
-        _ => Vec::new(),
-    };
+    let contigs = contigs.unwrap_or_default();
     let mut children: Vec<&mut Child> = Vec::new();
     let mut states: Vec<&mut Result<Collector, String>> = Vec::new();
     for slot in slots.iter_mut() {
@@ -600,7 +617,7 @@ fn main() {
     for (k, ((_, binary, _, outputs), slot)) in runs.iter().zip(slots).enumerate() {
         let failure = match slot {
             Slot::Here(state) => state
-                .and_then(|collector| collector.write(&outputs[0], &headers))
+                .and_then(|collector| collector.write(outputs, &headers))
                 .err()
                 .map(|text| (text, 1)),
             Slot::Process(child, drain) => {
@@ -644,12 +661,6 @@ enum Slot {
     Process(Child, std::thread::JoinHandle<Vec<u8>>),
 }
 
-impl Slot {
-    fn wants_bases(&self) -> bool {
-        matches!(self, Slot::Here(Ok(Collector::AlignmentSummary(_))))
-    }
-}
-
 /// The collectors of the programs this tool runs itself, built as their port builds them from
 /// the arguments `makeInstance` hands it.
 enum Collector {
@@ -659,14 +670,30 @@ enum Collector {
     QualityScoreDistribution(Box<QualityScoreDistribution>),
     MeanQualityByCycle(MeanQualityByCycle),
     BaseDistributionByCycle(CollectBaseDistributionByCycle),
+    GcBias(Box<GcBiasCollector>),
+    QualityYield(Box<QualityYieldMetricsCollector>),
 }
 
 impl Collector {
-    fn new(program: Program, levels: &[String], header: &SamHeader) -> Option<Collector> {
-        Some(match program {
-            Program::CollectAlignmentSummaryMetrics => Collector::AlignmentSummary(
-                LevelCollectors::new(&AlignmentSummaryOptions::default(), levels, header),
-            ),
+    /// The program's collector as its port builds it from the arguments `makeInstance` hands it,
+    /// or the failure it ends in before a record is read.
+    fn new(
+        program: Program,
+        levels: &[String],
+        header: &SamHeader,
+        contigs: &Result<Vec<htsjdk_bam::fasta::ReferenceSequence>, String>,
+    ) -> Result<Collector, String> {
+        Ok(match program {
+            Program::CollectAlignmentSummaryMetrics => {
+                if let Err(e) = contigs {
+                    return Err(format!("Error: {e:?}\n"));
+                }
+                Collector::AlignmentSummary(LevelCollectors::new(
+                    &AlignmentSummaryOptions::default(),
+                    levels,
+                    header,
+                ))
+            }
             // `makeInstance` hands it the levels, as it does AlignmentSummary, GcBias and RnaSeq.
             Program::CollectInsertSizeMetrics => Collector::InsertSize(
                 Distributors::new(levels, header, InsertSizeOptions::default()),
@@ -679,7 +706,24 @@ impl Collector {
             Program::CollectBaseDistributionByCycle => {
                 Collector::BaseDistributionByCycle(Default::default())
             }
-            _ => return None,
+            // `makeInstance`: the levels, a window of 100, neither bisulfite nor duplicates.
+            Program::CollectGcBiasMetrics => {
+                let contigs = contigs.as_ref().map_err(|e| format!("{e}\n"))?;
+                let bases: Vec<&[u8]> = contigs.iter().map(|c| c.bases.as_slice()).collect();
+                let options = GcBiasOptions {
+                    levels: levels.iter().filter_map(|l| GcLevel::parse(l)).collect(),
+                    window: 100,
+                    bisulfite: false,
+                    ignore_duplicates: false,
+                };
+                Collector::GcBias(Box::new(GcBiasCollector::new(&options, header, &bases)))
+            }
+            Program::CollectQualityYieldMetrics => Collector::QualityYield(Box::new(
+                QualityYieldMetricsCollector::new(QualityYieldOptions::default()),
+            )),
+            Program::RnaSeqMetrics | Program::CollectSequencingArtifactMetrics => {
+                unreachable!("run as its port's process")
+            }
         })
     }
 
@@ -701,13 +745,18 @@ impl Collector {
             Collector::QualityScoreDistribution(c) => c.accept(record),
             Collector::MeanQualityByCycle(c) => c.accept(record),
             Collector::BaseDistributionByCycle(c) => c.accept(record),
+            Collector::GcBias(c) => c
+                .accept(header, record, bases)
+                .map_err(|thrown| format!("Exception in thread \"main\" {thrown}\n"))?,
+            Collector::QualityYield(c) => c.accept(record),
         }
         Ok(())
     }
 
     /// Writes the program's metrics file under `headers`, or says what the program fails with.
-    fn write(self, output: &str, headers: &[String]) -> Result<(), String> {
+    fn write(self, outputs: &[String], headers: &[String]) -> Result<(), String> {
         let io = |e: std::io::Error| format!("Error: {e:?}\n");
+        let output = &outputs[0];
         let file = match self {
             Collector::AlignmentSummary(c) => c
                 .metrics_file(headers)
@@ -735,6 +784,20 @@ impl Collector {
                 for metric in c.finish() {
                     file.add_metric(&metric);
                 }
+                file
+            }
+            Collector::GcBias(c) => {
+                let (details, summary) = c.files(headers);
+                std::fs::write(output, details.write()).map_err(io)?;
+                return std::fs::write(&outputs[1], summary.write()).map_err(io);
+            }
+            Collector::QualityYield(mut c) => {
+                c.finish();
+                let mut file = MetricsFile::new();
+                for header in headers {
+                    file.add_header(header);
+                }
+                file.add_metric(c.metrics());
                 file
             }
         };

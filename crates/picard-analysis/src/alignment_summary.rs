@@ -74,10 +74,11 @@
 
 use std::collections::BTreeMap;
 
+use crate::base_class::{bases_equal, BaseClasses};
 use htsjdk_bam::alignment_block::alignment_blocks;
 use htsjdk_bam::cigar::Op;
 use htsjdk_bam::record::BamRecord;
-use htsjdk_bam::sequence::{bases_equal, is_no_call};
+use htsjdk_bam::sequence::is_no_call;
 use htsjdk_bam::tag::{Tag, TagValue};
 use htsjdk_metrics::file::{MetricBean, Value};
 use htsjdk_metrics::histogram::Histogram;
@@ -677,6 +678,7 @@ impl IndividualCollector {
         let ref_length = reference.map_or(i32::MAX as usize, |r| r.len());
         let mut mismatch_count = 0i64;
         let mut hq_mismatch_count = 0i64;
+        let classes = BaseClasses::get();
 
         for block in alignment_blocks(&rec.cigar, rec.alignment_start) {
             let read_index = (block.read_start - 1) as usize;
@@ -726,7 +728,7 @@ impl IndividualCollector {
                 }
                 let read_base_index = read_index + i;
                 let mut mismatch = reference
-                    .is_some_and(|r| !bases_equal(read_bases[read_base_index], r[ref_index + i]));
+                    .is_some_and(|r| !classes.equal(read_bases[read_base_index], r[ref_index + i]));
 
                 // Picard indexes the *reference* with the **read** index here. With a deletion
                 // in the CIGAR the two differ, so the bisulfite test compares a read base

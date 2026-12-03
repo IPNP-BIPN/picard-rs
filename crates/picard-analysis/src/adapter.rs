@@ -23,8 +23,8 @@
 
 use std::collections::BTreeSet;
 
+use crate::base_class::BaseClasses;
 use htsjdk_bam::record::BamRecord;
-use htsjdk_bam::sequence::bases_equal;
 
 /// `ADAPTER_MATCH_LENGTH`: the number of read bases checked.
 const ADAPTER_MATCH_LENGTH: usize = 16;
@@ -129,6 +129,7 @@ impl AdapterUtility {
         if read.len() < ADAPTER_MATCH_LENGTH {
             return false;
         }
+        let classes = BaseClasses::get();
         for adapter in &self.kmers {
             let mut errors = 0;
             for (i, &a) in adapter.iter().enumerate() {
@@ -137,7 +138,7 @@ impl AdapterUtility {
                 } else {
                     read[i]
                 };
-                if !bases_equal(base, a) {
+                if !classes.equal(base, a) {
                     errors += 1;
                     if errors > MAX_ADAPTER_ERRORS {
                         break;

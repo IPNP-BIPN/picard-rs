@@ -106,6 +106,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if shared && is_bcf(&indel_output) {
         return Err("a .bcf INDEL_OUTPUT indexed beside a .vcf.gz SNP_OUTPUT is not ported".into());
     }
+    // The type is the alleles': a text output copies each site as read.
+    if !is_bcf(&snp_output) && !is_bcf(&indel_output) {
+        vcf.raw_sites();
+    }
     let header = vcf.file.header.clone();
     let mut writer = |path: &str, index_dictionary| {
         VcfWriter::create(path, &header, index_dictionary, MissingFields::default())
