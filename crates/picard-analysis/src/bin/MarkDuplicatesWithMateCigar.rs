@@ -278,7 +278,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         assume_mate_cigar: true,
         ..options.clone()
     };
-    let mut queue: Queue<BamRecord> = Queue::new(base.clone());
+    let mut queue: Queue<BamRecord> = Queue::new(base.clone(), mate_options.minimum_distance);
     let mut tally = Tally::default();
     let mut out = Output::create(&output, &out_header, false)?;
     let mut emit =
@@ -323,7 +323,35 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 refuse(refusal);
             }
         };
-        queue.push(record, written, skip);
+        if let Err(close) = queue.push(record, written, skip) {
+            // As a refusal above: the whole-file read refused before the writer was opened.
+            drop(out);
+            let _ = std::fs::remove_file(&output);
+            // Both records are still held, and are printed whole.
+            let other = queue.payload(close.other);
+            // `getSAMString` ends the line.
+            let other_line = picard_analysis::view_sam::sam_string(&header, other) + "\n";
+            let spliced = other
+                .cigar
+                .elements
+                .iter()
+                .any(|e| e.op == htsjdk_bam::cigar::Op::N);
+            if !spliced {
+                let current =
+                    picard_analysis::view_sam::sam_string(&header, queue.payload(close.current))
+                        + "\n";
+                eprint!("record #1: {other_line}record #2: {current}");
+            }
+            eprintln!(
+                "Exception in thread \"main\" picard.PicardException: {}",
+                picard_analysis::mate_cigar_duplicates::too_close_message(
+                    &close,
+                    spliced,
+                    &other_line
+                )
+            );
+            std::process::exit(1);
+        }
         while let Some(done) = queue.pop() {
             emit(done, &mut out)?;
         }
