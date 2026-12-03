@@ -79,7 +79,7 @@ impl ContaminatorProbabilities {
                 let matching = if alternate { theta } else { 1.0 - theta };
                 let opposing = if alternate { 1.0 - theta } else { theta };
                 self.log_likelihoods[contaminant][main] +=
-                    (matching * (1.0 - error) + opposing * error).log10();
+                    jmath::math::log10(matching * (1.0 - error) + opposing * error);
             }
         }
     }
@@ -93,9 +93,10 @@ impl ContaminatorProbabilities {
         for contaminant in GENOTYPES {
             let mut total = 0.0;
             for main in GENOTYPES {
-                total += priors[main] * 10f64.powf(self.log_likelihoods[contaminant][main]);
+                total += priors[main]
+                    * jmath::strict_math::pow(10.0, self.log_likelihoods[contaminant][main]);
             }
-            out[contaminant] = total.log10();
+            out[contaminant] = jmath::math::log10(total);
         }
         out
     }

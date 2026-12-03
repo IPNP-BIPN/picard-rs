@@ -181,7 +181,7 @@ fn het_alt_depth_distribution(n_max: usize) -> Vec<Vec<f64>> {
     let mut table: Vec<Vec<f64>> = Vec::with_capacity(n_max);
     for n in 0..n_max {
         let mut row = Vec::with_capacity(n + 1);
-        row.push(0.5f64.powi(n as i32));
+        row.push(jmath::strict_math::pow(0.5, n as f64));
         for m in 1..n {
             let value = (n as f64 * 0.5 / m as f64) * table[n - 1][m - 1];
             row.push(value);
@@ -206,7 +206,7 @@ pub fn het_snp_sensitivity(
         .min(MAX_CONSIDERED_DEPTH_HET_SENS + 1);
     let mut sampler = RouletteWheel::new(quality_distribution)?;
     let mut quality_sums = sampler.sample_cumulative_sums(n_max, sample_size);
-    let log_10 = 2f64.log10();
+    let log_10 = jmath::math::log10(2.0);
     let thresholds: Vec<f64> = (0..n_max)
         .map(|n| 10.0 * (n as f64 * log_10 + log_odds_threshold))
         .collect();
@@ -226,7 +226,7 @@ pub fn het_snp_sensitivity(
 /// `Math.round` returns a `long` and the cast keeps its low 32 bits, so a probability of zero --
 /// a sensitivity of exactly one -- gives `Long.MAX_VALUE`, which is `-1` as an `int`.
 pub fn phred_from_error_probability(probability: f64) -> i32 {
-    java_round(-10.0 * probability.log10()) as i32
+    java_round(-10.0 * jmath::math::log10(probability)) as i32
 }
 
 /// `Math.round(double)`: `floor(x + 1/2)` computed exactly, NaN to zero, saturating.
@@ -420,7 +420,10 @@ impl JavaHistogram {
             .collect();
         let count: f64 = bins.iter().map(|(_, v)| v).sum();
         let mean = bins.iter().map(|(k, v)| k * v).sum::<f64>() / count;
-        let squares: f64 = bins.iter().map(|(k, v)| v * (k - mean).powi(2)).sum();
+        let squares: f64 = bins
+            .iter()
+            .map(|(k, v)| v * jmath::strict_math::pow(k - mean, 2.0))
+            .sum();
         JavaHistogram {
             values,
             sum: count,
