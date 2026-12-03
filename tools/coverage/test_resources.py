@@ -27,12 +27,14 @@ the harness does not replay is counted rather than missed.
 """
 
 import argparse
+import contextlib
 import hashlib
 import concurrent.futures
 import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -1541,14 +1543,26 @@ def side_answer(run, invocation, out_dir, entry):
     return result.returncode, answer
 
 
+@contextlib.contextmanager
+def scratch_dir(prefix):
+    """mkdtemp rather than TemporaryDirectory, as run_fuzz.py does: the container writes as root,
+    and TemporaryDirectory's cleanup raises PermissionError on those files even with
+    ignore_cleanup_errors (CI run 46708142006, after IntervalListToolsTest)."""
+    path = tempfile.mkdtemp(prefix=prefix)
+    try:
+        yield path
+    finally:
+        shutil.rmtree(path, ignore_errors=True)
+
+
 def replay_test(group, options, entries):
     """One test's invocations in the order it ran them, each side in one output directory of its
     own, so an invocation that reads what an earlier one wrote reads that side's file."""
     picard = Path(options.picard).resolve()
     results = []
-    # shortcut: the reference's files are root's on a Linux host, so they are left for the runner
-    # to discard rather than removed.
-    with tempfile.TemporaryDirectory(prefix="picard-test-resources-", ignore_cleanup_errors=True) as tmp:
+    # shortcut: the reference's files are root's on a Linux host, so whatever rmtree cannot remove
+    # is left for the runner to discard.
+    with scratch_dir("picard-test-resources-") as tmp:
         ours, theirs = Path(tmp) / "port", Path(tmp) / "reference"
         ours.mkdir()
         theirs.mkdir()
