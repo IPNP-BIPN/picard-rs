@@ -502,8 +502,9 @@ fn validate(tool: &str, args: &[String]) -> Option<Answer> {
             )
         } else {
             let missing = match set(name) {
-                // `starts_empty`: the value is null (a scalar) or empty (a collection) before parsing.
-                None => starts_empty,
+                // Barclay counts an unset required scalar missing even with a default (`ViewSam
+                // --INPUT x` refuses ALIGNMENT_STATUS); a collection only while it starts empty.
+                None => !collection || starts_empty,
                 Some((_, emptied)) => collection && *emptied,
             };
             if optional || !missing || !provided.is_empty() {
@@ -613,8 +614,9 @@ mod tests {
 
     #[test]
     fn a_required_argument_with_a_default_is_not_missing() {
-        // ViewSam's ALIGNMENT_STATUS and PF_STATUS are required but default to All: Picard runs.
-        assert!(validate("ViewSam", &words(&["INPUT=in.bam"])).is_none());
+        // ViewSam's ALIGNMENT_STATUS and PF_STATUS are required but default to All: Picard runs
+        // the legacy line, which `validate` (Barclay's check) is no longer asked of.
+        assert!(answer("ViewSam", &words(&["INPUT=in.bam"])).is_none());
         assert!(validate("ViewSam", &words(&["PF_STATUS=PF"])).is_some());
     }
 }
