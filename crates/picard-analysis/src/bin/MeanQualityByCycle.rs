@@ -107,7 +107,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         &input,
         &header,
         records,
-        flag("ASSUME_SORTED="),
+        // SinglePassSamProgram defaults ASSUME_SORTED to true.
+        arg(&args, "ASSUME_SORTED=").is_none_or(|v| picard_analysis::args::is_true(&v)),
         with_reference,
         stop_after,
         |record| collector.accept(record),

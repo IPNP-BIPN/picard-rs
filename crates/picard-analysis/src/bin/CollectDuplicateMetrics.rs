@@ -31,7 +31,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let metrics_file = arg(&args, "METRICS_FILE=").ok_or("METRICS_FILE= is required")?;
     let assume_sorted = arg(&args, "ASSUME_SORTED=")
         .map(|v| picard_analysis::args::is_true(&v))
-        .unwrap_or(false);
+        .unwrap_or(true);
 
     if let Some(stringency) = arg(&args, "VALIDATION_STRINGENCY=") {
         if !matches!(stringency.as_str(), "STRICT" | "LENIENT" | "SILENT") {
