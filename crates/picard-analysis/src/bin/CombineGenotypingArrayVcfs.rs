@@ -241,6 +241,7 @@ fn main() {
                     variant: vc,
                     lazy_genotypes: None,
                     fully_decoded: false,
+                    raw_sites: None,
                 };
                 if let Err(e) = writer.add(&record) {
                     failure = Some(written(e));

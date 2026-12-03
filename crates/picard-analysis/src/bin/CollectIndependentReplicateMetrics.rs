@@ -30,6 +30,7 @@ use picard_analysis::collect_independent_replicate_metrics::{
 };
 use picard_analysis::duplicate_set::duplicate_sets;
 use picard_analysis::mark_duplicates::{base_quality_score, Options, Record as SetRecord, Span};
+use picard_analysis::metrics_cli::string_tag;
 use picard_analysis::metrics_cli::{absolute, fail, open_input, thrown, Args};
 
 const TOOL: &str = "CollectIndependentReplicateMetrics";
@@ -376,17 +377,6 @@ impl Vcf {
     }
 }
 
-fn string_tag(record: &BamRecord, name: &str) -> Option<String> {
-    let bytes = name.as_bytes();
-    if bytes.len() != 2 {
-        return None;
-    }
-    match record.tags.find(Tag::new(&[bytes[0], bytes[1]])).as_deref() {
-        Some(TagValue::Str(value)) => Some(value.clone()),
-        _ => None,
-    }
-}
-
 /// `SAMRecord.getReadPositionAtReferencePosition(pos)`: one-based, or 0 off the aligned bases.
 fn read_position_at(record: &BamRecord, position: i32) -> i32 {
     for block in alignment_blocks(&record.cigar, record.alignment_start) {
@@ -648,6 +638,10 @@ fn main() {
         }
     }
     let sets = duplicate_sets(&set_records, &Options::default());
+    // `ProgressLogger.record` on the first set takes the count modulo the interval.
+    if args.int("PROGRESS_STEP_INTERVAL", 100_000) == 0 && !sets.is_empty() {
+        thrown("java.lang.ArithmeticException: / by zero");
+    }
 
     let mut confusion: BTreeMap<(String, String), f64> = BTreeMap::new();
     let mut confusion_distance: BTreeMap<(String, String), f64> = BTreeMap::new();

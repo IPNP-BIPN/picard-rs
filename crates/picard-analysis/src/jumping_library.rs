@@ -348,7 +348,7 @@ pub fn estimate_library_size(read_pairs: i64, unique_read_pairs: i64) -> Option<
     if read_pairs <= 0 || duplicates <= 0 {
         return None;
     }
-    let f = |x: f64, c: f64, n: f64| c / x - 1.0 + (-n / x).exp();
+    let f = |x: f64, c: f64, n: f64| c / x - 1.0 + jmath::strict_math::exp(-n / x);
     let c = unique_read_pairs as f64;
     let n = read_pairs as f64;
     if unique_read_pairs >= read_pairs || f(c, c, n) < 0.0 {

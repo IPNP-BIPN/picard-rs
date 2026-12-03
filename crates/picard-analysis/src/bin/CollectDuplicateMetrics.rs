@@ -27,15 +27,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     picard_analysis::argument_check::check("CollectDuplicateMetrics");
     picard_analysis::output::install();
     let args: Vec<String> = picard_analysis::args::process().into_iter().collect();
-    let input = arg(&args, "INPUT=")
-        .or_else(|| arg(&args, "I="))
-        .ok_or("INPUT= is required")?;
-    let metrics_file = arg(&args, "METRICS_FILE=")
-        .or_else(|| arg(&args, "M="))
-        .ok_or("METRICS_FILE= is required")?;
+    let input = arg(&args, "INPUT=").ok_or("INPUT= is required")?;
+    let metrics_file = arg(&args, "METRICS_FILE=").ok_or("METRICS_FILE= is required")?;
     let assume_sorted = arg(&args, "ASSUME_SORTED=")
         .map(|v| picard_analysis::args::is_true(&v))
-        .unwrap_or(false);
+        .unwrap_or(true);
 
     if let Some(stringency) = arg(&args, "VALIDATION_STRINGENCY=") {
         if !matches!(stringency.as_str(), "STRICT" | "LENIENT" | "SILENT") {
@@ -46,6 +42,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (header, records) = picard_analysis::bam_stream::Input::open(&input)?
         .keeping_tags(&[])
         .into_parts();
+    picard_analysis::metrics_cli::check_reference_dictionary(
+        &input,
+        &header,
+        arg(&args, "REFERENCE_SEQUENCE=").as_deref(),
+    );
 
     // `makeItSo` stops once `STOP_AFTER` records have been handed over, and asks the reference
     // walker for each one first, so the first `STOP_AFTER` records are the whole run.

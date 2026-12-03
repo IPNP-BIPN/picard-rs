@@ -159,7 +159,7 @@ pub struct Merger {
     start: i64,
     names: Vec<String>,
     /// `names` as a set: a long run of sites would make `contains` quadratic.
-    seen: std::collections::HashSet<String>,
+    seen: foldhash::HashSet<String>,
 }
 
 impl Merger {
@@ -171,7 +171,7 @@ impl Merger {
             building: None,
             start: 0,
             names: Vec::new(),
-            seen: std::collections::HashSet::new(),
+            seen: foldhash::HashSet::default(),
         }
     }
 
@@ -179,33 +179,45 @@ impl Merger {
         if site.filtered && !self.include_filtered {
             return None;
         }
-        let name = if site.id == "." {
+        // An unnamed site takes its number now; its name is spelled only where it is read.
+        let unnamed = (site.id == ".").then(|| {
             self.unnamed += 1;
-            format!("interval-{}", self.unnamed)
-        } else {
-            site.id
-        };
-        let next = Interval {
+            self.unnamed
+        });
+        let mut next = Interval {
             contig: site.contig,
             start: site.start,
             end: site.end,
-            name,
+            name: site.id,
+        };
+        let spell = |next: &mut Interval| {
+            if let Some(number) = unnamed {
+                next.name = format!("interval-{number}");
+            }
         };
         if let Some(building) = &mut self.building {
             if within_distance(building, &next, 0) || within_distance(building, &next, 1) {
                 building.end = building.end.max(next.end);
                 self.start = self.start.min(next.start);
-                if self.concatenate_names && self.seen.insert(next.name.clone()) {
+                if !self.concatenate_names {
+                    return None;
+                }
+                spell(&mut next);
+                if self.seen.insert(next.name.clone()) {
                     self.names.push(next.name);
                 }
                 return None;
             }
         }
+        spell(&mut next);
         let done = self.take();
         self.start = next.start;
-        self.names = vec![next.name.clone()];
-        self.seen.clear();
-        self.seen.insert(next.name.clone());
+        // The names are only read to concatenate them.
+        if self.concatenate_names {
+            self.names = vec![next.name.clone()];
+            self.seen.clear();
+            self.seen.insert(next.name.clone());
+        }
         self.building = Some(next);
         done
     }
@@ -232,12 +244,33 @@ pub fn render_header(dictionary: &[crate::vcf_io::Sequence]) -> String {
 
 /// One interval line as [`render`] writes it.
 pub fn push_interval(out: &mut String, interval: &Interval) {
-    use std::fmt::Write;
-    let _ = writeln!(
-        out,
-        "{}\t{}\t{}\t+\t{}",
-        interval.contig, interval.start, interval.end, interval.name
-    );
+    out.push_str(&interval.contig);
+    out.push('\t');
+    push_decimal(out, interval.start);
+    out.push('\t');
+    push_decimal(out, interval.end);
+    out.push_str("\t+\t");
+    out.push_str(&interval.name);
+    out.push('\n');
+}
+
+/// `value` in decimal, as `Display` writes it, without the formatter's per-call setup.
+fn push_decimal(out: &mut String, value: i64) {
+    let mut digits = [0u8; 20];
+    let mut at = digits.len();
+    let mut rest = value.unsigned_abs();
+    loop {
+        at -= 1;
+        digits[at] = b'0' + (rest % 10) as u8;
+        rest /= 10;
+        if rest == 0 {
+            break;
+        }
+    }
+    if value < 0 {
+        out.push('-');
+    }
+    out.push_str(std::str::from_utf8(&digits[at..]).expect("ASCII digits"));
 }
 
 /// The header is `@HD VN:1.6` alone, with no sort order, and one `@SQ` per contig carrying the
@@ -263,6 +296,15 @@ pub fn render(dictionary: &[crate::vcf_io::Sequence], intervals: &[Interval]) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_decimal_is_written_as_display_writes_it() {
+        for value in [0, 7, -7, 10, 999_999, 1 << 40, i64::MAX, i64::MIN] {
+            let mut out = String::new();
+            push_decimal(&mut out, value);
+            assert_eq!(out, value.to_string());
+        }
+    }
 
     fn site(contig: &str, start: i64, end: i64, id: &str, filtered: bool) -> Site {
         Site {

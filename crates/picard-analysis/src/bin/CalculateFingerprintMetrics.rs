@@ -70,25 +70,28 @@ fn round(values: &[f64]) -> Vec<i64> {
 /// `randomizeFingerprint`: each block's log-likelihoods permuted, as genotype likelihoods.
 fn randomized(fp: &Fingerprint, rng: &mut MersenneTwister) -> Fingerprint {
     let mut out = Fingerprint::new(None, None, None);
-    for (key, hp) in &fp.blocks {
-        let ll = hp.log_likelihoods();
-        let permutation = next_permutation(rng, 3);
-        let mut permuted = [0.0; 3];
-        for (i, source) in permutation.iter().enumerate() {
-            permuted[i] = ll[*source];
-        }
-        out.blocks.insert(
-            key.clone(),
-            Probs {
+    // In key order, so the map is built in one pass rather than by insertion.
+    out.blocks = fp
+        .blocks
+        .iter()
+        .map(|(key, hp)| {
+            let ll = hp.log_likelihoods();
+            let permutation = next_permutation(rng, 3);
+            let mut permuted = [0.0; 3];
+            for (i, source) in permutation.iter().enumerate() {
+                permuted[i] = ll[*source];
+            }
+            let probs = Probs {
                 block: hp.block,
                 priors: hp.priors,
                 first: hp.first.clone(),
                 evidence: Evidence::GenotypeLikelihoods {
                     ll: normalized_log_likelihoods(permuted),
                 },
-            },
-        );
-    }
+            };
+            (key.clone(), probs)
+        })
+        .collect();
     out
 }
 
@@ -125,14 +128,17 @@ fn metrics(map: &HaplotypeMap, fp: &Fingerprint) -> Row {
     // `MathUtils.RunningStat`: Knuth's running mean, not a sum divided.
     let mut mean = 0.0;
     for n in 1..=100 {
-        let lod = calculate_match_results(map, fp, &randomized(fp, &mut rng), 0.0, true, true).lod;
+        // Only the LOD is read, and it takes neither the locus results nor the tumor terms, which
+        // are pure; Picard computes them (`true, true`) and drops them.
+        let lod =
+            calculate_match_results(map, fp, &randomized(fp, &mut rng), 0.0, false, false).lod;
         mean = if n == 1 {
             lod
         } else {
             mean + (lod - mean) / f64::from(n)
         };
     }
-    let self_check = calculate_match_results(map, fp, fp, 0.0, true, true).lod;
+    let self_check = calculate_match_results(map, fp, fp, 0.0, false, false).lod;
     let text = |v: &Option<String>| v.clone().map_or(Value::Null, Value::Str);
     Row(vec![
         text(&fp.sample),
@@ -154,13 +160,13 @@ fn metrics(map: &HaplotypeMap, fp: &Fingerprint) -> Row {
         Value::Double(expected[2]),
         Value::Double(expected[1]),
         Value::Double(chi),
-        Value::Double(chi.log10()),
+        Value::Double(jmath::math::log10(chi)),
         Value::Double(kl_divergence(&counts, &expected)),
         Value::Double(het_chi),
-        Value::Double(het_chi.log10()),
+        Value::Double(jmath::math::log10(het_chi)),
         Value::Double(kl_divergence(&hom_vs_het_counts, &hom_vs_het_expect)),
         Value::Double(hom_chi),
-        Value::Double(hom_chi.log10()),
+        Value::Double(jmath::math::log10(hom_chi)),
         Value::Double(kl_divergence(&hom_counts, &hom_expect)),
         Value::Double(self_check),
         Value::Double(self_check - mean),

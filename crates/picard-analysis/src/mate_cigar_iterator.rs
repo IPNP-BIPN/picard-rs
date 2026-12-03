@@ -328,7 +328,8 @@ pub struct Queue<T> {
 }
 
 impl<T> Queue<T> {
-    pub fn new(options: Options) -> Self {
+    /// `minimum_distance` is `MINIMUM_DISTANCE`; `-1` takes it from the first mapped read.
+    pub fn new(options: Options, minimum_distance: i32) -> Self {
         Queue {
             options,
             base: 0,
@@ -338,7 +339,7 @@ impl<T> Queue<T> {
             other_end: SortedEnds::new(),
             location_sets: BTreeMap::new(),
             next_set: 0,
-            minimum_distance: -1,
+            minimum_distance,
             reference_index: -1,
             histograms: Default::default(),
             optical_by_library: Vec::new(),
@@ -361,6 +362,12 @@ impl<T> Queue<T> {
         &self.pending[index - self.base].record
     }
 
+    /// What was pushed with the record at `index` in the file, while the queue still holds it:
+    /// both records a [`TooClose`] names are held when [`Self::push`] returns it.
+    pub fn payload(&self, index: usize) -> &T {
+        &self.pending[index - self.base].payload
+    }
+
     fn library_id(&mut self, name: &str) -> i32 {
         match self.libraries.iter().position(|known| known == name) {
             Some(at) => at as i32,
@@ -373,7 +380,8 @@ impl<T> Queue<T> {
 
     /// The next record of the file. `skip` is the caller's decision to leave it out (a pair with
     /// no `MC` under `SKIP_PAIRS_WITH_NO_MATE_CIGAR`): it comes back unmarked and takes no part.
-    pub fn push(&mut self, record: Record, payload: T, skip: bool) {
+    /// The error is `checkForMinimumDistanceFailure`'s throw, after which nothing more is pushed.
+    pub fn push(&mut self, record: Record, payload: T, skip: bool) -> Result<(), TooClose> {
         let index = self.base + self.pending.len();
         // Not considered for duplicate marking at all; the queue never sees them.
         if skip || record.unmapped() {
@@ -384,7 +392,7 @@ impl<T> Queue<T> {
                 optical: false,
                 position: None,
             });
-            return;
+            return Ok(());
         }
 
         // "If not already set, this sets the minimum distance to twice the read length, or 100,
@@ -405,6 +413,21 @@ impl<T> Queue<T> {
             position: queued.then(|| position(&current)),
         });
 
+        // `checkForMinimumDistanceFailure`, before the window moves on.
+        if let Some(head) = self.non_duplicate.first() {
+            let past = head.read1_coordinate - current.read1_coordinate;
+            if head.read1_reference_index == current.read1_reference_index
+                && self.minimum_distance <= past
+            {
+                return Err(TooClose {
+                    other: head.index,
+                    current: index,
+                    minimum: self.minimum_distance,
+                    required: past - 1,
+                });
+            }
+        }
+
         // Drain everything the window has left behind, which is what makes those ends
         // non-duplicates.
         self.drain(Some(&current));
@@ -412,6 +435,7 @@ impl<T> Queue<T> {
         if queued {
             self.add(current);
         }
+        Ok(())
     }
 
     /// End of file: everything still in the queue leaves it.
@@ -655,20 +679,39 @@ impl<T> Queue<T> {
     }
 }
 
+/// `checkForMinimumDistanceFailure`'s throw: the queue's head lies `minimum` or more past the end
+/// just built, so the window may already have let a duplicate of it go. `required` is the distance
+/// the message asks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TooClose {
+    /// The record of the queue's head, which the message prints.
+    pub other: usize,
+    /// The record whose end was just built.
+    pub current: usize,
+    pub minimum: i32,
+    pub required: i32,
+}
+
 /// The whole of `MarkDuplicatesWithMateCigar`'s marking, over a coordinate-sorted file in memory.
 ///
 /// `skipped` are the records the caller has already decided to leave out (a pair with no `MC`
 /// under `SKIP_PAIRS_WITH_NO_MATE_CIGAR`): they reach the output unmarked and take no part.
-pub fn mark_with_queue(records: &[Record], options: &Options, skipped: &[usize]) -> Decisions {
+/// `minimum_distance` is `MINIMUM_DISTANCE`; `-1` takes it from the first mapped read.
+pub fn mark_with_queue(
+    records: &[Record],
+    options: &Options,
+    skipped: &[usize],
+    minimum_distance: i32,
+) -> Result<Decisions, TooClose> {
     let mut skip = vec![false; records.len()];
     for &index in skipped {
         if let Some(slot) = skip.get_mut(index) {
             *slot = true;
         }
     }
-    let mut queue = Queue::new(options.clone());
+    let mut queue = Queue::new(options.clone(), minimum_distance);
     for (record, skip) in records.iter().zip(skip) {
-        queue.push(record.clone(), (), skip);
+        queue.push(record.clone(), (), skip)?;
     }
     queue.finish();
     let (mut duplicate, mut optical) = (Vec::new(), Vec::new());
@@ -678,14 +721,14 @@ pub fn mark_with_queue(records: &[Record], options: &Options, skipped: &[usize])
     }
     assert_eq!(duplicate.len(), records.len(), "every record handed back");
     let ((all_sets, optical_sets, non_optical_sets), optical_pairs) = queue.tracking();
-    Decisions {
+    Ok(Decisions {
         duplicate,
         optical,
         all_sets,
         optical_sets,
         non_optical_sets,
         optical_pairs,
-    }
+    })
 }
 
 /// `new ReadEndsForMateCigar(...)`.
@@ -933,14 +976,16 @@ pub(crate) mod tests {
     fn records_leave_the_window_with_the_flags_the_whole_file_gives_them() {
         let records = piled_up_file(6_000);
         let options = Options::default();
-        let whole = mark_with_queue(&records, &options, &[]);
+        let whole = mark_with_queue(&records, &options, &[], -1).expect("a wide enough window");
         assert!(whole.duplicate.iter().filter(|d| **d).count() > records.len() / 4);
         assert!(whole.optical.iter().any(|o| *o));
 
-        let mut queue = Queue::new(options.clone());
+        let mut queue = Queue::new(options.clone(), -1);
         let (mut duplicate, mut optical, mut most) = (Vec::new(), Vec::new(), 0);
         for record in &records {
-            queue.push(record.clone(), (), false);
+            queue
+                .push(record.clone(), (), false)
+                .expect("a wide enough window");
             most = most.max(queue.held());
             while let Some(done) = queue.pop() {
                 duplicate.push(done.duplicate);
@@ -964,5 +1009,48 @@ pub(crate) mod tests {
         assert_eq!(optical_sets, whole.optical_sets);
         assert_eq!(non_optical, whole.non_optical_sets);
         assert_eq!(pairs, whole.optical_pairs);
+    }
+
+    fn fragment(start: i32, reverse: bool) -> Record {
+        Record {
+            name: format!("r{start}"),
+            flags: if reverse { 0x10 } else { 0 },
+            reference_index: 0,
+            alignment_start: start,
+            span: crate::mark_duplicates::Span {
+                reference_length: 50,
+                leading_clip: 0,
+                trailing_clip: 0,
+            },
+            read_length: 50,
+            base_quality_score: 0,
+            mate_reference_index: -1,
+            library: std::sync::Arc::from("lib"),
+            read_group: 0,
+            read_group_id: None,
+            barcode: None,
+            existing_dt: None,
+            mate_span: None,
+            mate_alignment_start: 0,
+        }
+    }
+
+    /// `checkForMinimumDistanceFailure`: a reverse read's 5' end (71) lies past the forward read
+    /// after it (48) by at least MINIMUM_DISTANCE=1, so the window may have missed a duplicate.
+    /// The default window, twice the read length or 100, holds both.
+    #[test]
+    fn a_window_narrower_than_the_clipping_is_refused() {
+        let records = [fragment(22, true), fragment(48, false)];
+        let refused = mark_with_queue(&records, &Options::default(), &[], 1).err();
+        assert_eq!(
+            refused,
+            Some(TooClose {
+                other: 0,
+                current: 1,
+                minimum: 1,
+                required: 22
+            })
+        );
+        assert!(mark_with_queue(&records, &Options::default(), &[], -1).is_ok());
     }
 }

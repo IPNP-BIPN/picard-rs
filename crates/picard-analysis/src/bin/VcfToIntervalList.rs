@@ -19,14 +19,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     picard_analysis::argument_check::check("VcfToIntervalList");
     picard_analysis::output::install();
     let args: Vec<String> = picard_analysis::args::process().into_iter().collect();
-    let input = arg(&args, "INPUT=")
-        .or_else(|| arg(&args, "I="))
-        .ok_or("INPUT= is required")?;
-    let output = arg(&args, "OUTPUT=")
-        .or_else(|| arg(&args, "O="))
-        .ok_or("OUTPUT= is required")?;
+    let input = arg(&args, "INPUT=").ok_or("INPUT= is required")?;
+    let output = arg(&args, "OUTPUT=").ok_or("OUTPUT= is required")?;
     let include_filtered = arg(&args, "INCLUDE_FILTERED=")
-        .or_else(|| arg(&args, "IF="))
         .map(|value| picard_analysis::args::is_true(&value))
         .unwrap_or(false);
     let concatenate_ids = match arg(&args, "VARIANT_ID_METHOD=").as_deref() {
@@ -72,9 +67,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let mut out = render_header(&dictionary);
     let mut merger = Merger::new(include_filtered, concatenate_ids);
+    // CHROM, POS, ID, FILTER and END are all a raw site needs: END is its stop.
+    vcf.raw_positions();
     while let Some(record) = vcf.try_next() {
         let record = record.unwrap_or_else(|exception| fail(&exception));
-        let variant = &record.variant;
+        let mut variant = record.variant;
         // `getCommonInfo().getAttributeAsInt(END, getEnd())`.
         let end = variant
             .attributes
@@ -83,12 +80,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .and_then(|(_, value)| value.format())
             .and_then(|text| text.parse().ok())
             .unwrap_or(variant.stop);
+        let filtered = variant.is_filtered();
         let site = Site {
-            contig: variant.contig.clone(),
+            contig: std::mem::take(&mut variant.contig),
             start: variant.start,
             end,
-            id: variant.id.clone(),
-            filtered: variant.is_filtered(),
+            id: std::mem::take(&mut variant.id),
+            filtered,
         };
         if let Some(interval) = merger.push(site) {
             push_interval(&mut out, &interval);

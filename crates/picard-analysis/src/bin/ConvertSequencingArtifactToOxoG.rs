@@ -269,15 +269,15 @@ fn main() {
                 alt_nonoxo_bases: con_alt,
                 alt_oxo_bases: pro_alt,
                 oxidation_error_rate,
-                oxidation_q: -10.0 * oxidation_error_rate.log10(),
+                oxidation_q: -10.0 * jmath::math::log10(oxidation_error_rate),
                 c_ref_ref_bases: c_ref_ref,
                 g_ref_ref_bases: g_ref_ref,
                 c_ref_alt_bases: c_ref_alt,
                 g_ref_alt_bases: g_ref_alt,
                 c_ref_oxo_error_rate,
                 g_ref_oxo_error_rate,
-                c_ref_oxo_q: -10.0 * c_ref_oxo_error_rate.log10(),
-                g_ref_oxo_q: -10.0 * g_ref_oxo_error_rate.log10(),
+                c_ref_oxo_q: -10.0 * jmath::math::log10(c_ref_oxo_error_rate),
+                g_ref_oxo_q: -10.0 * jmath::math::log10(g_ref_oxo_error_rate),
             }));
         }
     }

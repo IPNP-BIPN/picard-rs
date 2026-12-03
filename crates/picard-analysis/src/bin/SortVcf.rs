@@ -29,13 +29,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     picard_analysis::output::install();
     let args: Vec<String> = picard_analysis::args::process().into_iter().collect();
     let inputs = picard_analysis::args::inputs(&args)?;
-    let output = arg(&args, "OUTPUT=")
-        .or_else(|| arg(&args, "O="))
-        .ok_or("OUTPUT= is required")?;
+    let output = arg(&args, "OUTPUT=").ok_or("OUTPUT= is required")?;
     // Barclay reads the value `null` as no value, which is this argument's default.
-    let sequence_dictionary = arg(&args, "SEQUENCE_DICTIONARY=")
-        .or_else(|| arg(&args, "SD="))
-        .filter(|value| value != "null");
+    let sequence_dictionary = arg(&args, "SEQUENCE_DICTIONARY=").filter(|value| value != "null");
     let create_index = arg(&args, "CREATE_INDEX=")
         .map(|value| picard_analysis::args::is_true(&value))
         .unwrap_or(true);
@@ -151,7 +147,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut spool = LineSpool::new(true, max_records_in_ram, tmp_dir);
     let mut whole: Vec<Option<Kept>> = Vec::new();
     let (mut count, mut unknown_contig) = (0usize, false);
+    // Into a text output, a site no column of which changes is read and written raw.
+    let raw = !is_bcf(&output);
     for (input, vcf) in files.iter_mut().enumerate() {
+        if raw {
+            vcf.raw_sites();
+        }
         while let Some(record) = vcf.try_next() {
             let record = record.unwrap_or_else(|exception| die(&exception));
             let variant = &record.variant;
@@ -182,6 +183,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let mut writer = VcfWriter::create(&output, &header, index_dictionary, Default::default())
         .or_else(thrown)?;
+    // Each input's INFO types, built once rather than for every record decoded again.
+    let headers: Vec<_> = files.iter().map(|f| f.file.header.clone()).collect();
+    let info_types: Vec<_> = headers
+        .iter()
+        .map(htsjdk_vcf::record_parse::InfoTypes::new)
+        .collect();
+    let raw_types: Vec<_> = headers
+        .iter()
+        .map(picard_analysis::vcf_io::RawTypes::new)
+        .collect();
     for held in spool.into_lines()? {
         let held = held?;
         let input = u32::from_le_bytes(held[..4].try_into().expect("four bytes")) as usize;
@@ -191,7 +202,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let at = usize::from_le_bytes(held[4..].try_into().expect("an index"));
             whole[at].take().expect("each held once")
         };
-        writer.add(&files[input].restore(kept)).or_else(thrown)?;
+        // shortcut: raw only for an input without samples, whose line has no genotype block to
+        // keep lazy; one with samples is decoded again, as the reader's own raw path would.
+        let raw_line = match &kept {
+            Kept::Line(line) if raw && headers[input].samples.is_empty() => {
+                std::str::from_utf8(line).ok().and_then(|text| {
+                    picard_analysis::vcf_io::raw_record(text, &headers[input], &raw_types[input])
+                })
+            }
+            _ => None,
+        };
+        let record = raw_line.unwrap_or_else(|| files[input].restore(kept, &info_types[input]));
+        writer.add(&record).or_else(thrown)?;
     }
     writer.finish().or_else(thrown)?;
     Ok(())

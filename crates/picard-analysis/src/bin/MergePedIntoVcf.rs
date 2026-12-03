@@ -396,6 +396,7 @@ fn run(args: &Args, output: &str) -> Result<(), String> {
             variant: merged,
             lazy_genotypes: None,
             fully_decoded: false,
+            raw_sites: None,
         };
         if let Err(e) = writer.add(&record).or_else(write_thrown) {
             return refuse(&mut vcf, format!("{e}"));

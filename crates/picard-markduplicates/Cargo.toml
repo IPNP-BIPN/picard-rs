@@ -11,6 +11,8 @@ description = "MarkDuplicates' duplicate decisions and metrics, without the rest
 [dependencies]
 htsjdk-bam.workspace = true
 htsjdk-metrics.workspace = true
+# Math.exp in the library-size estimate, as fdlibm computes it on every target.
+jmath.workspace = true
 foldhash = "0.2"
 hashbrown = { version = "0.17.1", default-features = false }
 regex = "1"
