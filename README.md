@@ -6,6 +6,11 @@ arguments on the same files and get the same output files, without Java.
 
 > **This is not the official Picard.** It is an independent reimplementation, not affiliated
 > with or endorsed by the Broad Institute.
+>
+> **Experimental.** Not for production or clinical use: for that, use the official
+> [Picard](https://github.com/broadinstitute/picard). Matching Picard's output on this project's
+> conformance suites is not validation on real data. Please report problems with this port here, not
+> to the Picard maintainers, who did not write it and cannot support it.
 
 [![CI](https://github.com/IPNP-BIPN/picard-rs/actions/workflows/ci.yml/badge.svg)](https://github.com/IPNP-BIPN/picard-rs/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/IPNP-BIPN/picard-rs)](https://github.com/IPNP-BIPN/picard-rs/releases)
