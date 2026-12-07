@@ -411,6 +411,12 @@ jobs:
         # clones.
         run: python3 tools/audit/provenance.py crates
 
+      - name: Every file ported from Apache-2.0 code keeps its notice
+        # Apache 2.0 section 4: a derivative keeps the original copyright notice in each file
+        # and says it was changed. Covers htsjdk's CRAM classes (EMBL-EBI), Murmur3 (Guava),
+        # Commons Math, Hipparchus and Commons JEXL.
+        run: python3 tools/audit/apache_headers.py
+
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace --release
