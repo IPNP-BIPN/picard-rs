@@ -61,6 +61,10 @@ def oracle_jobs(manifest):
     out.append(
         f"""  oracle-image:
     name: Build the pinned oracle image
+    # Skipped, with every job that needs the image, when a pull request changes prose only (the
+    # `changes` job in ci.template.yml).
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -236,6 +240,9 @@ def coverage_job(manifest):
 
     return f"""  coverage:
     name: "Argument coverage: the covering array against both sides"
+    # Over an hour: nightly, on a dispatch, or with the `full-ci` label (the `changes` job).
+    needs: changes
+    if: needs.changes.outputs.full == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

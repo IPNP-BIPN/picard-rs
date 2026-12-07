@@ -4,14 +4,83 @@ on:
   push:
     branches: [main]
   pull_request:
+    # `labeled`, so that adding `full-ci` starts the full run (see the `changes` job).
+    types: [opened, synchronize, reopened, labeled]
   workflow_dispatch:
+  schedule:
+    - cron: "41 2 * * *"
 
 # A new push to a PR cancels its older run. On main a running run finishes, and only the newest queued one waits.
+# The event is in the group so that a push to main does not displace the nightly full run.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  changes:
+    name: What this run has to check
+    # The free plan runs 20 jobs at a time for the whole organisation, and a full run is about a
+    # hundred jobs and twelve runner-hours. So a pull request runs the jobs its files can affect,
+    # and the long ones (the covering arrays, the fuzzer, Picard's own tests replayed) run nightly on
+    # main, on a dispatch, or on a pull request labelled `full-ci`. `CI complete` is required by
+    # main's ruleset, which is why this is an `if` per job and not a `paths:` on the workflow: a
+    # workflow filtered out reports no check at all, and the pull request could never merge.
+    runs-on: ubuntu-latest
+    outputs:
+      code: ${{ steps.diff.outputs.code }}
+      packages: ${{ steps.diff.outputs.packages }}
+      full: ${{ github.event_name != 'pull_request' && github.event_name != 'push' || contains(github.event.pull_request.labels.*.name, 'full-ci') }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # A pull request checks out its merge commit, whose first parent is the base it merges
+          # into, so HEAD^1..HEAD is exactly what the pull request changes today.
+          fetch-depth: 2
+
+      - id: diff
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          python3 - <<'PY'
+          import os, subprocess, tomllib
+          from pathlib import Path
+
+          out = open(os.environ["GITHUB_OUTPUT"], "a")
+          if os.environ["EVENT"] != "pull_request":
+              # main, a dispatch and the nightly check everything.
+              out.write("code=true\npackages=--workspace\n")
+              raise SystemExit
+          files = subprocess.run(["git", "diff", "--name-only", "HEAD^1", "HEAD"],
+                                 capture_output=True, text=True, check=True).stdout.split()
+          prose = lambda f: f.endswith(".md") or f.startswith("docs/") or f.startswith("LICENSE")
+          code = [f for f in files if not prose(f)]
+          # Each crate, and the workspace crates that depend on it: a change to the engine is
+          # tested through the tools built on it.
+          deps = {}
+          for manifest in Path("crates").glob("*/Cargo.toml"):
+              toml = tomllib.loads(manifest.read_text())
+              names = set()
+              for table in ("dependencies", "dev-dependencies", "build-dependencies"):
+                  names |= set(toml.get(table, {}))
+              deps[manifest.parent.name] = (toml["package"]["name"], names)
+          touched = {f.split("/")[1] for f in code if f.startswith("crates/")}
+          if not code:
+              packages = ""
+          elif any(not f.startswith("crates/") for f in code) or not touched <= set(deps):
+              # Cargo.toml, Cargo.lock, tools/, .github/: anything outside one crate can reach all.
+              packages = "--workspace"
+          else:
+              names = {deps[d][0] for d in touched}
+              grown = True
+              while grown:
+                  more = {n for n, d in deps.values() if d & names} - names
+                  names |= more
+                  grown = bool(more)
+              packages = " ".join(f"-p {n}" for n in sorted(names))
+          print(f"{len(files)} files, {len(code)} outside prose; cargo test {packages or '(none)'}")
+          out.write(f"code={'true' if code else 'false'}\npackages={packages}\n")
+          PY
+
   guard:
     name: Repository invariants
     runs-on: ubuntu-latest
@@ -91,6 +160,8 @@ jobs:
 
   determinism:
     name: "Determinism: same input, different environment"
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -145,6 +216,8 @@ jobs:
 
   deflater:
     name: "COMPRESSION_LEVEL and USE_JDK_DEFLATER: the BAM Picard writes"
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -248,7 +321,8 @@ jobs:
     # against the port. The number goes to tools/fuzz/measured.json, frozen from these jobs'
     # artefacts (`run_fuzz.py --merge`) like every other measurement; a divergence is evidence for
     # a finding, not a red build, so a shard fails only when it cannot fuzz anything at all.
-    needs: oracle-image
+    needs: [changes, oracle-image]
+    if: needs.changes.outputs.full == 'true'
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -309,7 +383,8 @@ jobs:
     # tools/coverage/test_resources/picard.json), runs against the pinned oracle and the port on
     # the tests' own testdata/. A divergence is a finding, not a red build; measured.json is frozen
     # from the merge job's artefact, never from a local run.
-    needs: oracle-image
+    needs: [changes, oracle-image]
+    if: needs.changes.outputs.full == 'true'
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -382,6 +457,9 @@ jobs:
 
   coverage:
     name: "Argument coverage: the covering array against both sides"
+    # Over an hour: nightly, on a dispatch, or with the `full-ci` label (the `changes` job).
+    needs: changes
+    if: needs.changes.outputs.full == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -1183,6 +1261,8 @@ jobs:
 
   test:
     name: Test on real x86-64
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -1212,7 +1292,7 @@ jobs:
 
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
-      - run: cargo test --workspace --release
+      - run: cargo test --release ${{ needs.changes.outputs.packages }}
 
       - name: htsjdk-rs is pinned by revision, not by branch
         # Picard's build.gradle pins htsjdkVersion. A floating dependency would let the I/O
@@ -1229,6 +1309,10 @@ jobs:
 # fails if the two disagree.
   oracle-image:
     name: Build the pinned oracle image
+    # Skipped, with every job that needs the image, when a pull request changes prose only (the
+    # `changes` job in ci.template.yml).
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -1410,6 +1494,8 @@ jobs:
 
   benchmark:
     name: "Throughput against Picard, on real x86-64"
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -1588,6 +1674,7 @@ jobs:
     # on. It runs whatever the jobs above did, because a gate that is skipped when something fails
     # reports nothing and blocks nothing.
     needs:
+      - changes
       - guard
       - determinism
       - deflater
