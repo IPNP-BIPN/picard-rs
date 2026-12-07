@@ -18,14 +18,14 @@
 //! `picard.sam.SamErrorMetric.BaseErrorAggregation` and
 //! `picard.sam.SamErrorMetric.ReadBaseStratification` in Picard 3.4.0.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::BTreeMap;
 
 use crate::theoretical_sensitivity::JavaRandom;
 
 /// The error probability a phred-scaled prior stands for: `PRIOR_Q` of 30 is one error in a
 /// thousand.
 pub fn prior_error(prior_q: i32) -> f64 {
-    10f64.powf(-f64::from(prior_q) / 10.0)
+    jmath::strict_math::pow(10.0, -f64::from(prior_q) / 10.0)
 }
 
 /// `QualityUtil.getPhredScoreFromErrorProbability`, rounded the way Java rounds it.
@@ -81,6 +81,9 @@ pub struct Read {
     pub first_strand_copies: Attribute,
     pub second_strand_copies: Attribute,
     pub both_strands_copies: Attribute,
+    /// [`gc_content`] of the bases, as its bits, once a stratifier has asked: every base of the
+    /// read asks the same.
+    pub gc_cache: std::sync::OnceLock<u64>,
 }
 
 /// A tag read through `SAMRecord.getIntegerAttribute`, which takes any `Number` and throws on
@@ -177,7 +180,7 @@ fn mates(reads: &[Read], records: &[Observation]) -> Vec<Option<u32>> {
     if !records.iter().any(|record| pairs(&reads[record.read])) {
         return mates;
     }
-    let mut names: HashMap<&str, Vec<u32>> = HashMap::new();
+    let mut names: foldhash::HashMap<&str, Vec<u32>> = foldhash::HashMap::default();
     for (index, other) in records.iter().enumerate() {
         if other.alignment == AlignmentType::Match {
             names
@@ -290,15 +293,46 @@ pub fn pileup(reads: &[Read], options: &Options) -> Vec<Locus> {
 /// [`pileup`] a read at a time, for a walk over a coordinate-sorted file that hands on each locus
 /// as soon as no later read can reach it.
 pub struct PileupBuilder {
-    loci: BTreeMap<i32, Pile>,
+    // The loci in chunks of `CHUNK` positions, keyed by `position.div_euclid(CHUNK)`: one tree
+    // lookup per chunk a read covers rather than per base.
+    chunks: BTreeMap<i32, Box<[Pile; CHUNK]>>,
+    // The loci holding anything, and the observations they hold.
+    held: usize,
+    observations: usize,
     cutoff: u8,
     min_mapping_q: u8,
+}
+
+const CHUNK: usize = 64;
+
+impl Pile {
+    fn is_empty(&self) -> bool {
+        self.matches.is_empty() && self.deletions.is_empty() && self.insertions.is_empty()
+    }
+}
+
+/// The pile at `position`, counted in `held` the first time it is reached.
+fn pile_at<'a>(
+    chunks: &'a mut BTreeMap<i32, Box<[Pile; CHUNK]>>,
+    held: &mut usize,
+    position: i32,
+) -> &'a mut Pile {
+    let chunk = chunks
+        .entry(position.div_euclid(CHUNK as i32))
+        .or_insert_with(|| Box::new(std::array::from_fn(|_| Pile::default())));
+    let pile = &mut chunk[position.rem_euclid(CHUNK as i32) as usize];
+    if pile.is_empty() {
+        *held += 1;
+    }
+    pile
 }
 
 impl PileupBuilder {
     pub fn new(options: &Options) -> PileupBuilder {
         PileupBuilder {
-            loci: BTreeMap::new(),
+            chunks: BTreeMap::new(),
+            held: 0,
+            observations: 0,
             cutoff: options.min_base_q,
             min_mapping_q: options.min_mapping_q,
         }
@@ -323,18 +357,30 @@ impl PileupBuilder {
         let mut offset = 0usize;
         for &(length, operator) in &read.cigar {
             if matches!(operator, 'M' | '=' | 'X') {
-                for step in 0..length {
-                    if passes(read, offset + step) {
-                        self.loci
-                            .entry(position + step as i32)
-                            .or_default()
-                            .matches
-                            .push(Observation {
+                let mut step = 0;
+                while step < length {
+                    // One chunk at a time: the steps to its end.
+                    let at = position + step as i32;
+                    let chunk = self
+                        .chunks
+                        .entry(at.div_euclid(CHUNK as i32))
+                        .or_insert_with(|| Box::new(std::array::from_fn(|_| Pile::default())));
+                    let first = at.rem_euclid(CHUNK as i32) as usize;
+                    let run = (CHUNK - first).min(length - step);
+                    for (k, pile) in chunk[first..first + run].iter_mut().enumerate() {
+                        if passes(read, offset + step + k) {
+                            if pile.is_empty() {
+                                self.held += 1;
+                            }
+                            self.observations += 1;
+                            pile.matches.push(Observation {
                                 read: index,
-                                offset: (offset + step) as i64,
+                                offset: (offset + step + k) as i64,
                                 alignment: AlignmentType::Match,
                             });
+                        }
                     }
+                    step += run;
                 }
             }
             if consumes_read(operator) {
@@ -351,9 +397,8 @@ impl PileupBuilder {
             match operator {
                 'I' => {
                     if passes(read, read_base.max(0) as usize) {
-                        self.loci
-                            .entry(position - 1)
-                            .or_default()
+                        self.observations += 1;
+                        pile_at(&mut self.chunks, &mut self.held, position - 1)
                             .insertions
                             .push(Observation {
                                 read: index,
@@ -365,9 +410,8 @@ impl PileupBuilder {
                 }
                 'D' => {
                     for step in 0..length {
-                        self.loci
-                            .entry(position + step as i32)
-                            .or_default()
+                        self.observations += 1;
+                        pile_at(&mut self.chunks, &mut self.held, position + step as i32)
                             .deletions
                             .push(Observation {
                                 read: index,
@@ -391,20 +435,50 @@ impl PileupBuilder {
 
     /// How many loci are held.
     pub fn held(&self) -> usize {
-        self.loci.len()
+        self.held
     }
 
     /// The loci before `position`, which a read starting at `position + 1` or later cannot reach:
     /// it shows an insertion at the base before its first, and nothing earlier.
     pub fn take_before(&mut self, position: i32) -> Vec<Locus> {
-        let rest = self.loci.split_off(&position);
-        let done = std::mem::replace(&mut self.loci, rest);
-        done.into_iter().map(flatten).collect()
+        let boundary = position.div_euclid(CHUNK as i32);
+        let rest = self.chunks.split_off(&boundary);
+        let done = std::mem::replace(&mut self.chunks, rest);
+        let mut loci = Vec::new();
+        for (key, mut chunk) in done {
+            take_piles(key, &mut chunk[..], &mut loci);
+        }
+        if let Some(chunk) = self.chunks.get_mut(&boundary) {
+            let end = position.rem_euclid(CHUNK as i32) as usize;
+            take_piles(boundary, &mut chunk[..end], &mut loci);
+        }
+        self.held -= loci.len();
+        self.observations -= loci.iter().map(|locus| locus.records.len()).sum::<usize>();
+        loci
+    }
+
+    /// How many observations the loci held hold.
+    pub fn observations(&self) -> usize {
+        self.observations
     }
 
     /// Every locus still held.
-    pub fn finish(self) -> Vec<Locus> {
-        self.loci.into_iter().map(flatten).collect()
+    pub fn finish(mut self) -> Vec<Locus> {
+        let mut loci = Vec::new();
+        for (key, mut chunk) in std::mem::take(&mut self.chunks) {
+            take_piles(key, &mut chunk[..], &mut loci);
+        }
+        loci
+    }
+}
+
+/// The piles of chunk `key` that hold anything, taken out and flattened in order.
+fn take_piles(key: i32, piles: &mut [Pile], loci: &mut Vec<Locus>) {
+    for (k, pile) in piles.iter_mut().enumerate() {
+        if !pile.is_empty() {
+            let position = key * CHUNK as i32 + k as i32;
+            loci.push(flatten((position, std::mem::take(pile))));
+        }
     }
 }
 
@@ -801,8 +875,74 @@ impl std::hash::Hash for Part {
 }
 
 impl Part {
+    /// Appends bytes that only an identical part writes: never coarser than `Eq`, so a set of
+    /// parts the cache has not seen is still looked up in the sorted map.
+    fn encode(&self, key: &mut Vec<u8>) {
+        match &self.0 {
+            Order::Integer(value) => {
+                key.push(0);
+                key.extend_from_slice(&value.to_le_bytes());
+            }
+            Order::Double(value) => {
+                key.push(1);
+                key.extend_from_slice(&value.to_bits().to_le_bytes());
+            }
+            Order::Ordinal(index, _) => key.extend_from_slice(&[2, *index]),
+            Order::Text(text) => {
+                let bytes = text.as_bytes();
+                key.push(3);
+                key.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+                key.extend_from_slice(bytes);
+            }
+        }
+    }
+
+    /// The parts in four words, as only identical parts are, when there are at most three and
+    /// no text is longer than seven bytes: the first word holds the count and each part's kind.
+    fn fixed(parts: &[Part]) -> Option<Packed> {
+        if parts.len() > 3 {
+            return None;
+        }
+        let mut words = [parts.len() as u64, 0, 0, 0];
+        for (i, part) in parts.iter().enumerate() {
+            let (kind, payload) = match &part.0 {
+                Order::Integer(value) => (0, *value as u64),
+                Order::Double(value) => (1, value.to_bits()),
+                Order::Ordinal(index, _) => (2, u64::from(*index)),
+                Order::Text(text) => {
+                    let bytes = text.as_bytes();
+                    if bytes.len() > 7 {
+                        return None;
+                    }
+                    let mut packed = [0u8; 8];
+                    packed[..bytes.len()].copy_from_slice(bytes);
+                    packed[7] = bytes.len() as u8;
+                    (3, u64::from_le_bytes(packed))
+                }
+            };
+            words[0] |= kind << (8 + 2 * i);
+            words[i + 1] = payload;
+        }
+        Some(Packed(words))
+    }
+
     fn is_nan(&self) -> bool {
         matches!(self.0, Order::Double(value) if value.is_nan())
+    }
+}
+
+/// [`Part::fixed`]'s four words, hashed as one: `Hash` for an array hashes it as bytes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Packed([u64; 4]);
+
+impl std::hash::Hash for Packed {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        let [a, b, c, d] = self.0;
+        state.write_u64(
+            a ^ b.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                ^ c.wrapping_mul(0xc2b2_ae3d_27d4_eb4f).rotate_left(21)
+                ^ d.wrapping_mul(0x1656_67b1_9e37_79f9).rotate_left(42),
+        );
     }
 }
 
@@ -877,13 +1017,12 @@ fn element(array: &[u8], offset: i64) -> Result<u8, String> {
 /// and nothing when either answers nothing.
 pub fn stratify(
     stratifier: Stratifier,
-    reads: &[Read],
+    read: &Read,
     observation: &Observation,
     reference_base: u8,
     options: &Options,
     parts: &mut Vec<Part>,
 ) -> Result<bool, String> {
-    let read = &reads[observation.read];
     let offset = observation.offset;
     let reverse = read.is_negative_strand();
     // `stratifyReadBase`: the base `delta` cycles away in the read's own direction, or nothing
@@ -970,7 +1109,11 @@ pub fn stratify(
             }
         }
         Stratifier::GcContent => {
-            let value = gc_content(&read.bases);
+            let value = f64::from_bits(
+                *read
+                    .gc_cache
+                    .get_or_init(|| gc_content(&read.bases).to_bits()),
+            );
             one!(Part(Order::Double(value)))
         }
         Stratifier::ReadDirection => one!(if reverse {
@@ -1110,21 +1253,29 @@ pub fn stratify(
             // `stratifySurroundingContext`: the reference base in the middle, read bases around
             // it, and nothing when a read base is missing. A missing reference base is the
             // string "null" in the middle, which is what `StringBuilder.append` writes for it.
-            let mut text = String::new();
+            // At most four characters of two bytes and "null": no allocation per base.
+            let mut text = [0u8; 12];
+            let mut length = 0;
+            let mut push = |piece: &str| {
+                text[length..length + piece.len()].copy_from_slice(piece.as_bytes());
+                length += piece.len();
+            };
             for delta in -pad..=pad {
                 if delta == 0 {
                     match reference_char() {
-                        Some(base) => text.push(base),
-                        None => text.push_str("null"),
+                        Some(base) => push(base.encode_utf8(&mut [0; 4])),
+                        None => push("null"),
                     }
                 } else {
                     let Some(base) = read_char(delta) else {
                         return Ok(false);
                     };
-                    text.push(base);
+                    push(base.encode_utf8(&mut [0; 4]));
                 }
             }
-            one!(Part::text(&text))
+            one!(Part::text(
+                std::str::from_utf8(&text[..length]).expect("whole characters")
+            ))
         }
         Stratifier::Consensus => {
             // `ConsensusStratifier.stratify`.
@@ -1199,7 +1350,7 @@ fn java_g(value: f64) -> String {
     if value == 0.0 {
         return "0.00000".to_string();
     }
-    let exponent = value.abs().log10().floor() as i32;
+    let exponent = jmath::math::log10(value.abs()).floor() as i32;
     if (-4..6).contains(&exponent) {
         format!("{:.*}", (5 - exponent).max(0) as usize, value)
     } else {
@@ -1451,14 +1602,17 @@ pub struct Joint {
     // The strata as the tool's sorted map holds them, each the index of its counts.
     strata: BTreeMap<Vec<Part>, usize>,
     counts: Vec<Counts>,
-    // The stratum each set of parts already found, so most bases skip the sorted map. Only while
-    // no part is NaN: a NaN is equal to every number, and where the map then finds it depends on
-    // the map's shape, so from then on every base asks the map itself.
-    found: foldhash::HashMap<Vec<Part>, usize>,
+    // The stratum each set of parts already found, by `Part::encode`, so most bases skip the
+    // sorted map. Only while no part is NaN: a NaN is equal to every number, and where the map
+    // then finds it depends on the map's shape, so from then on every base asks the map itself.
+    found: foldhash::HashMap<Box<[u8]>, usize>,
+    // The same for the sets `Part::fixed` packs into four words, which is nearly every one: no
+    // allocation, and a comparison of four words.
+    fixed: foldhash::HashMap<Packed, usize>,
     holds_nan: bool,
     // A deletion spans several loci, and the same record is shown at each of them; it is counted
     // once, at the first, and only for the loci that were counted at all.
-    seen_deletions: HashSet<(usize, i32)>,
+    seen_deletions: foldhash::HashSet<(usize, i32)>,
 }
 
 impl Joint {
@@ -1474,8 +1628,9 @@ impl Joint {
             strata: BTreeMap::new(),
             counts: Vec::new(),
             found: foldhash::HashMap::default(),
+            fixed: foldhash::HashMap::default(),
             holds_nan: false,
-            seen_deletions: HashSet::new(),
+            seen_deletions: foldhash::HashSet::default(),
         }
     }
 
@@ -1495,9 +1650,14 @@ impl Joint {
     ) -> Result<(), Thrown> {
         let (calculator, stratifiers) = (self.calculator, &self.stratifiers[..]);
         let (strata, seen_deletions) = (&mut self.strata, &mut self.seen_deletions);
-        let (all_counts, found, holds_nan) =
-            (&mut self.counts, &mut self.found, &mut self.holds_nan);
+        let (all_counts, found, fixed, holds_nan) = (
+            &mut self.counts,
+            &mut self.found,
+            &mut self.fixed,
+            &mut self.holds_nan,
+        );
         let mut parts = Vec::new();
+        let mut key = Vec::new();
         // Only a deletion seen at the locus before this batch's first can still be met again.
         if let Some(locus) = loci.first() {
             seen_deletions.retain(|&(_, position)| position >= locus.position - 1);
@@ -1535,7 +1695,7 @@ impl Joint {
                 for &stratifier in stratifiers {
                     answered &= stratify(
                         stratifier,
-                        reads,
+                        &reads[observation.read],
                         observation,
                         reference_base,
                         options,
@@ -1547,10 +1707,15 @@ impl Joint {
                     continue;
                 }
                 let cached = !*holds_nan && !parts.iter().any(Part::is_nan);
-                let known = if cached {
-                    found.get(parts.as_slice()).copied()
-                } else {
-                    None
+                let packed = if cached { Part::fixed(&parts) } else { None };
+                let known = match packed {
+                    Some(packed) => fixed.get(&packed).copied(),
+                    None if cached => {
+                        key.clear();
+                        parts.iter().for_each(|part| part.encode(&mut key));
+                        found.get(key.as_slice()).copied()
+                    }
+                    None => None,
                 };
                 let index = known.unwrap_or_else(|| {
                     let index = match strata.get(parts.as_slice()) {
@@ -1563,7 +1728,14 @@ impl Joint {
                         }
                     };
                     if cached && !*holds_nan {
-                        found.insert(parts.clone(), index);
+                        match packed {
+                            Some(packed) => {
+                                fixed.insert(packed, index);
+                            }
+                            None => {
+                                found.insert(key.as_slice().into(), index);
+                            }
+                        }
                     }
                     index
                 });

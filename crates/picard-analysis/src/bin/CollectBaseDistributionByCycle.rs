@@ -68,12 +68,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     picard_analysis::argument_check::check("CollectBaseDistributionByCycle");
     picard_analysis::output::install();
     let args: Vec<String> = picard_analysis::args::process().into_iter().collect();
-    let input = arg(&args, "INPUT=")
-        .or_else(|| arg(&args, "I="))
-        .ok_or("INPUT= is required")?;
-    let output = arg(&args, "OUTPUT=")
-        .or_else(|| arg(&args, "O="))
-        .ok_or("OUTPUT= is required")?;
+    let input = arg(&args, "INPUT=").ok_or("INPUT= is required")?;
+    let output = arg(&args, "OUTPUT=").ok_or("OUTPUT= is required")?;
     // Optional since Picard 3.5.0, which refuses it only where there is no R.
     picard_analysis::metrics_cli::refuse_chart_without_r(
         "CollectBaseDistributionByCycle",
@@ -94,6 +90,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (header, records) = picard_analysis::bam_stream::Input::open(&input)?
         .keeping_tags(&[b"OQ"])
         .into_parts();
+    picard_analysis::metrics_cli::check_reference_dictionary(
+        &input,
+        &header,
+        arg(&args, "REFERENCE_SEQUENCE=").as_deref(),
+    );
 
     let mut collector = CollectBaseDistributionByCycle::default();
     collector.pf_reads_only = flag("PF_READS_ONLY=");
@@ -109,7 +110,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         &input,
         &header,
         records,
-        flag("ASSUME_SORTED="),
+        // SinglePassSamProgram defaults ASSUME_SORTED to true.
+        arg(&args, "ASSUME_SORTED=").is_none_or(|v| picard_analysis::args::is_true(&v)),
         with_reference,
         stop_after,
         |record| collector.accept(record),

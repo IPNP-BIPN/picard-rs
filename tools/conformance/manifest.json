@@ -2763,6 +2763,11 @@
           "dump": "CollectMultipleMetricsDump",
           "golden": "crates/picard-analysis/tests/data/collect_multiple_metrics.txt.gz",
           "why": "Eighteen cases: the default set and the same set twice over, a set named by the run, an empty set, an extension, the two programs that need a reference and the one that needs a refflat, an argument reaching one program, an argument for a program that is not running, a malformed one, an unknown program, an argument the pass owns, a truncated pass, a second accumulation level, and the same fixture through one program on its own."
+        },
+        {
+          "dump": "CollectMultipleMetricsLevelsDump",
+          "golden": "crates/picard-analysis/tests/data/collect_multiple_metrics_levels.txt.gz",
+          "why": "One run under all four accumulation levels, on a fixture with two samples, three libraries and four read groups: the default programs plus GcBias, QualityYield and SequencingArtifact. The levels reach AlignmentSummary, InsertSize, GcBias and RnaSeq and no other program, so thirteen metrics files say which rows each one writes. The fixture is the four files under the harness's levels/ directory, emitted as input rows so the golden's copy cannot drift from it."
         }
       ]
     },

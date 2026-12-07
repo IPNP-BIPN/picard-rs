@@ -214,7 +214,7 @@ pub struct UmiMetrics {
 
 /// `MathUtil.LOG_4_BASE_E`, which turns an entropy in nats into one in bases.
 fn log_4() -> f64 {
-    4f64.ln()
+    jmath::math::log(4.0)
 }
 
 /// `UmiMetrics.effectiveNumberOfBases`: Shannon entropy over the counts, in base four.
@@ -227,7 +227,7 @@ pub fn effective_number_of_bases(counts: &BTreeMap<String, u64>) -> f64 {
         .values()
         .map(|count| {
             let p = *count as f64 / total as f64;
-            -p * p.ln()
+            -p * jmath::math::log(p)
         })
         .sum();
     entropy / log_4()

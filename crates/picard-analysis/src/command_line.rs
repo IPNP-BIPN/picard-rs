@@ -333,7 +333,7 @@ pub fn argument(tool: &str, args: &[String], name: &str) -> Option<Option<String
 /// The arguments are this process's own. A tool picard-rs has no declarations for is a bug in the
 /// generated table, and it is reported as one rather than papered over.
 pub fn command_line(tool: &str) -> String {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<String> = crate::args::raw().into_iter().skip(1).collect();
     let options = tool_options(tool)
         .unwrap_or_else(|| panic!("no option declarations for {tool} in tool_options"));
     legacy_command_line(options, &args)
@@ -588,7 +588,7 @@ pub struct ProgramGroup {
 impl ProgramGroup {
     /// The four arguments as this process's command line sets them for `tool`.
     pub fn of(tool: &str) -> Self {
-        let args: Vec<String> = std::env::args().skip(1).collect();
+        let args: Vec<String> = crate::args::raw().into_iter().skip(1).collect();
         let get = |name: &str, default: Option<String>| match argument(tool, &args, name) {
             None => default,
             Some(value) => value,

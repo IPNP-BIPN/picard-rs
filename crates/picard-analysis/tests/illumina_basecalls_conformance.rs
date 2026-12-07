@@ -97,7 +97,13 @@ fn sam(dump: &mut Dump, case: &str, library_params: Option<&str>, extra: &[&str]
     for file in files {
         let viewed = run(
             env!("CARGO_BIN_EXE_ViewSam"),
-            &[format!("INPUT={}", out.join(&file).display())],
+            // The two statuses are the defaults; Barclay's validation, which the binaries
+            // follow, refuses a line without them.
+            &[
+                format!("INPUT={}", out.join(&file).display()),
+                "ALIGNMENT_STATUS=All".to_string(),
+                "PF_STATUS=All".to_string(),
+            ],
         );
         assert_eq!(viewed.code, 0, "ViewSam {case}.{file}: {}", viewed.said);
         // `getSAMString()` of each read group, which carries no newline, then the records.

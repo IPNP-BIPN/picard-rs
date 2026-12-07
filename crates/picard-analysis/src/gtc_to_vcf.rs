@@ -170,29 +170,29 @@ pub struct EuclideanValues {
 
 /// `polarToEuclidean`, the same Manhattan conversion with the deviations propagated through it.
 pub fn polar_to_euclidean(r: f32, dev_r: f32, theta: f32, dev_theta: f32) -> EuclideanValues {
-    let theta_variance = f64::from(dev_theta).powi(2);
-    let r_variance = f64::from(dev_r).powi(2);
+    let theta_variance = jmath::strict_math::pow(f64::from(dev_theta), 2.0);
+    let r_variance = jmath::strict_math::pow(f64::from(dev_r), 2.0);
     let half_pi = std::f64::consts::PI / 2.0;
     let normalized_theta = half_pi * f64::from(theta);
     let r_over_x = 1.0 + normalized_theta.tan();
 
-    let theta_variance_factor_x =
-        -(half_pi * f64::from(r)) * (r_over_x * normalized_theta.cos()).powi(-2);
+    let theta_variance_factor_x = -(half_pi * f64::from(r))
+        * jmath::strict_math::pow(r_over_x * normalized_theta.cos(), -2.0);
     let r_variance_factor_x = 1.0 / r_over_x;
-    let variance_x = (theta_variance_factor_x.powi(2) * theta_variance)
-        + (r_variance_factor_x.powi(2) * r_variance);
+    let variance_x = (jmath::strict_math::pow(theta_variance_factor_x, 2.0) * theta_variance)
+        + (jmath::strict_math::pow(r_variance_factor_x, 2.0) * r_variance);
     let theta_variance_factor_y = -theta_variance_factor_x;
     let r_variance_factor_y = 1.0 - r_variance_factor_x;
-    let variance_y = (theta_variance_factor_y.powi(2) * theta_variance)
-        + (r_variance_factor_y.powi(2) * r_variance);
+    let variance_y = (jmath::strict_math::pow(theta_variance_factor_y, 2.0) * theta_variance)
+        + (jmath::strict_math::pow(r_variance_factor_y, 2.0) * r_variance);
 
     let mean_x = f64::from(r) / r_over_x;
     let mean_y = f64::from(r) - mean_x;
     EuclideanValues {
         mean_x: mean_x as f32,
         mean_y: mean_y as f32,
-        dev_x: variance_x.powf(0.5) as f32,
-        dev_y: variance_y.powf(0.5) as f32,
+        dev_x: jmath::strict_math::pow(variance_x, 0.5) as f32,
+        dev_y: jmath::strict_math::pow(variance_y, 0.5) as f32,
     }
 }
 

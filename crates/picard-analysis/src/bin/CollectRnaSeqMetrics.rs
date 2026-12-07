@@ -127,6 +127,7 @@ fn main() {
 
     // makeItSo.
     let (header, records) = open_input(&input).into_parts();
+    picard_analysis::metrics_cli::check_reference_dictionary(&input, &header, reference.as_deref());
     let mut walker = reference.as_ref().map(|_| ReferenceWalker::default());
     check_coordinate_sorted(&input, &header, assume_sorted);
 

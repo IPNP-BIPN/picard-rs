@@ -21,52 +21,11 @@ use crate::vcf_io::{log_error, parse_sam_dictionary, set_sequence_dictionary, Re
 use htsjdk_vcf::header::{Cardinality, HeaderLine, LineType, VcfHeader};
 use htsjdk_vcf::variant::{Genotype, VariantContext};
 
-/// `Double.toString`.
-pub fn java_double_to_string(value: f64) -> String {
-    java_decimal(value, format!("{:e}", value.abs()))
-}
-
-/// `Float.toString`: the same layout over the float's own shortest digits.
-pub fn java_float_to_string(value: f32) -> String {
-    java_decimal(f64::from(value), format!("{:e}", value.abs()))
-}
-
-/// The layout both `toString`s share, given the value and its shortest digits in `{:e}` form.
-fn java_decimal(value: f64, scientific: String) -> String {
-    if value.is_nan() {
-        return "NaN".to_string();
-    }
-    if value.is_infinite() {
-        return if value > 0.0 { "Infinity" } else { "-Infinity" }.to_string();
-    }
-    let sign = if value.is_sign_negative() { "-" } else { "" };
-    let magnitude = value.abs();
-    if magnitude == 0.0 {
-        return format!("{sign}0.0");
-    }
-    let (mantissa, exponent) = scientific.split_once('e').unwrap_or((&scientific, "0"));
-    let exponent: i32 = exponent.parse().unwrap_or(0);
-    let digits: String = mantissa.chars().filter(|c| *c != '.').collect();
-    if (1e-3..1e7).contains(&magnitude) {
-        if exponent >= 0 {
-            let whole_len = exponent as usize + 1;
-            let mut padded = digits.clone();
-            while padded.len() < whole_len {
-                padded.push('0');
-            }
-            let (whole, fraction) = padded.split_at(whole_len);
-            let fraction = if fraction.is_empty() { "0" } else { fraction };
-            format!("{sign}{whole}.{fraction}")
-        } else {
-            let zeros = "0".repeat((-exponent - 1) as usize);
-            format!("{sign}0.{zeros}{digits}")
-        }
-    } else {
-        let (first, rest) = digits.split_at(1);
-        let rest = if rest.is_empty() { "0" } else { rest };
-        format!("{sign}{first}.{rest}E{exponent}")
-    }
-}
+/// `Double.toString` and `Float.toString` as the pinned Java 17 prints them, not the shortest
+/// decimal Rust prints.
+pub use jmath::to_string::{
+    double_to_string as java_double_to_string, float_to_string as java_float_to_string,
+};
 
 /// `GenotypeLikelihoods.GLsToPLs`.
 fn pls(gls: [f64; 3]) -> Vec<i32> {
@@ -311,6 +270,7 @@ pub fn run(args: &Args, extract_contamination: bool, locus_max_reads: i64) {
             variant,
             lazy_genotypes: None,
             fully_decoded: false,
+            raw_sites: None,
         })
         .collect();
     let text =

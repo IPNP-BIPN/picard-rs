@@ -106,7 +106,7 @@ pub fn p_normalize_log_probability(values: [f64; 3]) -> [f64; 3] {
     let mut tmp = [0.0; 3];
     let mut total = 0.0;
     for i in 0..3 {
-        tmp[i] = 10f64.powf(values[i] + bump);
+        tmp[i] = jmath::strict_math::pow(10.0, values[i] + bump);
         total += tmp[i];
     }
     let min_p = (1.0 - MAX_PROB_BELOW_ONE) / 2.0;
@@ -128,9 +128,9 @@ pub fn normalized_log_likelihoods(ll: [f64; 3]) -> [f64; 3] {
     let removed = [ll[0] - m, ll[1] - m, ll[2] - m];
     let mut sum = 0.0;
     for r in removed {
-        sum += 10f64.powf(r);
+        sum += jmath::strict_math::pow(10.0, r);
     }
-    let shift = -sum.log10();
+    let shift = -jmath::math::log10(sum);
     [removed[0] + shift, removed[1] + shift, removed[2] + shift]
 }
 
@@ -151,9 +151,9 @@ fn log10_math_sum(values: [f64; 3]) -> f64 {
     let scale = max(&values);
     let mut simple = 0.0;
     for v in values {
-        simple += 10f64.powf(v - scale);
+        simple += jmath::strict_math::pow(10.0, v - scale);
     }
-    simple.ln() / 10f64.ln() + scale
+    jmath::math::log(simple) / jmath::math::log(10.0) + scale
 }
 
 /// `DiploidGenotype`, by name: the two bases in enum order, which is alphabetical.
@@ -229,7 +229,13 @@ pub struct BlockKey {
 
 impl Ord for BlockKey {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        java_compare(&self.chrom, &other.chrom)
+        // Keys of one map mostly share the contig's `Arc`.
+        let chrom = if Arc::ptr_eq(&self.chrom, &other.chrom) {
+            std::cmp::Ordering::Equal
+        } else {
+            java_compare(&self.chrom, &other.chrom)
+        };
+        chrom
             .then(self.start.cmp(&other.start))
             .then(self.end.cmp(&other.end))
     }
@@ -593,13 +599,14 @@ impl Probs {
                 for c in 0..3 {
                     let mut terms = [0.0; 3];
                     for m in 0..3 {
-                        terms[m] = self.priors[m].ln() / 10f64.ln() + map[c][m];
+                        terms[m] =
+                            jmath::math::log(self.priors[m]) / jmath::math::log(10.0) + map[c][m];
                     }
                     ll[c] = log10_math_sum(terms);
                 }
                 normalized_log_likelihoods(ll)
             }
-            Evidence::Genotype { likelihoods, .. } => likelihoods.map(f64::log10),
+            Evidence::Genotype { likelihoods, .. } => likelihoods.map(jmath::math::log10),
         }
     }
 
@@ -610,9 +617,9 @@ impl Probs {
     fn shifted_log_posterior(&self) -> [f64; 3] {
         let ll = self.log_likelihoods();
         [
-            ll[0] + self.priors[0].log10(),
-            ll[1] + self.priors[1].log10(),
-            ll[2] + self.priors[2].log10(),
+            ll[0] + jmath::math::log10(self.priors[0]),
+            ll[1] + jmath::math::log10(self.priors[1]),
+            ll[2] + jmath::math::log10(self.priors[2]),
         ]
     }
 
@@ -723,7 +730,7 @@ impl Probs {
                     second = p;
                 }
             }
-            f64::log10(biggest) - f64::log10(second)
+            jmath::math::log10(biggest) - jmath::math::log10(second)
         }
     }
 
@@ -743,13 +750,13 @@ impl Probs {
             *obs1 += 1;
             for g in 0..3 {
                 let p_alt = g as f64 / 2.0;
-                ll[g] += ((1.0 - p_alt) * (1.0 - p_error) + p_alt * p_error).log10();
+                ll[g] += jmath::math::log10((1.0 - p_alt) * (1.0 - p_error) + p_alt * p_error);
             }
         } else if base == snp.allele2 {
             *obs2 += 1;
             for g in 0..3 {
                 let p_alt = 1.0 - g as f64 / 2.0;
-                ll[g] += ((1.0 - p_alt) * (1.0 - p_error) + p_alt * p_error).log10();
+                ll[g] += jmath::math::log10((1.0 - p_alt) * (1.0 - p_error) + p_alt * p_error);
             }
         } else {
             *other += 1;
@@ -783,9 +790,10 @@ impl Probs {
         for c in 0..3 {
             for m in 0..3 {
                 let theta = 0.5 * ((1.0 - *contamination) * m as f64 + *contamination * c as f64);
-                map[c][m] += ((if alt { theta } else { 1.0 - theta }) * (1.0 - p_err)
-                    + (if !alt { theta } else { 1.0 - theta }) * p_err)
-                    .log10();
+                map[c][m] += jmath::math::log10(
+                    (if alt { theta } else { 1.0 - theta }) * (1.0 - p_err)
+                        + (if !alt { theta } else { 1.0 - theta }) * p_err,
+                );
             }
         }
     }
@@ -877,7 +885,7 @@ fn log_evidence(likelihoods: [f64; 3], frequencies: [f64; 3]) -> f64 {
     for g in 0..3 {
         sum += likelihoods[g] * frequencies[g];
     }
-    sum.log10()
+    jmath::math::log10(sum)
 }
 
 /// `HaplotypeProbabilityOfNormalGivenTumor` over some evidence: the likelihoods through the
@@ -1145,8 +1153,12 @@ pub fn calculate_match_results(
 ) -> MatchResults {
     let mut loci: Vec<LocusResult> = Vec::new();
     let (mut no_swap, mut swap, mut tn, mut nt) = (0.0, 0.0, 0.0, 0.0);
+    // Both maps are in key order, so the observed block for each expected key is found by
+    // walking them together, as `get` would find it.
+    let mut observed_blocks = observed.blocks.iter().peekable();
     for (key, probs2) in &expected.blocks {
-        let Some(probs1) = observed.blocks.get(key) else {
+        while observed_blocks.next_if(|(k, _)| *k < key).is_some() {}
+        let Some((_, probs1)) = observed_blocks.next_if(|(k, _)| *k == key) else {
             continue;
         };
         let tumor1 = NormalGivenTumor {
@@ -1942,7 +1954,7 @@ mod tests {
     #[test]
     fn normalised_log_likelihoods_sum_to_one() {
         let ll = normalized_log_likelihoods([-1.0, -2.0, -3.0]);
-        let total: f64 = ll.iter().map(|l| 10f64.powf(*l)).sum();
+        let total: f64 = ll.iter().map(|l| jmath::strict_math::pow(10.0, *l)).sum();
         assert!((total - 1.0).abs() < 1e-12);
     }
 

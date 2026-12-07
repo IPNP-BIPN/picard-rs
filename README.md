@@ -92,9 +92,12 @@ CollectInsertSizeMetrics I=marked.bam O=insert_size.txt H=insert_size.pdf
 The output files are the same. The command line around them has a few differences, listed here so
 none of them surprises you:
 
-- **Only `NAME=value` is read.** Picard's newer `--INPUT x` syntax is not: `-h`, `--help` and
-  `--version` work, and an argument the tool does not declare is refused, but a declared one written
-  that way is ignored.
+- **Both syntaxes are read**, `NAME=value` and the newer `--INPUT x` / `-I x`, in one command line.
+  Picard reads one or the other, chosen by `-Dpicard.useLegacyParser`; GATK's bundled Picard tools
+  use the newer one. A `Boolean` option alone (`--CREATE_INDEX`) is true. One difference remains: where a
+  tool writes its own command line into an output (a metrics file's header, a BAM's `@PG`), the
+  port writes it in `NAME=value` form whichever syntax was typed, while Picard writes it in the
+  form of the parser it used.
 - **`MAX_RECORDS_IN_RAM` and `TMP_DIR` take effect only in the tools that sort to disk**:
   `SortSam`, `MergeBamAlignment` and `LiftoverVcf` spill to the first `TMP_DIR` (default `$TMPDIR`)
   after `MAX_RECORDS_IN_RAM` records, and `GtcToVcf` uses `TMP_DIR`. The other tools keep their

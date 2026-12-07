@@ -19,8 +19,9 @@
 //! a binary prints the bytes Picard 3.5.0 printed, and the second one is decompressed only when a
 //! command line is refused.
 //!
-//! The port reads `NAME=value` only. A Barclay-syntax argument the tool declares, `--INPUT x`, is
-//! left to the binary, which does not read it.
+//! Both syntaxes run the tool: a Barclay-syntax argument the tool declares, `--INPUT x` or `-I x`,
+//! reaches it as `INPUT=x` (`args::from_barclay`), and Barclay's required-argument checks answer
+//! for it as they do for a `NAME=value` line.
 
 use std::collections::HashSet;
 use std::io::Read;
@@ -68,7 +69,12 @@ pub fn check(tool: &str) {
     crate::args::set_tool(tool);
     // The words as typed: the banner prints them so, `i=x` and not `-INPUT x`.
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if let Some(answer) = answer(tool, &args) {
+    // The runner hands the port `NAME=value` for a command line the reference was given as
+    // `--NAME value`, and says so: the two parsers disagree on what is required.
+    let barclay_syntax = std::env::var_os("PICARD_RS_BARCLAY_SYNTAX").is_some();
+    if let Some(answer) =
+        answer(tool, &args).or_else(|| barclay_syntax.then(|| missing(tool, &args)).flatten())
+    {
         print!("{}", answer.stdout);
         eprint!("{}", answer.stderr);
         std::process::exit(answer.exit);
@@ -113,6 +119,16 @@ pub fn declared(tool: &str) -> Option<Declared> {
             _ => {}
         }
     }
+    // The dump's `barclay` rows hold an empty full name wherever `@Argument` names none, which is
+    // nearly everywhere: Barclay then takes the field's name, which is the legacy parser's full
+    // name. So the full names are the legacy rows' fourth field.
+    for line in gunzip(DECLARATIONS).lines() {
+        let fields: Vec<&str> = line.splitn(4, '\t').collect();
+        if fields.len() == 4 && fields[0] == "legacy" && fields[1] == tool {
+            declared.barclay.insert(fields[3].to_string());
+        }
+    }
+    declared.barclay.remove("");
     for (owner, name) in ARRAY_ONLY {
         if *owner == tool {
             declared.legacy.insert(name.to_string());
@@ -129,6 +145,11 @@ pub fn full_name(tool: &str, name: &str) -> Option<&'static str> {
         (fields.len() == 4 && fields[0] == "legacy" && fields[1] == tool && fields[2] == name)
             .then(|| fields[3])
     })
+}
+
+/// Whether `tool`'s option `full` is a `Boolean`, which Barclay reads as a flag.
+pub fn is_boolean(tool: &str, full: &str) -> bool {
+    checked(tool, full).is_some_and(|option| option.class == "java.lang.Boolean")
 }
 
 /// One probe `CommandLineDump` ran, as the reference answered it.
@@ -251,7 +272,7 @@ pub fn answer(tool: &str, args: &[String]) -> Option<Answer> {
     let declared = declared(tool)?;
     let dashed = args.iter().any(|a| a.starts_with('-'));
     if legacy_words(args) && !dashed {
-        return legacy(tool, &declared, args).or_else(|| validate(tool, args));
+        return legacy(tool, &declared, args);
     }
     if !dashed {
         // No `-` word and no `NAME=value`: Barclay's parser, and only bare words are left for it to
@@ -267,6 +288,7 @@ pub fn answer(tool: &str, args: &[String]) -> Option<Answer> {
         });
     }
     barclay(tool, &declared, args)
+        .or_else(|| validate(tool, &crate::args::from_barclay(tool, args)))
 }
 
 /// What `LegacyCommandLineArgumentParser.parseOption` checks of one option's value, from the
@@ -480,8 +502,9 @@ fn validate(tool: &str, args: &[String]) -> Option<Answer> {
             )
         } else {
             let missing = match set(name) {
-                // `starts_empty`: the value is null (a scalar) or empty (a collection) before parsing.
-                None => starts_empty,
+                // Barclay counts an unset required scalar missing even with a default (`ViewSam
+                // --INPUT x` refuses ALIGNMENT_STATUS); a collection only while it starts empty.
+                None => !collection || starts_empty,
                 Some((_, emptied)) => collection && *emptied,
             };
             if optional || !missing || !provided.is_empty() {
@@ -497,14 +520,61 @@ fn validate(tool: &str, args: &[String]) -> Option<Answer> {
             };
             format!("Argument {name} was missing: {why}")
         };
-        // What `metrics_cli::refuse_validation` prints, the form every binary used for this.
-        return Some(Answer {
+        return Some(barclay_refusal(tool, &message));
+    }
+    None
+}
+
+/// Barclay's refusal of a command line, the tool's whole usage and then `message`, as it prints an
+/// unknown argument; what `metrics_cli::refuse_validation` prints too.
+fn barclay_refusal(tool: &str, message: &str) -> Answer {
+    probe(tool, "barclay_unknown")
+        .and_then(|recorded| {
+            let (before, after) = recorded
+                .stderr
+                .rsplit_once("PICARD_RS_PROBE is not a recognized option")?;
+            Some(Answer {
+                exit: recorded.exit,
+                stdout: recorded.stdout,
+                stderr: format!("{before}{message}{after}"),
+            })
+        })
+        .unwrap_or_else(|| Answer {
             exit: 1,
             stdout: String::new(),
             stderr: format!("USAGE: {tool} [arguments]\n\n{message}\n"),
-        });
+        })
+}
+
+/// Barclay's refusal of a `NAME=value` line left short of what it requires, read as the
+/// `--NAME value` line it stands for: `CommandLineArgumentParser`'s positional count, then
+/// `validate`. The legacy parser Picard hands a `NAME=value` line runs `ViewSam INPUT=x`, which
+/// Barclay refuses (ALIGNMENT_STATUS is required), so `check` asks this only when the runner says
+/// (`PICARD_RS_BARCLAY_SYNTAX`) that the reference was given the line in Barclay's syntax.
+pub fn missing(tool: &str, args: &[String]) -> Option<Answer> {
+    // An options file holds words this cannot see, so it does not count them.
+    if args.iter().any(|a| {
+        a.split_once('=')
+            .is_some_and(|(name, _)| name.eq_ignore_ascii_case("OPTIONS_FILE"))
+    }) {
+        return None;
     }
-    None
+    let bare = args.iter().filter(|a| !a.contains('=')).count();
+    let min: Option<usize> = gunzip(DECLARATIONS).lines().find_map(|line| {
+        let f: Vec<&str> = line.split('\t').collect();
+        (f.len() >= 3 && f[0] == "positional" && f[1] == tool).then(|| f[2].parse().ok())?
+    });
+    min.filter(|&min| bare < min)
+        .map(|min| {
+            barclay_refusal(
+                tool,
+                &format!(
+                "Argument Positional Argument was missing: At least {min} positional arguments \
+                 must be specified."
+            ),
+            )
+        })
+        .or_else(|| validate(tool, args))
 }
 
 #[cfg(test)]
@@ -519,11 +589,14 @@ mod tests {
     fn a_required_argument_missing_from_a_name_value_line() {
         let answer = validate("RevertSam", &words(&["INPUT=in.bam"])).expect("refused");
         assert_eq!(answer.exit, 1);
-        assert_eq!(
-            answer.stderr,
-            "USAGE: RevertSam [arguments]\n\nArgument OUTPUT was missing: Argument 'OUTPUT' is \
-             required unless one of {[OUTPUT_MAP]} are provided\n"
-        );
+        // The whole usage first, as Barclay prints it.
+        assert!(answer
+            .stderr
+            .starts_with("USAGE: RevertSam [arguments]\n\n"));
+        assert!(answer.stderr.ends_with(
+            "\nArgument OUTPUT was missing: Argument 'OUTPUT' is required unless one of \
+             {[OUTPUT_MAP]} are provided\n"
+        ));
     }
 
     #[test]
@@ -541,8 +614,9 @@ mod tests {
 
     #[test]
     fn a_required_argument_with_a_default_is_not_missing() {
-        // ViewSam's ALIGNMENT_STATUS and PF_STATUS are required but default to All: Picard runs.
-        assert!(validate("ViewSam", &words(&["INPUT=in.bam"])).is_none());
+        // ViewSam's ALIGNMENT_STATUS and PF_STATUS are required but default to All: Picard runs
+        // the legacy line, which `validate` (Barclay's check) is no longer asked of.
+        assert!(answer("ViewSam", &words(&["INPUT=in.bam"])).is_none());
         assert!(validate("ViewSam", &words(&["PF_STATUS=PF"])).is_some());
     }
 }

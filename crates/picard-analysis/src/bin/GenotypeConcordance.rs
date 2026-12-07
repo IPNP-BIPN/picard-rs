@@ -442,7 +442,8 @@ fn dictionary(header: &htsjdk_vcf::header::VcfHeader) -> Vec<(String, i64)> {
 /// and `INDEX_ON_THE_FLY` over a `.vcf.gz`, so a BGZF file and a tabix index beside it.
 struct OutputVcf {
     path: String,
-    header: VcfHeader,
+    /// Built once, not once per record: building one collects every id the header declares.
+    encoder: VcfEncoder<'static>,
     bgzf: htsjdk_bgzf::BgzfWriter<Vec<u8>>,
     index: TabixIndexCreator,
     /// The CALL file's dictionary, which `setReferenceDictionary` hands the index creator. It
@@ -486,9 +487,12 @@ impl OutputVcf {
             .into_iter()
             .map(|(name, length)| (name, length as i32))
             .collect();
+        // shortcut: the header the encoder borrows is leaked, once a run; hold it beside the
+        // encoder if a run ever writes more than one OUTPUT_VCF.
+        let header: &'static VcfHeader = Box::leak(Box::new(header));
         Ok(Self {
             path: format!("{output}{OUTPUT_VCF_FILE_EXTENSION}"),
-            header,
+            encoder: VcfEncoder::new(header).with_missing_fields(MissingFields::Allow),
             bgzf,
             index: TabixIndexCreator::new(TabixFormat::VCF),
             lengths,
@@ -573,8 +577,8 @@ impl OutputVcf {
             .attributes
             .push((CONTINGENCY_STATE_TAG.to_string(), Value::Str(value)));
 
-        let line = VcfEncoder::new(&self.header)
-            .with_missing_fields(MissingFields::Allow)
+        let line = self
+            .encoder
             .encode(&record)
             .map_err(|error| format!("{error:?}"))?;
         // `IndexingVariantContextWriter.add`: the position before the line is the feature's.
@@ -695,9 +699,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = picard_analysis::args::process().into_iter().collect();
     let truth_vcf = arg(&args, "TRUTH_VCF=").ok_or("TRUTH_VCF= is required")?;
     let call_vcf = arg(&args, "CALL_VCF=").ok_or("CALL_VCF= is required")?;
-    let output = arg(&args, "OUTPUT=")
-        .or_else(|| arg(&args, "O="))
-        .ok_or("OUTPUT= is required")?;
+    let output = arg(&args, "OUTPUT=").ok_or("OUTPUT= is required")?;
     let flag = |key: &str, default: bool| {
         arg(&args, key)
             .map(|v| picard_analysis::args::is_true(&v))

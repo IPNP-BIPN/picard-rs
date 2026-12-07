@@ -63,7 +63,7 @@ fn mean(h: &BTreeMap<i32, f64>) -> f64 {
 fn sd(h: &BTreeMap<i32, f64>, mean: f64) -> f64 {
     let mut total = 0.0;
     for v in h.values() {
-        total += (v - mean).powi(2);
+        total += jmath::strict_math::pow(v - mean, 2.0);
     }
     (total / (h.len().saturating_sub(1).max(1)) as f64).sqrt()
 }
