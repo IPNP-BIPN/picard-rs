@@ -5,4 +5,28 @@ This product is a Rust port of Picard (https://github.com/broadinstitute/picard)
 Copyright (c) 2017-2021 Broad Institute, licensed under the MIT License.
 It is not the official Picard and is not affiliated with or endorsed by the Broad Institute.
 
-The notices of the other projects whose code it ports are in THIRD-PARTY-NOTICES.
+picard-rs is under the MIT License (LICENSE), except that some of its files are translated
+from code licensed under the Apache License, Version 2.0. Those files keep that licence and
+their original copyright notice in their header, which tools/audit/apache_headers.py checks
+in CI. They are:
+
+- crates/picard-markduplicates/src/murmur3.rs: Murmur3, as htsjdk carries it.
+  Copyright (C) 2011 The Guava Authors.
+- crates/picard-analysis/src/math3.rs and theoretical_sensitivity.rs: Apache Commons Math 3.5,
+  whose NOTICE file reads:
+
+  Apache Commons Math
+  Copyright 2001-2015 The Apache Software Foundation
+
+  This product includes software developed at
+  The Apache Software Foundation (http://www.apache.org/).
+
+  This product includes software developed for Orekit by
+  CS Systèmes d'Information (http://www.c-s.fr/)
+  Copyright 2010-2012 CS Systèmes d'Information
+
+picard-rs also links htsjdk-rs, whose NOTICE lists the Apache-2.0 files it carries
+(htsjdk's CRAM implementation, Murmur3 and Commons Math).
+
+The Apache License 2.0 text, and the notices of the other projects whose code picard-rs
+ports, are in THIRD-PARTY-NOTICES.
