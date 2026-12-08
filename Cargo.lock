@@ -451,9 +451,9 @@ dependencies = [
 
 [[package]]
 name = "crc32fast"
-version = "1.5.0"
+version = "1.5.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9481c1c90cbf2ac953f07c8d4a58aa3945c425b7185c9154d67a65e4230da511"
+checksum = "fd9ae8fcb3ea71b0b26338b4ffb13006bb175de8fd07921089a906ce7e5e6945"
 dependencies = [
  "cfg-if",
 ]
@@ -1494,11 +1494,12 @@ dependencies = [
 
 [[package]]
 name = "noodles-bgzf"
-version = "0.53.0"
+version = "0.54.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "49afecf3d87ea6d470322baba6023f3304aaa63f399cf9cc19f27e68e6f6a4e0"
+checksum = "7db3607b7eae53a5b5daf67bbcf8171b08869cff1d884bf486a11b0dc0bfa9bd"
 dependencies = [
  "bytes",
+ "crc32fast",
  "crossbeam-channel",
  "libdeflater",
  "rayon",
