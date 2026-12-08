@@ -66,6 +66,7 @@ pub struct Declared {
 /// Refuses the process's command line the way Picard would, or prints the help it asked for, and
 /// exits; returns when the tool should run. Every binary calls this first.
 pub fn check(tool: &str) {
+    crate::remote::stage_and_rerun();
     crate::args::set_tool(tool);
     // The words as typed: the banner prints them so, `i=x` and not `-INPUT x`.
     let args: Vec<String> = std::env::args().skip(1).collect();

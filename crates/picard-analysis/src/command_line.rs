@@ -333,7 +333,11 @@ pub fn argument(tool: &str, args: &[String], name: &str) -> Option<Option<String
 /// The arguments are this process's own. A tool picard-rs has no declarations for is a bug in the
 /// generated table, and it is reported as one rather than papered over.
 pub fn command_line(tool: &str) -> String {
-    let args: Vec<String> = crate::args::raw().into_iter().skip(1).collect();
+    // A run on staged copies records the words the user gave, `gs://` paths included, as Picard does.
+    let args: Vec<String> = match crate::remote::given_args() {
+        Some(given) => crate::args::from_barclay(tool, &given),
+        None => crate::args::raw().into_iter().skip(1).collect(),
+    };
     let options = tool_options(tool)
         .unwrap_or_else(|| panic!("no option declarations for {tool} in tool_options"));
     legacy_command_line(options, &args)
