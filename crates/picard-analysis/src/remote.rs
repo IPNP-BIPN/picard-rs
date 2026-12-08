@@ -40,6 +40,16 @@ fn tmp_dir(args: &[String]) -> std::path::PathBuf {
         .unwrap_or_else(std::env::temp_dir)
 }
 
+/// The words the user gave, for the staged run to record in `CL`: its own arguments name the copies.
+const GIVEN_ARGS: &str = "PICARD_RS_GIVEN_ARGS";
+const SEPARATOR: &str = "\u{1f}";
+
+/// The command line as the user gave it, in a run [`stage_and_rerun`] started on staged copies.
+pub fn given_args() -> Option<Vec<String>> {
+    let given = std::env::var(GIVEN_ARGS).ok()?;
+    Some(given.split(SEPARATOR).map(str::to_string).collect())
+}
+
 /// Returns when no argument is remote. Otherwise stages them, runs this same binary on the local
 /// paths, uploads the outputs if it succeeded, and exits with its status.
 pub fn stage_and_rerun() {
@@ -63,6 +73,7 @@ pub fn stage_and_rerun() {
     let status = std::env::current_exe().and_then(|program| {
         std::process::Command::new(program)
             .args(&staged.args)
+            .env(GIVEN_ARGS, args.join(SEPARATOR))
             .status()
     });
     let code = match status {
