@@ -1,7 +1,7 @@
 # 0016: Code taken from the JDK's implementation is rewritten from behaviour, or withdrawn
 
-Status: proposed, 2026-12-08. The withdrawal of the queryname order below changes what SortSam and
-MergeSamFiles do on malformed input, and is Benjamin's call.
+Status: accepted, 2026-12-08. The withdrawal of the queryname order below changes what SortSam and
+MergeSamFiles do on malformed input; Benjamin accepted it on 2026-12-08.
 
 ## Context
 
@@ -67,6 +67,7 @@ saying so.
 
 - SortSam and MergeSamFiles with `SORT_ORDER=queryname` refuse records flagged both or neither
   first and second of pair. Picard sorts them, or throws.
+  [known-limits.md](../known-limits.md) lists it.
 - Java PR: does not apply to the rewrite. A candidate for Picard, not prepared: reject paired
   records flagged both or neither first and second of pair before a queryname sort, since the
   comparator cannot order them.
