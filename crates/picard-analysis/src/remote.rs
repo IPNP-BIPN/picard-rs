@@ -107,4 +107,14 @@ mod tests {
         assert_eq!(tmp_dir(&args), std::path::PathBuf::from("/scratch"));
         assert!(holds_remote(&args[2]) && !holds_remote(&args[1]));
     }
+
+    #[test]
+    fn the_given_words_reach_the_staged_run() {
+        let given = ["--INPUT", "gs://b/x y.interval_list", "OUTPUT=s3://b/o"];
+        // The only test that sets this variable, so no other test sees it change.
+        std::env::set_var(GIVEN_ARGS, given.join(SEPARATOR));
+        assert_eq!(given_args().unwrap(), given);
+        std::env::remove_var(GIVEN_ARGS);
+        assert_eq!(given_args(), None);
+    }
 }
