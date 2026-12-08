@@ -1,9 +1,9 @@
 //! Conformance for `AddOATag` (SAM -> BAM) against Picard 3.4.0.
 //!
 //! The corpus carries a SAM and the BAM Picard produced by tagging it with `USE_JDK_DEFLATER=true`.
-//! The port stamps the same input and writes a BAM through htsjdk-rs's `BamWriter`, which must
-//! reproduce the BAM byte-for-byte. This joins the multicore per-record transform to a byte-identical
-//! BAM write.
+//! The port stamps the same input and writes a BAM, which must inflate to the bytes Picard's BAM
+//! inflates to: the same header and records. The deflate bytes are not compared (htsjdk-rs decision
+//! 0055). This joins the multicore per-record transform to the BAM write.
 
 use std::io::Read;
 
@@ -63,20 +63,40 @@ fn payload(kind: &str) -> String {
 }
 
 #[test]
-fn the_oa_tagged_bam_is_byte_identical() {
+fn the_oa_tagged_bam_inflates_to_picards() {
     let ours = add_oa_to_bam(&unescape(&payload("sam"))).unwrap();
     let theirs = from_hex(&payload("bam"));
+    assert!(
+        ours.ends_with(&BGZF_EOF),
+        "the BAM has no BGZF end-of-file block"
+    );
+    let (ours, theirs) = (inflate(&ours), inflate(&theirs));
     assert_eq!(
         ours.len(),
         theirs.len(),
-        "byte length differs: ours={} picard={}",
+        "inflated length differs: ours={} picard={}",
         ours.len(),
         theirs.len()
     );
     if let Some(at) = ours.iter().zip(&theirs).position(|(a, b)| a != b) {
         panic!(
-            "first byte differs at offset {at}: ours={:#04x} picard={:#04x}",
+            "first inflated byte differs at offset {at}: ours={:#04x} picard={:#04x}",
             ours[at], theirs[at]
         );
     }
 }
+
+/// The BAM as it inflates: header and records, whatever deflater made the blocks.
+fn inflate(bgzf: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    noodles_bgzf::io::Reader::new(bgzf)
+        .read_to_end(&mut out)
+        .expect("a BGZF stream");
+    out
+}
+
+/// The 28-byte empty block the SAM specification ends every BGZF file with.
+const BGZF_EOF: [u8; 28] = [
+    0x1f, 0x8b, 0x08, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0x06, 0x00, 0x42, 0x43, 0x02, 0x00,
+    0x1b, 0x00, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+];
