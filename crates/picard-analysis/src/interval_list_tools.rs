@@ -120,22 +120,28 @@ fn dictionary(interval_list: &str) -> (Vec<(String, i32)>, Vec<String>) {
     (sequences, sq_lines)
 }
 
-/// The output `@HD` line, which `doWork` takes from `result.getHeader()`. When `unsorted` (the
-/// header went through `setSortOrder(unsorted)`), any existing `SO` is rewritten to `SO:unsorted`
-/// after `VN`; otherwise the first input's `@HD` is emitted verbatim (a single-`INPUT` reduce, or
-/// `INTERSECT`/`SUBTRACT` whose `intersection` clones the left header unchanged).
+/// The output `@HD` line, which `doWork` takes from `result.getHeader()`. `IntervalList.write`
+/// encodes it with `SAMTextHeaderCodec.encode(writer, header)`, which drops the input `VN` and
+/// writes `VN:1.6` (`SAMFileHeader.CURRENT_VERSION`) first, then the other tags in input order.
+/// When `unsorted` (the header went through `setSortOrder(unsorted)`), any existing `SO` is
+/// rewritten to `SO:unsorted` at the end.
 fn output_hd(first_input: &str, unsorted: bool) -> String {
     let hd = first_input
         .lines()
         .find(|l| l.starts_with("@HD"))
-        .unwrap_or("@HD\tVN:1.6");
-    if !unsorted {
-        return hd.to_string();
+        .unwrap_or("@HD");
+    let mut fields = vec!["@HD", "VN:1.6"];
+    fields.extend(
+        hd.split('\t')
+            .skip(1)
+            .filter(|f| !f.starts_with("VN:") && !(unsorted && f.starts_with("SO:"))),
+    );
+    if unsorted {
+        fields.push("SO:unsorted");
     }
-    let mut fields: Vec<&str> = hd.split('\t').filter(|f| !f.starts_with("SO:")).collect();
-    fields.push("SO:unsorted");
     fields.join("\t")
 }
+
 /// `IntervalList.intersection(list1, list2)`: for each interval of `list2`, intersect it with every
 /// overlapping interval of `list1`, then `uniqued()`. The result names read
 /// `"{list2-name} intersection {list1-name}"`.
@@ -532,6 +538,19 @@ mod tests {
     const IN2: &str = "@HD\tVN:1.6\n@SQ\tSN:chr1\tLN:100\nchr1\t5\t15\t+\tB\nchr1\t61\t70\t+\tD\n";
     const UNSORTED: &str = "@HD\tVN:1.6\tSO:unsorted\n@SQ\tSN:chr1\tLN:100\n";
     const NOSORT: &str = "@HD\tVN:1.6\n@SQ\tSN:chr1\tLN:100\n";
+
+    #[test]
+    fn output_header_is_written_at_the_current_version() {
+        // SAMTextHeaderCodec.encode replaces the input VN with 1.6 and keeps the other tags.
+        let old = "@HD\tSO:coordinate\tVN:1.5\n@SQ\tSN:chr1\tLN:100\nchr1\t1\t10\t+\tA\n";
+        let out = interval_list_tools(&[old], &[], &Options::default()).unwrap();
+        assert!(
+            out.starts_with("@HD\tVN:1.6\tSO:coordinate\n@SQ\t"),
+            "{out}"
+        );
+        let out = interval_list_tools(&[old, IN2], &[], &Options::default()).unwrap();
+        assert!(out.starts_with("@HD\tVN:1.6\tSO:unsorted\n"), "{out}");
+    }
 
     #[test]
     fn concat_sorted_orders_by_coordinate() {

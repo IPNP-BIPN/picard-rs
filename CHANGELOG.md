@@ -26,6 +26,8 @@ The reference stays Picard 3.5.0, on htsjdk 5.0.0 through htsjdk-rs `2116a33`.
 
 ### Fixed
 
+- IntervalListTools writes `@HD VN:1.6`, as htsjdk's header codec does, whatever version the
+  input list carried.
 - Damaged Illumina, BPM and tile-metrics files, and ignored write errors, fail as in Picard.
 - `.clocs` and `_pos.txt` cluster positions are read.
 - Audit findings: the write-time BAI, MarkDuplicates barcodes and UMIs, SortVcf inputs, interval
