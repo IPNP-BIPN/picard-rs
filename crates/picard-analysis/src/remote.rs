@@ -15,6 +15,18 @@ fn is_output(name: &str) -> bool {
     name.contains("output") || matches!(name.as_str(), "o" | "m" | "metrics_file")
 }
 
+/// How a remote value is staged. `URI` is a `String` CreateSequenceDictionary writes into `UR:`
+/// and never opens, so a URL there stays as it is.
+// shortcut: `Kind::Text` covers String and PicardHtsPath alike, so the non-path options are named;
+// add one here if another String option takes URLs.
+fn role(name: Option<&str>) -> Role {
+    match name {
+        Some(name) if matches!(name.to_ascii_uppercase().as_str(), "URI" | "UR") => Role::Remote,
+        Some(name) if is_output(name) => Role::Output,
+        _ => Role::Unknown,
+    }
+}
+
 fn holds_remote(word: &str) -> bool {
     htsjdk_nio::is_remote(word)
         || word
@@ -57,10 +69,7 @@ pub fn stage_and_rerun() {
     if !args.iter().any(|word| holds_remote(word)) {
         return;
     }
-    let staged = htsjdk_nio::stage::stage(&args, &tmp_dir(&args), |name, _| match name {
-        Some(name) if is_output(name) => Role::Output,
-        _ => Role::Unknown,
-    });
+    let staged = htsjdk_nio::stage::stage(&args, &tmp_dir(&args), |name, _| role(name));
     let staged = match staged {
         Ok(staged) => staged,
         Err(error) => {
@@ -68,6 +77,10 @@ pub fn stage_and_rerun() {
             std::process::exit(1);
         }
     };
+    if staged.args == args {
+        let _ = staged.finish(false);
+        return;
+    }
     // shortcut: the child's output streams through unchanged, so a message names the local copy
     // rather than the URL; capture and `Staged::rewrite` it if that matters to a caller.
     let status = std::env::current_exe().and_then(|program| {
@@ -106,6 +119,15 @@ mod tests {
             .collect();
         assert_eq!(tmp_dir(&args), std::path::PathBuf::from("/scratch"));
         assert!(holds_remote(&args[2]) && !holds_remote(&args[1]));
+    }
+
+    #[test]
+    fn a_uri_is_text_not_a_file() {
+        assert_eq!(role(Some("URI")), Role::Remote);
+        assert_eq!(role(Some("UR")), Role::Remote);
+        assert_eq!(role(Some("OUTPUT")), Role::Output);
+        assert_eq!(role(Some("REFERENCE_SEQUENCE")), Role::Unknown);
+        assert_eq!(role(None), Role::Unknown);
     }
 
     #[test]
