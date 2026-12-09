@@ -229,13 +229,14 @@ pub fn main_for(tool: Tool) {
     let reference = one(&args, "REFERENCE_SEQUENCE", Some("R"))
         .map(str::to_string)
         .unwrap_or_else(|| fail("Argument 'REFERENCE_SEQUENCE' is required"));
+    let chart = one(&args, "CHART_OUTPUT", Some("CHART"))
+        .filter(|_| tool == Tool::NonZero)
+        .map(str::to_string);
     // Optional since Picard 3.5.0, which refuses it only where there is no R.
-    if tool == Tool::NonZero {
-        crate::metrics_cli::refuse_chart_without_r(
-            "CollectWgsMetricsWithNonZeroCoverage",
-            one(&args, "CHART_OUTPUT", Some("CHART")).is_some(),
-        );
-    }
+    crate::metrics_cli::refuse_chart_without_r(
+        "CollectWgsMetricsWithNonZeroCoverage",
+        chart.is_some(),
+    );
     let theoretical_output =
         optional_path(&args, "THEORETICAL_SENSITIVITY_OUTPUT", None).map(|p| p.to_string());
     // `ALLELE_FRACTION`: a collection appended to its default, emptied by `null`.
@@ -521,8 +522,21 @@ pub fn main_for(tool: Tool) {
             fail(&format!("{e}"));
         }
     }
-    // The non-zero tool then draws its chart through R. The chart is a rendering of the file
-    // just written and is not ported; the metrics are the tool's answer.
+    // The non-zero tool then draws its chart, after the sensitivity file as in `doWork`.
+    if let Some(chart) = chart {
+        if histograms[..2].iter().any(|(_, bins)| bins.is_empty()) {
+            crate::r_charts::nothing_to_plot(tool.name());
+        } else {
+            crate::r_charts::chart(
+                tool.name(),
+                crate::r_charts::Script::WgsHistogram,
+                &output,
+                &chart,
+                &input,
+                &crate::r_charts::plot_subtitle(&header),
+            );
+        }
+    }
 }
 
 /// `File.getAbsolutePath`: the path against the working directory, not resolved further.

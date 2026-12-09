@@ -8,9 +8,9 @@
 //! reads and `ALIGNED_READS_ONLY` drops unmapped ones, and the array's fixtures make both
 //! observable.
 //!
-//! `CHART_OUTPUT` is required by the reference and is accepted here, but nothing is written to it:
-//! Picard renders that PDF by shelling out to R, which is a rendering of the metrics file rather
-//! than the tool's answer. The array compares the metrics file, which is what both sides compute.
+//! `CHART_OUTPUT` is drawn by R from the metrics file, as Picard draws it, and is skipped with a
+//! warning where there is no R (`r_charts`). The array compares the metrics file, which is what
+//! both sides compute.
 
 use htsjdk_bam::header::SamHeader;
 use htsjdk_bam::record::BamRecord;
@@ -124,9 +124,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     for header in picard_analysis::command_line::default_headers("CollectBaseDistributionByCycle") {
         file.add_header(&header);
     }
-    for metric in collector.finish() {
-        file.add_metric(&metric);
+    let metrics = collector.finish();
+    for metric in &metrics {
+        file.add_metric(metric);
     }
     std::fs::write(&output, file.write())?;
+    if metrics.is_empty() {
+        picard_analysis::r_charts::nothing_to_plot("CollectBaseDistributionByCycle");
+    } else if let Some(chart) = arg(&args, "CHART_OUTPUT=").or_else(|| arg(&args, "CHART=")) {
+        picard_analysis::r_charts::chart(
+            "CollectBaseDistributionByCycle",
+            picard_analysis::r_charts::Script::BaseDistributionByCycle,
+            &output,
+            &chart,
+            &input,
+            &picard_analysis::r_charts::plot_subtitle(&header),
+        );
+    }
     Ok(())
 }

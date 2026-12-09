@@ -508,6 +508,34 @@ jobs:
           fi
           grep -c 'rev = "' Cargo.toml
 
+  charts-with-r:
+    name: The charts, drawn by R
+    # R is optional for the port (docs/plots.md), so the test job has none and checks that a chart
+    # is skipped without it. This one installs R with ggplot2 and cowplot only, and requires every
+    # chart to be drawn: a PDF with the pages Picard's script gives.
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: nasm, and R with ggplot2 and cowplot
+        run: |
+          sudo apt-get update -qq || echo "apt refresh incomplete; the install below is the gate"
+          sudo apt-get install -y -qq nasm r-base-core r-cran-ggplot2 r-cran-cowplot
+          Rscript -e 'library(ggplot2); library(cowplot)'
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          # Pinned; must match rust-toolchain.toml.
+          toolchain: "1.98.0"
+
+      - uses: Swatinem/rust-cache@v2
+
+      - run: cargo test --release -p picard-analysis --test r_charts_end_to_end
+        env:
+          PICARD_RS_REQUIRE_R: "1"
+
 # {{ORACLE_JOBS}}
 
   benchmark:
