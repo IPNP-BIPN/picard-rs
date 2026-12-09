@@ -23,7 +23,7 @@ fn fixture(dir: &Path) {
                 .wrapping_add(1442695040888963407);
             // GC content that drifts along the contig, so the GC chart has more than one window.
             let gc = (state >> 33) % 100 < 30 + (i * 40 / LENGTH) as u64;
-            let pick = (state >> 40) % 2 == 0;
+            let pick = (state >> 40).is_multiple_of(2);
             match (gc, pick) {
                 (true, true) => b'G',
                 (true, false) => b'C',

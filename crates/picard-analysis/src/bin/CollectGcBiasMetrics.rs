@@ -122,7 +122,7 @@ fn main() {
             &[
                 r::absolute(&output),
                 r::absolute(&summary_output),
-                r::chart_path(&chart),
+                r::chart_path(chart),
                 window.to_string(),
             ],
         );
