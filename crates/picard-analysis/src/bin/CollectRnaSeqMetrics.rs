@@ -15,7 +15,8 @@
 //!   `unknown` unit made the first time a record names none;
 //! * `finish`: every unit's row and its normalized-coverage histogram, in unit order.
 //!
-//! The chart is R's and is not drawn.
+//! The chart is drawn by R, as Picard draws it, and skipped with a warning where there is no R
+//! (`r_charts`).
 
 use std::collections::HashSet;
 
@@ -304,5 +305,22 @@ fn main() {
         thrown(&format!(
             "htsjdk.samtools.SAMException: Could not write to file {output}: {e}"
         ));
+    }
+    if let Some(chart) = args.get("CHART_OUTPUT") {
+        if file
+            .histograms
+            .iter()
+            .any(|histogram| !histogram.is_empty())
+        {
+            use picard_analysis::r_charts as r;
+            r::chart(
+                TOOL,
+                r::Script::RnaSeqCoverage,
+                &output,
+                chart,
+                &input,
+                &r::plot_subtitle(&header),
+            );
+        }
     }
 }
