@@ -6,11 +6,12 @@
 //! `MergingIterator` keeps one `ComparableIterator` per input in a `java.util.PriorityQueue`,
 //! ordered by `VariantContextComparator` over each iterator's next record -- contig index, then
 //! start, and nothing else. Two records at one position compare equal, and a `PriorityQueue` is a
-//! binary heap whose `siftUp` stops at an equal parent and whose `siftDown` prefers the left child
-//! of two equal ones, so which of them comes out first depends on where the heap happened to put
-//! each iterator. Measured on the oracle with two inputs meeting at three positions: the first
-//! input's record came first at two of them and the second's at the third. The heap below is
-//! `PriorityQueue`'s own `offer` and `poll`, step for step, so the order is the same.
+//! binary heap that moves a new element up only past a strictly greater parent and moves a
+//! replaced root down towards the left of two equal children, so which of them comes out first
+//! depends on where the heap happened to put each iterator. Measured on the oracle with two inputs
+//! meeting at three positions: the first input's record came first at two of them and the
+//! second's at the third. The merge uses [`PriorityQueue`](crate::priority_queue::PriorityQueue),
+//! written from those tie rules (decision 0016), so the order is the same.
 //!
 //! # An unsorted input is noticed only when it goes backwards
 //!
@@ -20,82 +21,7 @@
 
 use std::cmp::Ordering;
 
-/// `java.util.PriorityQueue` over indices, with a comparison that can throw.
-///
-/// Only `offer` and `poll` are ported, which is all `MergingIterator` calls.
-pub struct JavaPriorityQueue {
-    queue: Vec<usize>,
-}
-
-impl JavaPriorityQueue {
-    pub fn new() -> Self {
-        Self { queue: Vec::new() }
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.queue.is_empty()
-    }
-
-    /// `offer`: append, then `siftUpComparable`.
-    pub fn offer<E>(
-        &mut self,
-        item: usize,
-        compare: &mut impl FnMut(usize, usize) -> Result<Ordering, E>,
-    ) -> Result<(), E> {
-        let mut k = self.queue.len();
-        self.queue.push(item);
-        while k > 0 {
-            let parent = (k - 1) >> 1;
-            let e = self.queue[parent];
-            if compare(item, e)? != Ordering::Less {
-                break;
-            }
-            self.queue[k] = e;
-            k = parent;
-        }
-        self.queue[k] = item;
-        Ok(())
-    }
-
-    /// `poll`: take the head, move the last element to it, then `siftDownComparable`.
-    pub fn poll<E>(
-        &mut self,
-        compare: &mut impl FnMut(usize, usize) -> Result<Ordering, E>,
-    ) -> Result<Option<usize>, E> {
-        if self.queue.is_empty() {
-            return Ok(None);
-        }
-        let result = self.queue[0];
-        let x = self.queue.pop().expect("not empty");
-        let n = self.queue.len();
-        if n > 0 {
-            let mut k = 0;
-            let half = n >> 1;
-            while k < half {
-                let mut child = (k << 1) + 1;
-                let mut c = self.queue[child];
-                let right = child + 1;
-                if right < n && compare(c, self.queue[right])? == Ordering::Greater {
-                    child = right;
-                    c = self.queue[child];
-                }
-                if compare(x, c)? != Ordering::Greater {
-                    break;
-                }
-                self.queue[k] = c;
-                k = child;
-            }
-            self.queue[k] = x;
-        }
-        Ok(Some(result))
-    }
-}
-
-impl Default for JavaPriorityQueue {
-    fn default() -> Self {
-        Self::new()
-    }
-}
+use crate::priority_queue::PriorityQueue;
 
 /// Why a merge stopped.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -144,11 +70,11 @@ pub fn merge_streams<T, E>(
     mut emit: impl FnMut(&T),
 ) -> Option<MergeFailure<E>> {
     let mut heads: Vec<Option<T>> = (0..inputs).map(&mut next).collect();
-    let mut queue = JavaPriorityQueue::new();
+    let mut queue = PriorityQueue::new();
 
     macro_rules! peek_compare {
         ($heads:expr) => {
-            |a: usize, b: usize| {
+            |&a: &usize, &b: &usize| {
                 compare(
                     $heads[a].as_ref().expect("a queued input has an item"),
                     $heads[b].as_ref().expect("a queued input has an item"),

@@ -181,8 +181,9 @@ measurements.
 
 ## Reporting a difference
 
-If a file from picard-rs differs from Picard's (run with the two arguments above), that is a bug,
-and the most useful issue this project can receive. Please
+[docs/known-limits.md](docs/known-limits.md) lists where picard-rs refuses input on purpose.
+Otherwise, if a file from picard-rs differs from Picard's (run with the two arguments above), that
+is a bug, and the most useful issue this project can receive. Please
 [open an issue](https://github.com/IPNP-BIPN/picard-rs/issues/new) with the tool, the full
 command line, and if possible a small input that reproduces it.
 

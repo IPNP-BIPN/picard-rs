@@ -39,6 +39,7 @@ use crate::duplicate_set::{
     compare, duplicate_sets, library_ids, read_coordinate, track_set, SetMarking,
 };
 use crate::java_hash_map::JavaHashMap;
+use crate::kahan_sum::kahan_sum;
 use crate::mark_duplicates::{Options, Record, ScoringStrategy, Tally};
 
 /// `UmiUtil.ALLOWED_UMI`: `^[ATCGNatcgn-]*$`.
@@ -198,28 +199,10 @@ fn integer_hash_order(first_seen: &[usize]) -> Vec<usize> {
     table.into_iter().flatten().collect()
 }
 
-/// `Collectors.summingDouble`, JDK 17: Kahan's compensated sum, and the final subtraction.
-fn summing_double(values: impl Iterator<Item = f64>) -> f64 {
-    let (mut sum, mut compensation, mut simple) = (0.0f64, 0.0f64, 0.0f64);
-    for value in values {
-        let tmp = value - compensation;
-        let velvel = sum + tmp;
-        compensation = (velvel - sum) - tmp;
-        sum = velvel;
-        simple += value;
-    }
-    let tmp = sum - compensation;
-    if tmp.is_nan() && simple.is_infinite() {
-        simple
-    } else {
-        tmp
-    }
-}
-
 /// `UmiMetrics.effectiveNumberOfBases`: Shannon entropy over a `Histogram`'s bins, in base four.
 fn effective_number_of_bases(histogram: &BTreeMap<String, f64>) -> f64 {
     let total: f64 = histogram.values().sum();
-    let entropy = summing_double(histogram.values().map(|value| {
+    let entropy = kahan_sum(histogram.values().map(|value| {
         let p = value / total;
         -p * jmath::math::log(p)
     }));
