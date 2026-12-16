@@ -65,7 +65,8 @@ RUN_FRAME = re.compile(
 NORMALISATIONS = {
     "bgzf-content": ("decode", "a BGZF file compared as the bytes it inflates to (decisions 0001, 0029)"),
     "program-records": ("mask", "the @PG lines of a BAM's or an interval list's header"),
-    "metrics-header": ("mask", "a metrics file's `# <tool>` command line and `# Started on` lines"),
+    "metrics-command-line": ("mask", "a metrics file's `# <tool> <command line>` line"),
+    "start-time": ("mask", "a metrics file's `# Started on` line"),
     "line-prefixes": ("mask", "the lines the manifest's strip_line_prefixes names (`##fileDate=`)"),
     "error-log-time": ("mask", "the time stamp of an htsjdk `Log` line"),
     "run-frame": ("mask", "the run's banners, memory report and help footer around a log answer"),
@@ -655,7 +656,8 @@ EXTRA_PREFIXES = []
 def canonical(text, tool):
     """Strip the two lines every metrics file carries that no two runs can share."""
     payload = "\\n".join(text.split("\n"))
-    for rule, prefixes in (("metrics-header", [f"# {tool}", "# Started on:"]), ("line-prefixes", EXTRA_PREFIXES)):
+    for rule, prefixes in (("metrics-command-line", [f"# {tool}"]), ("start-time", ["# Started on:"]),
+                           ("line-prefixes", EXTRA_PREFIXES)):
         if prefixes:
             stripped = [{"rule": "strip_line_prefixes", "prefixes": list(prefixes)}]
             payload = noted(rule, payload, comparator.canonicalize("output", payload, stripped))

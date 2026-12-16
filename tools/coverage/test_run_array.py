@@ -30,7 +30,7 @@ assert run_array.outcome(1, "", "picard.PicardException: Could not find a format
 # Every rewrite is declared, and the ones the texts above went through were noted.
 import re  # noqa: E402
 source = (Path(__file__).parent / "run_array.py").read_text()
-used = set(re.findall(r'note(?:d)?\("([a-z-]+)"', source)) | {"metrics-header", "line-prefixes"}
+used = set(re.findall(r'note(?:d)?\("([a-z-]+)"', source)) | {"metrics-command-line", "start-time", "line-prefixes"}
 assert used == set(run_array.NORMALISATIONS), used ^ set(run_array.NORMALISATIONS)
 assert {"run-frame", "error-log-time", "hashset-order"} <= run_array.FIRED, run_array.FIRED
 try:
@@ -40,7 +40,7 @@ except KeyError:
     pass
 run_array.FIRED.clear()
 assert run_array.canonical("# T --INPUT x\n# Started on: now\nA\n", "T") == "A\\n"
-assert run_array.FIRED == {"metrics-header"}, run_array.FIRED
+assert run_array.FIRED == {"metrics-command-line", "start-time"}, run_array.FIRED
 run_array.FIRED.clear()
 run_array.canonical("A\n", "T")
 assert run_array.FIRED == set(), run_array.FIRED
