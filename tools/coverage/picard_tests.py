@@ -173,8 +173,8 @@ def run(options):
 
 def fold(results, tools):
     """Per tool: what Picard's tests ran, what was replayed, matched, and why the rest was not. A
-    row the reference did not reproduce is `unreproduced`, never matched. A tool no test source
-    names is `{}`."""
+    row the reference did not reproduce is `unreproduced`, never matched. A tool no test runs from
+    its command line is `{}`."""
     data = json.loads(INVOCATIONS.read_text())
     excluded = exclusions()
     folded, unattributed = {}, []
@@ -205,7 +205,9 @@ def fold(results, tools):
     for found in folded.values():
         found["diverged"].sort()
         found["unreproduced"].sort()
-    for tool in sorted(set(data.get("untested", [])) & tools):
+    # No test class, or test classes that only call the tool's Java methods (ViewSamTest's
+    # writeSamText, GtcToVcfTest's helpers): no command line to replay.
+    for tool in sorted((set(data.get("untested", [])) | set(data["classes"].values())) & tools):
         folded.setdefault(tool, {})
     return {"source": data["source"], "tools": dict(sorted(folded.items())), "unattributed": sorted(unattributed)}
 
