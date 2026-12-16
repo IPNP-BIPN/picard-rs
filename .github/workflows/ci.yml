@@ -30,6 +30,9 @@ jobs:
       code: ${{ steps.diff.outputs.code }}
       packages: ${{ steps.diff.outputs.packages }}
       full: ${{ github.event_name != 'pull_request' && github.event_name != 'push' || contains(github.event.pull_request.labels.*.name, 'full-ci') }}
+      # Picard's own tests replayed alone (16 shards): what `full` runs, or a pull request labelled
+      # `picard-tests`.
+      replay: ${{ github.event_name != 'pull_request' && github.event_name != 'push' || contains(github.event.pull_request.labels.*.name, 'full-ci') || contains(github.event.pull_request.labels.*.name, 'picard-tests') }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -376,20 +379,20 @@ jobs:
           path: tools/fuzz/findings/
           if-no-files-found: ignore
 
-  test-resources:
-    name: "Picard's own tests, replayed on both sides (shard ${{ matrix.shard }}/8)"
-    # Criterion (1) of a bit-identical tool: every invocation Picard 3.5.0's tests make of a ported
-    # tool, read out of src/test/java by tools/coverage/test_resources.py (committed as
-    # tools/coverage/test_resources/picard.json), runs against the pinned oracle and the port on
-    # the tests' own testdata/. A divergence is a finding, not a red build; measured.json is frozen
-    # from the merge job's artefact, never from a local run.
+  picard-tests:
+    name: "Picard's own tests, replayed on both sides (shard ${{ matrix.shard }}/16)"
+    # The `tests` criterion of the 100% column: every tool run Picard 3.5.0's src/test/java makes,
+    # read statically by gatk-rs's extractor and, where a test builds its input in Java, taken
+    # from a capture of Picard's own test run (tools/coverage/picard_tests/picard.json, vendored),
+    # runs against the pinned oracle and the port. measured.json is frozen from the merge job's
+    # artefact, never from a local run.
     needs: [changes, oracle-image]
-    if: needs.changes.outputs.full == 'true'
+    if: needs.changes.outputs.replay == 'true'
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        shard: [0, 1, 2, 3, 4, 5, 6, 7]
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
     steps:
       - uses: actions/checkout@v7
 
@@ -397,21 +400,32 @@ jobs:
         with:
           path: /tmp/oracle-image.tar
           key: picard-rs-oracle-${{ hashFiles('tools/oracle/**') }}
-          fail-on-cache-miss: true
 
-      - run: docker load -i /tmp/oracle-image.tar
+      - name: Load the oracle image
+        run: |
+          if [ -f /tmp/oracle-image.tar ]; then
+            docker load -i /tmp/oracle-image.tar
+          else
+            docker build --platform linux/amd64 -t picard-rs-oracle:3.5.0 tools/oracle
+          fi
 
       - name: Picard's sources at the pinned tag, read-only on both sides
-        # The oracle mounts the checkout read-only; the port gets the same, so a tool that writes
-        # beside its input is refused on both sides rather than dirtying the corpus.
         run: |
-          git clone -q --depth 1 --branch "$(python3 -c "import json; print(json.load(open('tools/coverage/test_resources/picard.json'))['source']['tag'])")" https://github.com/broadinstitute/picard.git picard-src
-          test "$(git -C picard-src rev-parse HEAD)" = "$(python3 -c "import json; print(json.load(open('tools/coverage/test_resources/picard.json'))['source']['sha'])")"
+          git clone -q --depth 1 --branch "$(python3 -c "import json; print(json.load(open('tools/coverage/picard_tests/picard.json'))['source']['tag'])")" https://github.com/broadinstitute/picard.git picard-src
+          test "$(git -C picard-src rev-parse HEAD)" = "$(python3 -c "import json; print(json.load(open('tools/coverage/picard_tests/picard.json'))['source']['sha'])")"
           chmod -R a-w picard-src
 
+      - name: The inputs Picard's tests build in Java, captured once
+        # 107 MB, one file or directory per content digest, from a capture of Picard 3.5.0's Gradle
+        # test run (gatk-rs tools/coverage/picard_capture). Too large for this repository, so a
+        # release asset, held to its digest.
+        run: |
+          curl -fsSL --retry 5 --retry-all-errors -o /tmp/inputs.tar.gz \
+            https://github.com/IPNP-BIPN/picard-rs/releases/download/picard-tests-inputs-3.5.0/picard-tests-inputs-3.5.0.tar.gz
+          echo "063574b6fb5e882f3efc17e4d369c7843d7ddb94d1f98f1ad04458484fa799c7  /tmp/inputs.tar.gz" | sha256sum -c -
+          mkdir picard-inputs && tar -xzf /tmp/inputs.tar.gz -C picard-inputs
+
       - name: nasm, which gkl-igzip needs to build
-        # The htsjdk-bgzf `gkl-igzip` feature assembles ISA-L, so every job that compiles the
-        # workspace needs an assembler; see the deflater job for why the feature stays on.
         run: |
           sudo apt-get update -qq || echo "apt refresh incomplete; the install below is the gate"
           sudo apt-get install -y -qq nasm
@@ -425,35 +439,49 @@ jobs:
 
       - run: cargo build --release --bins
 
-      - name: Replay this shard's tests
-        run: python3 tools/coverage/test_resources.py run --picard picard-src --port-dir target/release --shard ${{ matrix.shard }}/8 --out test-resources-shard-${{ matrix.shard }}.json
+      - name: Replay this shard's invocations
+        run: |
+          python3 tools/coverage/picard_tests.py run --picard picard-src --inputs picard-inputs \
+            --port-dir target/release --shard ${{ matrix.shard }}/16 --jobs 3 --out picard-tests-shard-${{ matrix.shard }}.json
 
       - uses: actions/upload-artifact@v7
+        if: always()
         with:
-          name: test-resources-shard-${{ matrix.shard }}
-          path: test-resources-shard-${{ matrix.shard }}.json
+          name: picard-tests-shard-${{ matrix.shard }}
+          path: picard-tests-shard-${{ matrix.shard }}.json
+          if-no-files-found: ignore
 
-  test-resources-measured:
-    name: "Picard's own tests: merge the shards into measured.json"
-    needs: test-resources
+  picard-tests-measured:
+    name: "Picard's own tests: the shards folded, held to the committed measurement"
+    needs: [changes, picard-tests]
+    if: always() && needs.changes.outputs.replay == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
 
       - uses: actions/download-artifact@v8
         with:
-          pattern: test-resources-shard-*
+          pattern: picard-tests-shard-*
           merge-multiple: true
 
-      - run: python3 tools/coverage/test_resources.py merge test-resources-shard-*.json
+      - name: Fold the shards
+        run: |
+          test "$(ls picard-tests-shard-*.json | wc -l)" = 16
+          git show HEAD:tools/coverage/picard_tests/measured.json > /tmp/committed.json 2>/dev/null || echo '{}' > /tmp/committed.json
+          python3 tools/coverage/picard_tests.py merge picard-tests-shard-*.json
 
       - name: Publish the candidate measurement
-        # Frozen by copying this artefact's measured.json over
-        # tools/coverage/test_resources/measured.json, then `test_resources.py report`.
+        # Frozen by copying this artefact's measured.json over tools/coverage/picard_tests/measured.json.
+        if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: candidate-test-resources
-          path: tools/coverage/test_resources/measured.json
+          name: candidate-picard-tests
+          path: |
+            tools/coverage/picard_tests/measured.json
+            picard-tests-shard-*.json
+
+      - name: The committed measurement is the one this run produces
+        run: python3 tools/coverage/picard_tests.py compare /tmp/committed.json tools/coverage/picard_tests/measured.json picard-tests-shard-*.json
 
   coverage:
     name: "Argument coverage: the covering array against both sides"
@@ -1685,8 +1713,8 @@ jobs:
       - determinism
       - deflater
       - fuzz
-      - test-resources
-      - test-resources-measured
+      - picard-tests
+      - picard-tests-measured
       - coverage
       - test
       - oracle-image
