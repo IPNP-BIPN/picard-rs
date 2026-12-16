@@ -64,9 +64,13 @@ pub fn given_args() -> Option<Vec<String>> {
 
 /// Returns when no argument is remote. Otherwise stages them, runs this same binary on the local
 /// paths, uploads the outputs if it succeeded, and exits with its status.
-pub fn stage_and_rerun() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+pub fn stage_and_rerun(tool: &str) {
+    let given: Vec<String> = std::env::args().skip(1).collect();
+    let args = local_uris(tool, &given);
     if !args.iter().any(|word| holds_remote(word)) {
+        if args != given {
+            std::process::exit(rerun(&args, &given));
+        }
         return;
     }
     let staged = htsjdk_nio::stage::stage(&args, &tmp_dir(&args), |name, _| role(name));
@@ -83,19 +87,7 @@ pub fn stage_and_rerun() {
     }
     // shortcut: the child's output streams through unchanged, so a message names the local copy
     // rather than the URL; capture and `Staged::rewrite` it if that matters to a caller.
-    let status = std::env::current_exe().and_then(|program| {
-        std::process::Command::new(program)
-            .args(&staged.args)
-            .env(GIVEN_ARGS, args.join(SEPARATOR))
-            .status()
-    });
-    let code = match status {
-        Ok(status) => status.code().unwrap_or(1),
-        Err(error) => {
-            eprintln!("Exception in thread \"main\" java.io.IOException: {error}");
-            1
-        }
-    };
+    let code = rerun(&staged.args, &given);
     if let Err(error) = staged.finish(code == 0) {
         eprintln!(
             "Exception in thread \"main\" java.io.IOException: the output could not be uploaded: {error}"
@@ -103,6 +95,48 @@ pub fn stage_and_rerun() {
         std::process::exit(1);
     }
     std::process::exit(code);
+}
+
+/// This same binary run on `args`, recording `given` for `CL`; its exit status.
+fn rerun(args: &[String], given: &[String]) -> i32 {
+    let status = std::env::current_exe().and_then(|program| {
+        std::process::Command::new(program)
+            .args(args)
+            .env(GIVEN_ARGS, given.join(SEPARATOR))
+            .status()
+    });
+    match status {
+        Ok(status) => status.code().unwrap_or(1),
+        Err(error) => {
+            eprintln!("Exception in thread \"main\" java.io.IOException: {error}");
+            1
+        }
+    }
+}
+
+/// A `file:` URI given to a `PicardHtsPath` or `HtsPath` option as the local path it names, which
+/// is what the reference opens (`toPath()`); a `File` option takes the words as a relative path, so
+/// it is left as it is. `CL` keeps the URI as given.
+fn local_uris(tool: &str, words: &[String]) -> Vec<String> {
+    words
+        .iter()
+        .map(|word| {
+            let Some((name, value)) = word.split_once('=') else {
+                return word.clone();
+            };
+            let path = value
+                .strip_prefix("file://")
+                .or_else(|| value.strip_prefix("file:"));
+            let class = crate::argument_check::full_name(tool, &name.to_uppercase())
+                .and_then(|full| crate::argument_check::option_class(tool, full));
+            match (path, class) {
+                (Some(path), Some("picard.nio.PicardHtsPath" | "htsjdk.io.HtsPath")) => {
+                    format!("{name}={path}")
+                }
+                _ => word.clone(),
+            }
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -119,6 +153,21 @@ mod tests {
             .collect();
         assert_eq!(tmp_dir(&args), std::path::PathBuf::from("/scratch"));
         assert!(holds_remote(&args[2]) && !holds_remote(&args[1]));
+    }
+
+    #[test]
+    fn a_file_uri_is_its_path_for_an_hts_path_only() {
+        let words: Vec<String> = ["I=file:/a/x.bam", "OUTPUT=file:///b/y.bam", "P=0.5"]
+            .iter()
+            .map(|word| word.to_string())
+            .collect();
+        assert_eq!(
+            local_uris("DownsampleSam", &words),
+            ["I=/a/x.bam", "OUTPUT=/b/y.bam", "P=0.5"]
+        );
+        // MergeSamFiles takes INPUT as a `String`, not a path option: left as given.
+        let file: Vec<String> = vec!["INPUT=file:/a/x.bam".into()];
+        assert_eq!(local_uris("MergeSamFiles", &file), file);
     }
 
     #[test]

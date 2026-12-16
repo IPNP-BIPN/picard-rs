@@ -7,8 +7,8 @@ the sources can be followed and taken from a capture of Picard's own Gradle test
 builds its input in Java (`SamFileTester`, `SAMRecordSetBuilder`). gatk-rs replays the 17 Picard
 tools it carries under `gatk <Tool>`; this replays every tool picard-rs's manifest names, against
 `java -jar picard.jar <Tool>` in the oracle image and against the port, with `test_resources.py`'s
-runners: the oracle in the container at `/work/fixtures` + `/work/out`, the port on the host with
-`PICARD_RS_PATH_MAP` and every path it prints mapped back, as every picard-rs measurement does.
+runners for the reference (`java -jar picard.jar` in the oracle image at `/work/fixtures` + `/work/out`)
+and the port run in a container at the same mounts and working directory, so no path differs.
 
 Each invocation is replayed on its own. What the test made before the tool ran is made once, then
 copied to both sides, so a date or a hash order in it is not compared: the directories and empty
@@ -128,6 +128,21 @@ def set_up(invocation, picard, inputs, base):
             earlier + "true"], side="reference", container=container)
 
 
+def port(invocation, picard, out_dir, entry, options):
+    """The port in a container at the reference's mounts, with the reference's working directory:
+    every path it prints or writes, a BAM's `@PG CL` inside BGZF blocks included, is the one the
+    reference printed or wrote, so nothing is mapped back."""
+    cli = " ".join(shlex.quote(t) for t in invocation["args"])
+    container = f"picard-rs-port-{os.getpid()}-{os.urandom(4).hex()}"
+    result = run_array.run_captured([
+        "docker", "run", "--rm", "--name", container, "--platform", options.port_platform,
+        "-v", f"{picard}:{tr.ROOT}:ro", "-v", f"{out_dir}:{tr.OUT}",
+        "-v", f"{Path(options.port_dir).resolve()}:/work/bin:ro", "-w", tr.ROOT,
+        "--entrypoint", "/bin/sh", options.port_image, "-c", f"/work/bin/{shlex.quote(entry['port'])} {cli}",
+    ], container=container)
+    return result, lambda text: text
+
+
 def replay(invocation, options, entry):
     picard, inputs = Path(options.picard).resolve(), Path(options.inputs).resolve()
     with tr.scratch_dir("picard-tests-") as tmp:
@@ -138,8 +153,7 @@ def replay(invocation, options, entry):
         shutil.copytree(base, theirs, symlinks=True)
         shutil.copytree(base, ours, symlinks=True)
         code, reference = tr.side_answer(lambda: tr.oracle(invocation, picard, theirs, entry), invocation, theirs, entry)
-        port_code, answer = tr.side_answer(lambda: tr.port(invocation, picard, ours, entry, options.port_dir),
-                                           invocation, ours, entry)
+        port_code, answer = tr.side_answer(lambda: port(invocation, picard, ours, entry, options), invocation, ours, entry)
     result = {"id": invocation["id"], "tool": invocation["tool"], "reference_exit": code, "port_exit": port_code,
               "matched": answer == reference, "reproduced": reproduced(invocation, code),
               "reference": reference[:4000], "port": answer[:4000]}
@@ -293,6 +307,8 @@ def main(argv):
     two.add_argument("--picard", required=True, help="the pinned Picard checkout, mounted read-only")
     two.add_argument("--inputs", required=True, help="the captured inputs, one file or directory per digest")
     two.add_argument("--port-dir", required=True, help="where every tool's port binary is, as the manifest names it")
+    two.add_argument("--port-image", default=run_array.IMAGE, help="the image the port runs in, at the oracle's mounts")
+    two.add_argument("--port-platform", default=run_array.PLATFORM)
     two.add_argument("--shard", default="0/1")
     two.add_argument("--jobs", type=int, default=2)
     two.add_argument("--tool", action="append")
