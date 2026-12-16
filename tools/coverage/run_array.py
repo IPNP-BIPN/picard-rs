@@ -344,7 +344,9 @@ def run_oracle(tool, row_args, workdir, on_stdout=False, strip_pg=False, output_
         container=container,
     )
     text = stream_answer(result, on_stdout) if on_stdout else read_output(out_dir, strip_pg, output_name)
-    return result.returncode, text, first_error(result.stderr or result.stdout)
+    # The refusal's line is read only for a refusal: an accepted row compares its output, and reading
+    # its log anyway would report the masks of a line nothing compares.
+    return result.returncode, text, first_error(result.stderr or result.stdout) if result.returncode else ""
 
 
 # The lines Picard's command line wraps every run in on standard error: htsjdk's start-up log
@@ -586,7 +588,7 @@ def run_port(binary, row_args, workdir, on_stdout=False, strip_pg=False, output_
     # afterwards left a message that had been truncated mid-path.
     raw = (result.stderr or result.stdout)
     raw = raw.replace(str(fixtures), "/work/fixtures").replace(str(out_dir), "/work/out")
-    message = first_error(raw)
+    message = first_error(raw) if result.returncode else ""
     # The port ran against host paths because that is where the fixtures were mounted, so a
     # refusal that names its input names a path the reference could never print. MergeSamFiles is
     # the first tool to reproduce one ("Merging with interval but file is not indexed: <file>"),
