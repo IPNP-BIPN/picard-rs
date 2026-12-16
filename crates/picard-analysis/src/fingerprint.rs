@@ -1862,14 +1862,20 @@ pub fn fingerprint_sam_input(
             }
         }
         if shown {
-            // The header's read group, by its place, which is its place among `groups` too.
+            // The header's read group, by its place, which is its place among `groups` too; the
+            // header maps an id to the last read group of that id.
             let read_group = match r.tags.find(Tag::new(b"RG")).as_deref() {
-                Some(TagValue::Str(id)) => header.read_groups.iter().position(|g| g.id == *id),
+                Some(TagValue::Str(id)) => header.read_groups.iter().rposition(|g| g.id == *id),
                 _ => None,
             };
             reads.push((r.read_name.into_boxed_str(), read_group));
         }
     }
+    // Fingerprints are keyed by their details: a later read group with equal details replaces the
+    // earlier one's fingerprint, so the reads of either go to the later one.
+    let canonical: Vec<usize> = (0..groups.len())
+        .map(|i| groups.iter().rposition(|g| g.1 == groups[i].1).unwrap_or(i))
+        .collect();
     let mut used: foldhash::HashSet<&str> = foldhash::HashSet::default();
     let mut found = false;
     for ((contig, pos), pile) in loci.iter().zip(&piles) {
@@ -1899,7 +1905,7 @@ pub fn fingerprint_sam_input(
             found = true;
             if used.insert(name) {
                 let at = match rg {
-                    Some(at) => *at,
+                    Some(at) => canonical[*at],
                     None => groups
                         .iter()
                         .position(|(g, _, _)| g.is_none())
