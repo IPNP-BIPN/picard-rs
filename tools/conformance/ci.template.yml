@@ -422,7 +422,7 @@ jobs:
         run: |
           curl -fsSL --retry 5 --retry-all-errors -o /tmp/inputs.tar.gz \
             https://github.com/IPNP-BIPN/picard-rs/releases/download/picard-tests-inputs-3.5.0/picard-tests-inputs-3.5.0.tar.gz
-          echo "063574b6fb5e882f3efc17e4d369c7843d7ddb94d1f98f1ad04458484fa799c7  /tmp/inputs.tar.gz" | sha256sum -c -
+          echo "103c5397c7bd17b0ecdb932ef34535bda5c9ec3241ab6ff0a7a19495a0f4e175  /tmp/inputs.tar.gz" | sha256sum -c -
           mkdir picard-inputs && tar -xzf /tmp/inputs.tar.gz -C picard-inputs
 
       - name: nasm, which gkl-igzip needs to build
