@@ -536,7 +536,13 @@ pub fn mark_sets(
         }
         let iteration = integer_hash_order(&first_seen);
 
-        let library = records[representative].library.to_string();
+        // `getReadGroup().getLibrary()`, not the marking's fallback: a read group with no LB keys
+        // its metrics by null, which the file writes as an empty LIBRARY.
+        // shortcut: a read group whose LB is literally "Unknown Library" is keyed as one with none.
+        let library = match &*records[representative].library {
+            "Unknown Library" => String::new(),
+            library => library.to_string(),
+        };
         if !metrics_index.contains_key(&library) {
             metrics.push(UmiMetrics::new(&library));
             metrics_index.insert(library.clone(), metrics.len() - 1);

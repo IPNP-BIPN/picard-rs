@@ -162,7 +162,18 @@ impl Input {
                 .and_then(|mut f| f.read_to_end(&mut raw))
                 .map_err(InputError::Io)?;
             let text = String::from_utf8(raw).map_err(InputError::Utf8)?;
-            let (header, records) = read_sam_with(&text, stringency).map_err(InputError::Sam)?;
+            let (header, mut records) =
+                read_sam_with(&text, stringency).map_err(InputError::Sam)?;
+            // `SAMRecord.setReadString` runs `SAMUtils.normalizeBases`: upper case, `.` as `N`. A
+            // BAM's 4-bit bases are upper case already.
+            for record in &mut records {
+                for base in &mut record.read_bases {
+                    *base = match base.to_ascii_uppercase() {
+                        b'.' => b'N',
+                        upper => upper,
+                    };
+                }
+            }
             // shortcut: a SAM is not validated; SAMLineParser's checks are their own port.
             return Ok(Input {
                 header,

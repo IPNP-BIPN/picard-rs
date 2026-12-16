@@ -33,6 +33,7 @@ use std::collections::{BTreeMap, HashMap};
 use htsjdk_metrics::file::{MetricBean, MetricsFile as MetricsWriter, Value as CellValue};
 use htsjdk_metrics::format::{format_double, format_long};
 use jmath::to_string::double_to_string as java_double_to_string;
+use jmath::to_string::float_to_string as java_float_to_string;
 use picard_analysis::java_hash_map::string_hash_code;
 use picard_analysis::metrics_cli::{absolute, refuse_validation, thrown};
 
@@ -45,40 +46,202 @@ enum Kind {
     Int,
     Long,
     Str,
+    Float,
+    /// `Integer`, `Double`, `Boolean`: an empty cell is `null` rather than a failure.
+    BoxedInt,
+    BoxedDouble,
+    BoxedBool,
+    /// `Iso8601Date`.
+    Date,
     /// An enum, by the names it accepts.
     Enum(&'static [&'static str]),
 }
 
 /// The metric classes this reader knows, each with its public fields in `getFields()` order.
-const CLASSES: &[(&str, &[(&str, Kind)])] = &[(
-    "picard.analysis.InsertSizeMetrics",
-    &[
-        ("MEDIAN_INSERT_SIZE", Kind::Double),
-        ("MODE_INSERT_SIZE", Kind::Double),
-        ("MEDIAN_ABSOLUTE_DEVIATION", Kind::Double),
-        ("MIN_INSERT_SIZE", Kind::Int),
-        ("MAX_INSERT_SIZE", Kind::Int),
-        ("MEAN_INSERT_SIZE", Kind::Double),
-        ("STANDARD_DEVIATION", Kind::Double),
-        ("READ_PAIRS", Kind::Long),
-        ("PAIR_ORIENTATION", Kind::Enum(&["FR", "RF", "TANDEM"])),
-        ("WIDTH_OF_10_PERCENT", Kind::Int),
-        ("WIDTH_OF_20_PERCENT", Kind::Int),
-        ("WIDTH_OF_30_PERCENT", Kind::Int),
-        ("WIDTH_OF_40_PERCENT", Kind::Int),
-        ("WIDTH_OF_50_PERCENT", Kind::Int),
-        ("WIDTH_OF_60_PERCENT", Kind::Int),
-        ("WIDTH_OF_70_PERCENT", Kind::Int),
-        ("WIDTH_OF_80_PERCENT", Kind::Int),
-        ("WIDTH_OF_90_PERCENT", Kind::Int),
-        ("WIDTH_OF_95_PERCENT", Kind::Int),
-        ("WIDTH_OF_99_PERCENT", Kind::Int),
-        // MultilevelMetrics.
-        ("SAMPLE", Kind::Str),
-        ("LIBRARY", Kind::Str),
-        ("READ_GROUP", Kind::Str),
-    ],
-)];
+const CLASSES: &[(&str, &[(&str, Kind)])] = &[
+    (
+        "picard.analysis.InsertSizeMetrics",
+        &[
+            ("MEDIAN_INSERT_SIZE", Kind::Double),
+            ("MODE_INSERT_SIZE", Kind::Double),
+            ("MEDIAN_ABSOLUTE_DEVIATION", Kind::Double),
+            ("MIN_INSERT_SIZE", Kind::Int),
+            ("MAX_INSERT_SIZE", Kind::Int),
+            ("MEAN_INSERT_SIZE", Kind::Double),
+            ("STANDARD_DEVIATION", Kind::Double),
+            ("READ_PAIRS", Kind::Long),
+            ("PAIR_ORIENTATION", Kind::Enum(&["FR", "RF", "TANDEM"])),
+            ("WIDTH_OF_10_PERCENT", Kind::Int),
+            ("WIDTH_OF_20_PERCENT", Kind::Int),
+            ("WIDTH_OF_30_PERCENT", Kind::Int),
+            ("WIDTH_OF_40_PERCENT", Kind::Int),
+            ("WIDTH_OF_50_PERCENT", Kind::Int),
+            ("WIDTH_OF_60_PERCENT", Kind::Int),
+            ("WIDTH_OF_70_PERCENT", Kind::Int),
+            ("WIDTH_OF_80_PERCENT", Kind::Int),
+            ("WIDTH_OF_90_PERCENT", Kind::Int),
+            ("WIDTH_OF_95_PERCENT", Kind::Int),
+            ("WIDTH_OF_99_PERCENT", Kind::Int),
+            // MultilevelMetrics.
+            ("SAMPLE", Kind::Str),
+            ("LIBRARY", Kind::Str),
+            ("READ_GROUP", Kind::Str),
+        ],
+    ),
+    (
+        "picard.analysis.WgsMetrics",
+        &[
+            ("GENOME_TERRITORY", Kind::Long),
+            ("MEAN_COVERAGE", Kind::Double),
+            ("SD_COVERAGE", Kind::Double),
+            ("MEDIAN_COVERAGE", Kind::Double),
+            ("MAD_COVERAGE", Kind::Double),
+            ("PCT_EXC_ADAPTER", Kind::Double),
+            ("PCT_EXC_MAPQ", Kind::Double),
+            ("PCT_EXC_DUPE", Kind::Double),
+            ("PCT_EXC_UNPAIRED", Kind::Double),
+            ("PCT_EXC_BASEQ", Kind::Double),
+            ("PCT_EXC_OVERLAP", Kind::Double),
+            ("PCT_EXC_CAPPED", Kind::Double),
+            ("PCT_EXC_TOTAL", Kind::Double),
+            ("PCT_1X", Kind::Double),
+            ("PCT_5X", Kind::Double),
+            ("PCT_10X", Kind::Double),
+            ("PCT_15X", Kind::Double),
+            ("PCT_20X", Kind::Double),
+            ("PCT_25X", Kind::Double),
+            ("PCT_30X", Kind::Double),
+            ("PCT_40X", Kind::Double),
+            ("PCT_50X", Kind::Double),
+            ("PCT_60X", Kind::Double),
+            ("PCT_70X", Kind::Double),
+            ("PCT_80X", Kind::Double),
+            ("PCT_90X", Kind::Double),
+            ("PCT_100X", Kind::Double),
+            ("FOLD_80_BASE_PENALTY", Kind::Double),
+            ("FOLD_90_BASE_PENALTY", Kind::Double),
+            ("FOLD_95_BASE_PENALTY", Kind::Double),
+            ("HET_SNP_SENSITIVITY", Kind::Double),
+            ("HET_SNP_Q", Kind::Double),
+        ],
+    ),
+    (
+        "picard.analysis.CollectRawWgsMetrics$RawWgsMetrics",
+        &[
+            ("GENOME_TERRITORY", Kind::Long),
+            ("MEAN_COVERAGE", Kind::Double),
+            ("SD_COVERAGE", Kind::Double),
+            ("MEDIAN_COVERAGE", Kind::Double),
+            ("MAD_COVERAGE", Kind::Double),
+            ("PCT_EXC_ADAPTER", Kind::Double),
+            ("PCT_EXC_MAPQ", Kind::Double),
+            ("PCT_EXC_DUPE", Kind::Double),
+            ("PCT_EXC_UNPAIRED", Kind::Double),
+            ("PCT_EXC_BASEQ", Kind::Double),
+            ("PCT_EXC_OVERLAP", Kind::Double),
+            ("PCT_EXC_CAPPED", Kind::Double),
+            ("PCT_EXC_TOTAL", Kind::Double),
+            ("PCT_1X", Kind::Double),
+            ("PCT_5X", Kind::Double),
+            ("PCT_10X", Kind::Double),
+            ("PCT_15X", Kind::Double),
+            ("PCT_20X", Kind::Double),
+            ("PCT_25X", Kind::Double),
+            ("PCT_30X", Kind::Double),
+            ("PCT_40X", Kind::Double),
+            ("PCT_50X", Kind::Double),
+            ("PCT_60X", Kind::Double),
+            ("PCT_70X", Kind::Double),
+            ("PCT_80X", Kind::Double),
+            ("PCT_90X", Kind::Double),
+            ("PCT_100X", Kind::Double),
+            ("FOLD_80_BASE_PENALTY", Kind::Double),
+            ("FOLD_90_BASE_PENALTY", Kind::Double),
+            ("FOLD_95_BASE_PENALTY", Kind::Double),
+            ("HET_SNP_SENSITIVITY", Kind::Double),
+            ("HET_SNP_Q", Kind::Double),
+        ],
+    ),
+    (
+        "picard.arrays.CollectArraysVariantCallingMetrics$ArraysVariantCallingDetailMetrics",
+        &[
+            ("CHIP_WELL_BARCODE", Kind::Str),
+            ("SAMPLE_ALIAS", Kind::Str),
+            ("ANALYSIS_VERSION", Kind::BoxedInt),
+            ("CHIP_TYPE", Kind::Str),
+            ("AUTOCALL_PF", Kind::BoxedBool),
+            ("AUTOCALL_DATE", Kind::Date),
+            ("IMAGING_DATE", Kind::Date),
+            ("IS_ZCALLED", Kind::BoxedBool),
+            ("GTC_CALL_RATE", Kind::BoxedDouble),
+            ("AUTOCALL_GENDER", Kind::Str),
+            ("FP_GENDER", Kind::Str),
+            ("REPORTED_GENDER", Kind::Str),
+            ("GENDER_CONCORDANCE_PF", Kind::BoxedBool),
+            ("HET_PCT", Kind::Double),
+            ("CLUSTER_FILE_NAME", Kind::Str),
+            ("P95_GREEN", Kind::BoxedInt),
+            ("P95_RED", Kind::BoxedInt),
+            ("AUTOCALL_VERSION", Kind::Str),
+            ("ZCALL_VERSION", Kind::Str),
+            ("EXTENDED_MANIFEST_VERSION", Kind::Str),
+            ("HET_HOMVAR_RATIO", Kind::Double),
+            ("SCANNER_NAME", Kind::Str),
+            ("PIPELINE_VERSION", Kind::Str),
+            ("NUM_ASSAYS", Kind::Long),
+            ("NUM_NON_FILTERED_ASSAYS", Kind::Long),
+            ("NUM_FILTERED_ASSAYS", Kind::Long),
+            ("NUM_ZEROED_OUT_ASSAYS", Kind::Long),
+            ("NUM_SNPS", Kind::Long),
+            ("NUM_INDELS", Kind::Long),
+            ("NUM_CALLS", Kind::Long),
+            ("NUM_AUTOCALL_CALLS", Kind::Long),
+            ("NUM_NO_CALLS", Kind::Long),
+            ("NUM_IN_DB_SNP", Kind::Long),
+            ("NOVEL_SNPS", Kind::Long),
+            ("PCT_DBSNP", Kind::Float),
+            ("CALL_RATE", Kind::Float),
+            ("AUTOCALL_CALL_RATE", Kind::Float),
+            ("NUM_SINGLETONS", Kind::Long),
+        ],
+    ),
+    (
+        "picard.analysis.FingerprintingSummaryMetrics",
+        &[
+            ("READ_GROUP", Kind::Str),
+            ("SAMPLE", Kind::Str),
+            ("LL_EXPECTED_SAMPLE", Kind::Double),
+            ("LL_RANDOM_SAMPLE", Kind::Double),
+            ("LOD_EXPECTED_SAMPLE", Kind::Double),
+            ("HAPLOTYPES_WITH_GENOTYPES", Kind::Int),
+            ("HAPLOTYPES_CONFIDENTLY_CHECKED", Kind::Int),
+            ("HAPLOTYPES_CONFIDENTLY_MATCHING", Kind::Int),
+            ("HET_AS_HOM", Kind::Int),
+            ("HOM_AS_HET", Kind::Int),
+            ("HOM_AS_OTHER_HOM", Kind::Int),
+        ],
+    ),
+    (
+        "picard.arrays.CollectArraysVariantCallingMetrics$ArraysVariantCallingSummaryMetrics",
+        &[
+            ("NUM_ASSAYS", Kind::Long),
+            ("NUM_NON_FILTERED_ASSAYS", Kind::Long),
+            ("NUM_FILTERED_ASSAYS", Kind::Long),
+            ("NUM_ZEROED_OUT_ASSAYS", Kind::Long),
+            ("NUM_SNPS", Kind::Long),
+            ("NUM_INDELS", Kind::Long),
+            ("NUM_CALLS", Kind::Long),
+            ("NUM_AUTOCALL_CALLS", Kind::Long),
+            ("NUM_NO_CALLS", Kind::Long),
+            ("NUM_IN_DB_SNP", Kind::Long),
+            ("NOVEL_SNPS", Kind::Long),
+            ("PCT_DBSNP", Kind::Float),
+            ("CALL_RATE", Kind::Float),
+            ("AUTOCALL_CALL_RATE", Kind::Float),
+            ("NUM_SINGLETONS", Kind::Long),
+        ],
+    ),
+];
 
 /// A field's value, boxed the way reflection hands it over.
 #[derive(Clone, Debug, PartialEq)]
@@ -87,6 +250,8 @@ enum Value {
     Double(f64),
     Int(i32),
     Long(i64),
+    Float(f32),
+    Bool(bool),
     Str(String),
     Enum(String),
 }
@@ -99,6 +264,8 @@ impl Value {
             Value::Double(v) => java_double_to_string(*v),
             Value::Int(v) => v.to_string(),
             Value::Long(v) => v.to_string(),
+            Value::Float(v) => java_float_to_string(*v),
+            Value::Bool(v) => v.to_string(),
             Value::Str(s) | Value::Enum(s) => s.clone(),
         }
     }
@@ -110,6 +277,8 @@ impl Value {
             Value::Double(v) => format_double(*v),
             Value::Int(v) => format_long(i64::from(*v)),
             Value::Long(v) => format_long(*v),
+            Value::Float(v) => format_double(f64::from(*v)),
+            Value::Bool(v) => (if *v { "Y" } else { "N" }).to_string(),
             Value::Str(s) | Value::Enum(s) => s.clone(),
         }
     }
@@ -119,6 +288,7 @@ impl Value {
             Value::Double(v) => Some(*v),
             Value::Int(v) => Some(f64::from(*v)),
             Value::Long(v) => Some(*v as f64),
+            Value::Float(v) => Some(f64::from(*v)),
             _ => None,
         }
     }
@@ -128,6 +298,7 @@ impl Value {
         match (self, other) {
             // `Double.equals` compares the bits, so NaN equals NaN and 0.0 does not equal -0.0.
             (Value::Double(a), Value::Double(b)) => a.to_bits() == b.to_bits(),
+            (Value::Float(a), Value::Float(b)) => a.to_bits() == b.to_bits(),
             _ => self == other,
         }
     }
@@ -242,14 +413,35 @@ fn read_lines(text: &str) -> Vec<&str> {
 fn parse_value(text: &str, kind: Kind) -> Result<Value, Failure> {
     let number = || Failure(format!("For input string: \"{text}\""));
     Ok(match kind {
-        Kind::Double => {
+        Kind::Double | Kind::BoxedDouble => {
             if text == "?" || text == "-?" {
                 Value::Double(f64::NAN)
             } else {
                 Value::Double(java_parse_double(text).ok_or_else(number)?)
             }
         }
-        Kind::Int => Value::Int(text.parse().map_err(|_| number())?),
+        Kind::Float => {
+            if text == "?" || text == "-?" {
+                Value::Float(f32::NAN)
+            } else {
+                // `Float.parseFloat` rounds the decimal once, straight to a float.
+                let numeric = text.trim_matches(|c: char| c <= ' ');
+                let numeric = numeric
+                    .strip_suffix(['d', 'D', 'f', 'F'])
+                    .unwrap_or(numeric);
+                java_parse_double(text).ok_or_else(number)?;
+                Value::Float(numeric.parse::<f32>().map_err(|_| number())?)
+            }
+        }
+        Kind::BoxedBool => Value::Bool(
+            text.chars()
+                .next()
+                .is_some_and(|c| c.eq_ignore_ascii_case(&'Y')),
+        ),
+        // shortcut: an `Iso8601Date` is kept as its text, so two spellings of one instant differ;
+        // parse it if a metrics file ever writes a date other than as `Iso8601Date.toString`.
+        Kind::Date => Value::Str(text.to_string()),
+        Kind::Int | Kind::BoxedInt => Value::Int(text.parse().map_err(|_| number())?),
         Kind::Long => Value::Long(text.parse().map_err(|_| number())?),
         Kind::Str => Value::Str(text.to_string()),
         Kind::Enum(names) => {
@@ -363,6 +555,7 @@ fn read_metrics(path: &str) -> Result<MetricsFile, Failure> {
                         Kind::Double => Value::Double(0.0),
                         Kind::Int => Value::Int(0),
                         Kind::Long => Value::Long(0),
+                        Kind::Float => Value::Float(0.0),
                         _ => Value::Null,
                     })
                     .collect();
@@ -374,7 +567,7 @@ fn read_metrics(path: &str) -> Result<MetricsFile, Failure> {
                         ))
                     })?;
                     let value = if cell.is_empty() {
-                        if matches!(kind, Kind::Double | Kind::Int | Kind::Long) {
+                        if matches!(kind, Kind::Double | Kind::Int | Kind::Long | Kind::Float) {
                             return Err(Failure(format!(
                                 "Error setting field {label} on class of type {class_name}"
                             )));
@@ -930,6 +1123,17 @@ fn main() {
     };
 
     let status = if result == 0 { "equal" } else { "NOT equal" };
+    picard_analysis::vcf_io::log(
+        "INFO",
+        TOOL,
+        &format!(
+            "{} Metric files {} and {} are {status}",
+            comparison.metric_class_name, inputs[0], inputs[1]
+        ),
+    );
+    for difference in &comparison.differences {
+        picard_analysis::vcf_io::log_error(TOOL, difference);
+    }
     if let Some(output) = &output {
         let text = format!(
             "Comparison of {} metrics between files {} and {}\n\nMetrics are {status}\n\n{}",

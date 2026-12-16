@@ -66,13 +66,14 @@ pub struct Declared {
 /// Refuses the process's command line the way Picard would, or prints the help it asked for, and
 /// exits; returns when the tool should run. Every binary calls this first.
 pub fn check(tool: &str) {
-    crate::remote::stage_and_rerun();
+    crate::remote::stage_and_rerun(tool);
     crate::args::set_tool(tool);
     // The words as typed: the banner prints them so, `i=x` and not `-INPUT x`.
     let args: Vec<String> = std::env::args().skip(1).collect();
     // The runner hands the port `NAME=value` for a command line the reference was given as
     // `--NAME value`, and says so: the two parsers disagree on what is required.
-    let barclay_syntax = std::env::var_os("PICARD_RS_BARCLAY_SYNTAX").is_some();
+    let barclay_syntax =
+        std::env::var_os("PICARD_RS_BARCLAY_SYNTAX").is_some() || !is_legacy_style(&args);
     if let Some(answer) =
         answer(tool, &args).or_else(|| barclay_syntax.then(|| missing(tool, &args)).flatten())
     {
@@ -80,6 +81,13 @@ pub fn check(tool: &str) {
         eprint!("{}", answer.stderr);
         std::process::exit(answer.exit);
     }
+}
+
+/// `CommandLineSyntaxTranslater.isLegacyPicardStyle`: a `NAME=value` word, and no `-` word. Any
+/// other line, an empty one included, goes to Barclay's parser.
+fn is_legacy_style(args: &[String]) -> bool {
+    args.iter().any(|a| !a.starts_with('-') && a.contains('='))
+        && !args.iter().any(|a| a.starts_with('-'))
 }
 
 /// An embedded golden, inflated once per process.
@@ -146,6 +154,11 @@ pub fn full_name(tool: &str, name: &str) -> Option<&'static str> {
         (fields.len() == 4 && fields[0] == "legacy" && fields[1] == tool && fields[2] == name)
             .then(|| fields[3])
     })
+}
+
+/// The class of `tool`'s option `full`, as the declarations dump names it.
+pub fn option_class(tool: &str, full: &str) -> Option<&'static str> {
+    checked(tool, full).map(|option| option.class)
 }
 
 /// Whether `tool`'s option `full` is a `Boolean`, which Barclay reads as a flag.
@@ -584,6 +597,14 @@ mod tests {
 
     fn words(line: &[&str]) -> Vec<String> {
         line.iter().map(|w| w.to_string()).collect()
+    }
+
+    #[test]
+    fn the_parser_picard_picks() {
+        assert!(is_legacy_style(&words(&["I=x", "O=y"])));
+        assert!(!is_legacy_style(&words(&[])));
+        assert!(!is_legacy_style(&words(&["I=x", "--O", "y"])));
+        assert!(!is_legacy_style(&words(&["--INPUT", "x"])));
     }
 
     #[test]
