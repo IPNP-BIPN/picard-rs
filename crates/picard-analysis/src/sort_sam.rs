@@ -357,6 +357,21 @@ pub struct SortingCollection {
     runs: Vec<(u32, File)>,
 }
 
+/// `MAX_RECORDS_IN_RAM` and `TMP_DIR` as the command line has them.
+pub fn sorting_args(args: &[String]) -> Result<(usize, PathBuf), String> {
+    let max_records_in_ram = match crate::args::arg(args, "MAX_RECORDS_IN_RAM=") {
+        Some(value) => value
+            .parse()
+            .map_err(|_| format!("MAX_RECORDS_IN_RAM is not an integer: {value}"))?,
+        None => DEFAULT_MAX_RECORDS_IN_RAM,
+    };
+    // shortcut: the first TMP_DIR only, where htsjdk picks the one with the most free space.
+    let tmp_dir = crate::args::arg(args, "TMP_DIR=")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    Ok((max_records_in_ram, tmp_dir))
+}
+
 impl SortingCollection {
     pub fn new(compare: Compare, max_records_in_ram: usize, tmp_dir: PathBuf) -> Self {
         SortingCollection {
@@ -371,16 +386,7 @@ impl SortingCollection {
     /// [`Self::new`] at the `MAX_RECORDS_IN_RAM` and `TMP_DIR` a tool's arguments name, for a
     /// writer that sorts what it is handed (`presorted=false`).
     pub fn from_args(compare: Compare, args: &[String]) -> Result<Self, String> {
-        let max_records_in_ram = match crate::args::arg(args, "MAX_RECORDS_IN_RAM=") {
-            Some(value) => value
-                .parse()
-                .map_err(|_| format!("MAX_RECORDS_IN_RAM is not an integer: {value}"))?,
-            None => DEFAULT_MAX_RECORDS_IN_RAM,
-        };
-        // shortcut: the first TMP_DIR only, where htsjdk picks the one with the most free space.
-        let tmp_dir = crate::args::arg(args, "TMP_DIR=")
-            .map(PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir);
+        let (max_records_in_ram, tmp_dir) = sorting_args(args)?;
         Ok(SortingCollection::new(compare, max_records_in_ram, tmp_dir))
     }
 

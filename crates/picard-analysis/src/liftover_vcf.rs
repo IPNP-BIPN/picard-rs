@@ -39,6 +39,12 @@ impl LineSpool {
         }
     }
 
+    /// One of `MAX_RECORDS_IN_RAM` and `TMP_DIR` as the command line has them.
+    pub fn from_args(sort: bool, args: &[String]) -> Result<Self, String> {
+        let (max_records_in_ram, tmp_dir) = crate::sort_sam::sorting_args(args)?;
+        Ok(LineSpool::new(sort, max_records_in_ram, tmp_dir))
+    }
+
     pub fn add(&mut self, contig: u32, start: i64, line: &[u8]) -> std::io::Result<()> {
         if self.ram.len() == self.max_records_in_ram {
             self.spill()?;

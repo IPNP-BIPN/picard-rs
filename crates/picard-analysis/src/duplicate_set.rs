@@ -46,7 +46,7 @@ fn has_mapped_end(record: &Record) -> bool {
 }
 
 /// `Attr.ReadCoordinate`: the unclipped end the strand points away from.
-pub(crate) fn read_coordinate(record: &Record) -> i32 {
+pub fn read_coordinate(record: &Record) -> i32 {
     if record.reverse_strand() {
         record.unclipped_end()
     } else {
@@ -251,6 +251,54 @@ pub fn duplicate_sets(records: &[Record], options: &Options) -> Vec<Vec<usize>> 
         .into_iter()
         .map(|(set, _)| set)
         .collect()
+}
+
+/// A mapped primary record reduced to what the sets are cut on. Sorted as bytes, records come in
+/// [`compare`]'s order as far as the duplicate score, which moves no record between sets, so a tool
+/// that only counts in the sets can sort these outside memory and needs no more of the records.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SetKey(pub [u8; SetKey::LENGTH]);
+
+impl SetKey {
+    pub const LENGTH: usize = PLACE + 11;
+
+    pub fn of(record: &Record, library: u32) -> SetKey {
+        // An `i32`'s bytes in its own order.
+        let ordered = |value: i32| (value as u32 ^ 1 << 31).to_be_bytes();
+        let mut key = [0; SetKey::LENGTH];
+        key[..4].copy_from_slice(&library.to_be_bytes());
+        key[4..8].copy_from_slice(&ordered(record.reference_index));
+        key[8..PLACE].copy_from_slice(&ordered(read_coordinate(record)));
+        key[PLACE] = paired_orientation(record);
+        key[PLACE + 1..PLACE + 5].copy_from_slice(&ordered(mate_reference_index(record)));
+        key[PLACE + 5..PLACE + 9].copy_from_slice(&ordered(mate_coordinate(record)));
+        key[PLACE + 9] = u8::from(!record.paired());
+        key[PLACE + 10] = u8::from(has_unmapped_end(record));
+        SetKey(key)
+    }
+}
+
+/// How much of a [`SetKey`] is the library and the place, which all of a set share.
+pub const PLACE: usize = 12;
+
+/// Cuts sorted [`SetKey`]s, each with whatever follows it, into their sets.
+pub fn cut_sets<T: AsRef<[u8]>>(sorted: &[T]) -> impl Iterator<Item = &[T]> {
+    let mut rest = sorted;
+    std::iter::from_fn(move || {
+        let head = rest.first()?.as_ref();
+        let fragment = |key: &[u8]| matches!(key[PLACE], F | R);
+        let same = |key: &[u8]| {
+            key[..PLACE] == head[..PLACE]
+                && compare_orientation_collapsed(head[PLACE], key[PLACE]).is_eq()
+                && (fragment(head)
+                    || fragment(key)
+                    || key[PLACE + 1..PLACE + 9] == head[PLACE + 1..PLACE + 9])
+        };
+        let end = rest.iter().position(|key| !same(key.as_ref()));
+        let (set, after) = rest.split_at(end.unwrap_or(rest.len()));
+        rest = after;
+        Some(set)
+    })
 }
 
 /// The walk both readers of the sets share, `DuplicateSetIterator` with `preSorted = false`: the
@@ -473,4 +521,70 @@ pub fn mark_duplicate_sets_tracked(records: &[Record], options: &Options) -> Set
         );
     }
     marking
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mark_duplicates::Span;
+
+    /// The keys alone cut the sets the records do.
+    #[test]
+    fn sorted_keys_cut_the_same_sets() {
+        let mut state = 7u32;
+        let mut any = |of: u32| {
+            state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            (state >> 16) % of
+        };
+        let records: Vec<Record> = (0..4_000)
+            .map(|n| Record {
+                name: format!("read{n}"),
+                flags: [0, 1, 1, 1, 9][any(5) as usize]
+                    | [0, 0x10][any(2) as usize]
+                    | [0, 0x20][any(2) as usize]
+                    | [0x40, 0x80][any(2) as usize],
+                reference_index: any(2) as i32,
+                alignment_start: 10 + any(12) as i32,
+                span: Span {
+                    reference_length: 5,
+                    leading_clip: any(3) as i32,
+                    trailing_clip: any(3) as i32,
+                },
+                mate_reference_index: any(2) as i32,
+                mate_alignment_start: 10 + any(3) as i32,
+                mate_span: (any(4) != 0).then(|| Span {
+                    reference_length: 5 + any(2),
+                    ..Span::default()
+                }),
+                library: ["a", "b"][any(2) as usize].into(),
+                base_quality_score: any(50) as i16,
+                ..Record::default()
+            })
+            .collect();
+        let library = |record: &Record| u32::from(&*record.library == "b");
+        let mut keys: Vec<Vec<u8>> = (0u32..)
+            .zip(&records)
+            .map(|(n, record)| {
+                let key = SetKey::of(record, library(record)).0;
+                [&key[..], &n.to_be_bytes()].concat()
+            })
+            .collect();
+        keys.sort_unstable();
+        let index =
+            |key: &Vec<u8>| u32::from_be_bytes(key[SetKey::LENGTH..].try_into().unwrap()) as usize;
+        let cut: Vec<Vec<usize>> = cut_sets(&keys)
+            .map(|set| set.iter().map(index).collect())
+            .collect();
+        let mut sets = duplicate_sets(&records, &Options::default());
+        sets.iter_mut().for_each(|set| set.sort_unstable());
+        let cut: Vec<Vec<usize>> = cut
+            .into_iter()
+            .map(|mut set| {
+                set.sort_unstable();
+                set
+            })
+            .collect();
+        assert_eq!(cut, sets);
+        assert!(cut.len() < 3_000, "sets of more than one: {}", cut.len());
+    }
 }

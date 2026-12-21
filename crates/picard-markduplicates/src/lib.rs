@@ -208,7 +208,7 @@ pub fn base_quality_score(qualities: &[u8]) -> i16 {
 /// One record, reduced to what the two passes read. The cigar, the qualities and the mate cigar
 /// are kept as what is read of them ([`Span`], [`base_quality_score`] and the read length), so a
 /// file's worth of these holds no per-record allocation but the name.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Record {
     pub name: String,
     pub flags: u16,
