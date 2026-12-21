@@ -16,6 +16,7 @@ dbSNP's biallelic sites with a seeded trio of genotypes.
 import gzip
 import os
 import random
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -64,9 +65,11 @@ BIG.mkdir(parents=True, exist_ok=True)
 if not (D / "bench.bam").exists():
     keep_chr20 = ("BEGIN { FS = OFS = \"\\t\" } /^@SQ/ { if ($2 == \"SN:chr20\") print; next } /^@/ { print; next } "
                   "$3 == \"*\" || $3 == \"chr20\" { if ($7 == \"=\" || $7 == \"*\" || $7 == \"chr20\") print }")
+    source, made, index = (shlex.quote(str(p)) for p in (
+        SCALE / "NA12878.chr20.bam", D / "bench.tmp.bam", D / "bench.bam.bai"))
     subprocess.run(
-        f"samtools view -h -x SA {SCALE / 'NA12878.chr20.bam'} | awk '{keep_chr20}' "
-        f"| samtools view -b -@4 -o {D / 'bench.tmp.bam'} - && samtools index {D / 'bench.tmp.bam'} {D / 'bench.bam.bai'}",
+        f"samtools view -h -x SA {source} | awk '{keep_chr20}' "
+        f"| samtools view -b -@4 -o {made} - && samtools index {made} {index}",
         shell=True, check=True)
     os.rename(D / "bench.tmp.bam", D / "bench.bam")
 for name, target in (("bench.bai", "bench.bam.bai"), ("coord.bam", "bench.bam"), ("coord.bai", "bench.bam.bai")):
