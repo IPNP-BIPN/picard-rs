@@ -26,7 +26,6 @@ use htsjdk_bgzf::{BgzfWriter, DEFAULT_UNCOMPRESSED_BLOCK_SIZE};
 use rayon::prelude::*;
 
 use super::{carry, SortOrder};
-use crate::java_sort;
 
 const READ_PAIRED: u16 = 0x1;
 const READ_UNMAPPED: u16 = 0x4;
@@ -252,7 +251,7 @@ impl SortingCollection {
         SortingCollection {
             compare: order.encoded_comparator(),
             // The coordinate comparator is a total preorder, so every stable sort orders as the
-            // serial one does; the queryname one need not be (`java_sort`).
+            // serial one does; the queryname one need not be (decision 0016).
             parallel: order == SortOrder::Coordinate,
             max_records_in_ram: max_records_in_ram.max(1),
             tmp_dir,
@@ -386,7 +385,7 @@ impl SortingCollection {
 
 /// Sorts a batch's entries. Stable, so equal records keep input order (decision 0021).
 fn sort_entries(
-    entries: &mut Vec<Entry>,
+    entries: &mut [Entry],
     arenas: &[Vec<u8>],
     compare: Compare,
     parallel: bool,
@@ -396,9 +395,10 @@ fn sort_entries(
         entries.par_sort_by(by);
     } else if entries
         .iter()
-        .any(|entry| java_sort::orders_loosely(view(arenas, entry).flags()))
+        .any(|entry| super::orders_loosely(view(arenas, entry).flags()))
     {
-        java_sort::sort(entries, by)?;
+        // Not parallel means queryname, which cannot order these records (decision 0016).
+        return Err(super::UnorderableRecords.into());
     } else {
         entries.sort_by(by);
     }
@@ -1117,10 +1117,10 @@ mod tests {
                 }
             }
         }
-        for order in [SortOrder::Coordinate, SortOrder::Queryname] {
-            let whole = sorted_names(&sam, order, DEFAULT_MAX_RECORDS_IN_RAM).0;
-            assert_eq!(whole, sorted_decoded(&sam, order), "{order:?}");
-        }
+        // Coordinate only: these records include some the queryname comparator cannot order, which
+        // both sorts refuse (decision 0016).
+        let whole = sorted_names(&sam, SortOrder::Coordinate, DEFAULT_MAX_RECORDS_IN_RAM).0;
+        assert_eq!(whole, sorted_decoded(&sam, SortOrder::Coordinate));
         // The queryname comparator is not transitive over these flags (a record flagged both first
         // and second of pair is less and greater than its mate), so merged runs order as the merge
         // decides; the coordinate one is a total preorder, and spilling changes nothing.
@@ -1129,7 +1129,7 @@ mod tests {
     }
 
     /// FNV-1a over the records' `XI`s, in the order the queryname sort left them.
-    fn queryname_order_of(n: usize) -> Result<u64, crate::java_sort::ContractViolated> {
+    fn queryname_order_of(n: usize) -> Result<u64, crate::sort_sam::UnorderableRecords> {
         let (_, mut records) = read_sam(&every_field_varied(n)).unwrap();
         crate::sort_sam::sort_records(&mut records, SortOrder::Queryname.comparator())?;
         Ok(records.iter().fold(0xcbf29ce484222325, |hash, record| {
@@ -1141,14 +1141,21 @@ mod tests {
     }
 
     #[test]
-    fn records_the_queryname_comparator_cannot_order_sort_as_picard_sorts_them() {
-        // From `SortSam SORT_ORDER=queryname` in the Picard 3.5.0 oracle container, on these inputs.
-        assert_eq!(queryname_order_of(600), Ok(0x86a4751ccb9c398d));
-        assert_eq!(queryname_order_of(5000), Ok(0xedd22057bbe5cac1));
-        assert_eq!(
-            queryname_order_of(8000),
-            Err(crate::java_sort::ContractViolated)
-        );
+    fn records_the_queryname_comparator_cannot_order_are_refused() {
+        // `SortSam SORT_ORDER=queryname` in the Picard 3.5.0 oracle container, on these inputs,
+        // gives the orders 0x86a4751ccb9c398d (600) and 0xedd22057bbe5cac1 (5000), and throws
+        // "Comparison method violates its general contract!" (8000). Those orders are its sort
+        // algorithm's, which is not ported (decision 0016).
+        for n in [600, 5000, 8000] {
+            assert_eq!(
+                queryname_order_of(n),
+                Err(crate::sort_sam::UnorderableRecords),
+                "{n}"
+            );
+        }
+        // Coordinate order is a total preorder over the same records and sorts as before.
+        let (_, mut records) = read_sam(&every_field_varied(600)).unwrap();
+        crate::sort_sam::sort_records(&mut records, SortOrder::Coordinate.comparator()).unwrap();
     }
 
     /// `n` records with every field either comparator reads varied, so that each decides some pairs.

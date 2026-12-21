@@ -39,6 +39,7 @@
 //! This completes the `SamFileHeaderMerger` surface `MergeSamFiles` exercises.
 
 use std::collections::{HashMap, HashSet};
+use std::convert::Infallible;
 
 use htsjdk_bam::header::{ProgramRecord, ReadGroup, SamHeader, SequenceRecord};
 use htsjdk_bam::record::BamRecord;
@@ -46,14 +47,15 @@ use htsjdk_bam::sam_file::{read_sam, write_sam};
 use htsjdk_bam::tag::{Tag, TagValue};
 use htsjdk_bam::text_parse::ParseError;
 
+use crate::priority_queue::PriorityQueue;
 use crate::sort_sam::SortOrder;
 
 /// Why a merge could not run.
 #[derive(Debug)]
 pub enum MergeError {
     Parse(ParseError),
-    /// The sort threw, as `TimSort` does on records the comparator does not order.
-    Sort(crate::java_sort::ContractViolated),
+    /// The records include some the queryname comparator cannot order (decision 0016).
+    Sort(crate::sort_sam::UnorderableRecords),
     /// One input declares two `@RG` records with the same ID. `mergeReadGroups` throws
     /// `contains more than one RG with the same id`.
     DuplicateReadGroupId(String),
@@ -623,12 +625,13 @@ pub fn priority_merge(
 
 /// `MergingSamRecordIterator`: a `java.util.PriorityQueue` of the inputs keyed by each one's next
 /// record, polled one record at a time and offered back while it has more, holding one record per
-/// input. The queue's sift order is reproduced rather than a stable merge, because two heads the
-/// comparator calls equal leave in the heap's order, not in file order.
+/// input. The queue is [`PriorityQueue`], which breaks ties as the Java heap does, rather than a
+/// stable merge, because two heads the comparator calls equal leave in the heap's order, not in
+/// file order.
 pub struct PriorityMerge<I: Iterator<Item = BamRecord>> {
     rest: Vec<I>,
     heads: Vec<Option<BamRecord>>,
-    queue: Vec<usize>,
+    queue: PriorityQueue<usize>,
     compare: fn(&BamRecord, &BamRecord) -> std::cmp::Ordering,
 }
 
@@ -639,7 +642,7 @@ impl<I: Iterator<Item = BamRecord>> PriorityMerge<I> {
     ) -> Self {
         let heads = rest.iter_mut().map(Iterator::next).collect();
         let mut merge = PriorityMerge {
-            queue: Vec::with_capacity(rest.len()),
+            queue: PriorityQueue::new(),
             rest,
             heads,
             compare,
@@ -652,62 +655,44 @@ impl<I: Iterator<Item = BamRecord>> PriorityMerge<I> {
         merge
     }
 
-    fn order(&self, a: usize, b: usize) -> std::cmp::Ordering {
-        let head = |i: usize| self.heads[i].as_ref().expect("a queued input has a record");
-        (self.compare)(head(a), head(b))
+    /// `offer`: queues input `index`, keyed by its next record.
+    fn offer(&mut self, index: usize) {
+        // Borrow the queue mutably and the records immutably at once, as separate fields.
+        let PriorityMerge {
+            queue,
+            heads,
+            compare,
+            ..
+        } = self;
+        let Ok(()) = queue.offer(index, &mut by_head(heads, *compare));
     }
+}
 
-    /// `offer`: siftUp.
-    fn offer(&mut self, x: usize) {
-        let mut k = self.queue.len();
-        self.queue.push(x);
-        while k > 0 {
-            let parent = (k - 1) >> 1;
-            let e = self.queue[parent];
-            if self.order(x, e) != std::cmp::Ordering::Less {
-                break;
-            }
-            self.queue[k] = e;
-            k = parent;
-        }
-        self.queue[k] = x;
+/// The queue's comparator: two queued inputs compare as their next records do. A record
+/// comparator cannot throw here, so the error type is `Infallible` and the `let Ok(..)` patterns
+/// that unwrap it cannot fail.
+fn by_head(
+    heads: &[Option<BamRecord>],
+    compare: fn(&BamRecord, &BamRecord) -> std::cmp::Ordering,
+) -> impl FnMut(&usize, &usize) -> Result<std::cmp::Ordering, Infallible> + '_ {
+    move |&a, &b| {
+        let head = |i: usize| heads[i].as_ref().expect("a queued input has a record");
+        Ok(compare(head(a), head(b)))
     }
 }
 
 impl<I: Iterator<Item = BamRecord>> Iterator for PriorityMerge<I> {
     type Item = BamRecord;
 
+    /// `next`: `poll` the input whose record is smallest, hand that record out, and `offer` the
+    /// input back keyed by its following record if it has one.
     fn next(&mut self) -> Option<BamRecord> {
-        use std::cmp::Ordering;
-        if self.queue.is_empty() {
-            return None;
-        }
-        // `poll`: the head leaves, and the last element sifts down from the root.
-        let head = self.queue[0];
-        let last = self.queue.pop().expect("the queue is not empty");
-        let n = self.queue.len();
-        if n > 0 {
-            let mut k = 0;
-            while k < n >> 1 {
-                let mut child = 2 * k + 1;
-                let right = child + 1;
-                if right < n
-                    && self.order(self.queue[child], self.queue[right]) == Ordering::Greater
-                {
-                    child = right;
-                }
-                if self.order(last, self.queue[child]) != Ordering::Greater {
-                    break;
-                }
-                self.queue[k] = self.queue[child];
-                k = child;
-            }
-            self.queue[k] = last;
-        }
-        let next = self.rest[head].next();
-        let record = std::mem::replace(&mut self.heads[head], next);
-        if self.heads[head].is_some() {
-            self.offer(head);
+        let Ok(polled) = self.queue.poll(&mut by_head(&self.heads, self.compare));
+        let input = polled?;
+        let next = self.rest[input].next();
+        let record = std::mem::replace(&mut self.heads[input], next);
+        if self.heads[input].is_some() {
+            self.offer(input);
         }
         record
     }
