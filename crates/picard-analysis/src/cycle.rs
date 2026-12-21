@@ -44,14 +44,42 @@ fn skip(rec: &BamRecord, pf_reads_only: bool, aligned_reads_only: bool) -> bool 
         || rec.flags & (SECONDARY | SUPPLEMENTARY) != 0
 }
 
-/// `cycle = rc ? length - i : i + 1`, the convention both tools index by.
-fn cycle_of(reverse: bool, length: usize, i: usize) -> usize {
+/// Adds `amount` of each of a read's values to its cycle's sum: `cycle = rc ? length - i : i + 1`,
+/// the convention both tools index by, with `sums` starting at cycle one.
+fn add_by_cycle<T: std::ops::AddAssign>(
+    sums: &mut [T],
+    values: &[u8],
+    reverse: bool,
+    amount: impl Fn(u8) -> T,
+) {
+    // Two loops, so that each is one the compiler vectorises.
     if reverse {
-        length - i
+        for (sum, &value) in sums.iter_mut().rev().zip(values) {
+            *sum += amount(value);
+        }
     } else {
-        i + 1
+        for (sum, &value) in sums.iter_mut().zip(values) {
+            *sum += amount(value);
+        }
     }
 }
+
+/// How many reads reached each cycle, from how many there are of each length: all those at least
+/// as long. No read has a cycle zero.
+fn reads_by_cycle(lengths: &[i64]) -> Vec<i64> {
+    let mut counts = lengths.to_vec();
+    for cycle in (1..counts.len()).rev() {
+        counts[cycle - 1] += counts[cycle];
+    }
+    if let Some(zero) = counts.first_mut() {
+        *zero = 0;
+    }
+    counts
+}
+
+/// How many reads the narrow sums below hold before they go to the wide ones: as many as a byte
+/// counts, and as an `i16` holds qualities of.
+const FEW: usize = 255;
 
 fn is_second_of_pair(rec: &BamRecord) -> bool {
     rec.flags & READ_PAIRED != 0 && rec.flags & SECOND_OF_PAIR != 0
@@ -78,10 +106,46 @@ fn fastq_to_phred(s: &str) -> Vec<u8> {
 #[derive(Debug, Default)]
 struct QualityByCycle {
     use_original_qualities: bool,
-    first_totals: Vec<f64>,
-    first_counts: Vec<i64>,
-    second_totals: Vec<f64>,
-    second_counts: Vec<i64>,
+    first: QualitySums,
+    second: QualitySums,
+}
+
+/// One end's qualities summed by cycle.
+#[derive(Debug, Default)]
+struct QualitySums {
+    /// How many reads there are of each length.
+    lengths: Vec<i64>,
+    /// The sums but for the last few reads', whole numbers as the reference's doubles are.
+    totals: Vec<i64>,
+    few: Vec<i16>,
+    reads: usize,
+}
+
+impl QualitySums {
+    /// The qualities are Java `byte`s: one above 127 counts as negative.
+    fn add(&mut self, quals: &[u8], reverse: bool) {
+        let length = quals.len();
+        if self.lengths.len() <= length {
+            self.lengths.resize(length + 1, 0);
+            self.totals.resize(length + 1, 0);
+            self.few.resize(length + 1, 0);
+        }
+        self.lengths[length] += 1;
+        add_by_cycle(&mut self.few[1..=length], quals, reverse, |q| {
+            i16::from(q as i8)
+        });
+        self.reads += 1;
+        if self.reads == FEW {
+            self.settle();
+        }
+    }
+
+    fn settle(&mut self) {
+        for (total, few) in self.totals.iter_mut().zip(&mut self.few) {
+            *total += i64::from(std::mem::take(few));
+        }
+        self.reads = 0;
+    }
 }
 
 impl QualityByCycle {
@@ -89,15 +153,6 @@ impl QualityByCycle {
         QualityByCycle {
             use_original_qualities,
             ..Default::default()
-        }
-    }
-
-    fn ensure(&mut self, length: usize) {
-        if length > self.first_totals.len() {
-            self.first_totals.resize(length, 0.0);
-            self.first_counts.resize(length, 0);
-            self.second_totals.resize(length, 0.0);
-            self.second_counts.resize(length, 0);
         }
     }
 
@@ -118,24 +173,16 @@ impl QualityByCycle {
             &rec.base_qualities
         };
 
-        let length = quals.len();
-        let reverse = rec.flags & READ_REVERSE != 0;
-        self.ensure(length + 1);
-        let (totals, counts) = if is_second_of_pair(rec) {
-            (&mut self.second_totals, &mut self.second_counts)
+        let end = if is_second_of_pair(rec) {
+            &mut self.second
         } else {
-            (&mut self.first_totals, &mut self.first_counts)
+            &mut self.first
         };
-        for (i, &q) in quals.iter().enumerate() {
-            let cycle = cycle_of(reverse, length, i);
-            // A Java `byte`: a quality above 127 counts as negative.
-            totals[cycle] += f64::from(q as i8);
-            counts[cycle] += 1;
-        }
+        end.add(quals, rec.flags & READ_REVERSE != 0);
     }
 
     fn is_empty(&self) -> bool {
-        self.first_totals.is_empty()
+        self.first.lengths.is_empty() && self.second.lengths.is_empty()
     }
 
     /// `getMeanQualityHistogram`.
@@ -143,7 +190,7 @@ impl QualityByCycle {
     /// The first-end loop tests `firstReadTotalsByCycle[cycle] > 0`, on the **total** rather
     /// than the count, while the second-end loop tests the count. A cycle whose qualities are
     /// all zero therefore appears for a second end and not for a first.
-    fn mean_quality_histogram(&self) -> OutHistogram {
+    fn mean_quality_histogram(&mut self) -> OutHistogram {
         let label = if self.use_original_qualities {
             "MEAN_ORIGINAL_QUALITY"
         } else {
@@ -151,22 +198,20 @@ impl QualityByCycle {
         };
         let mut bins: Vec<(String, f64)> = Vec::new();
         let mut first_read_length = 0usize;
-        for cycle in 0..self.first_totals.len() {
-            if self.first_totals[cycle] > 0.0 {
-                bins.push((
-                    cycle.to_string(),
-                    self.first_totals[cycle] / self.first_counts[cycle] as f64,
-                ));
+        self.first.settle();
+        self.second.settle();
+        let counts = reads_by_cycle(&self.first.lengths);
+        for (cycle, (&total, count)) in self.first.totals.iter().zip(counts).enumerate() {
+            if total > 0 {
+                bins.push((cycle.to_string(), total as f64 / count as f64));
                 first_read_length = cycle;
             }
         }
-        for i in 0..self.second_totals.len() {
-            if self.second_counts[i] > 0 {
+        let counts = reads_by_cycle(&self.second.lengths);
+        for (i, (&total, count)) in self.second.totals.iter().zip(counts).enumerate() {
+            if count > 0 {
                 let cycle = first_read_length + i;
-                bins.push((
-                    cycle.to_string(),
-                    self.second_totals[i] / self.second_counts[i] as f64,
-                ));
+                bins.push((cycle.to_string(), total as f64 / count as f64));
             }
         }
         // The Java accumulates into a Histogram keyed by cycle, so the bins come out in key
@@ -211,7 +256,7 @@ impl MeanQualityByCycle {
     }
 
     /// `finish`: the primary histogram always, the `OQ` one only if it saw anything.
-    pub fn finish(&self) -> Vec<OutHistogram> {
+    pub fn finish(&mut self) -> Vec<OutHistogram> {
         let mut out = vec![self.q.mean_quality_histogram()];
         if !self.oq.is_empty() {
             out.push(self.oq.mean_quality_histogram());
@@ -266,73 +311,108 @@ impl MetricBean for BaseDistributionByCycleMetrics {
 pub struct CollectBaseDistributionByCycle {
     pub pf_reads_only: bool,
     pub aligned_reads_only: bool,
-    max_length: usize,
-    /// `[base][cycle]`, base indexed by [`base_to_int`].
-    first_totals: [Vec<i64>; 5],
-    first_counts: Vec<i64>,
-    second_totals: [Vec<i64>; 5],
-    second_counts: Vec<i64>,
-    seen_second_end: bool,
+    first: BaseCounts,
+    second: BaseCounts,
 }
 
-/// The tool's own `baseToInt`: A, C, G, T, and **everything else** as 4.
+/// One end's bases counted by cycle.
+#[derive(Debug, Default)]
+struct BaseCounts {
+    /// How many reads there are of each length.
+    lengths: Vec<i64>,
+    /// `[base][cycle]`, the bases in the order of [`BASES`], but for the last few reads' counts.
+    totals: [Vec<i64>; 4],
+    few: [Vec<u8>; 4],
+    reads: usize,
+}
+
+/// The tool's own `baseToInt`: A, C, G, T in either case, and **everything else** as a fifth.
 ///
 /// Not just `N`: any byte that is not one of the four, including `=` and every IUPAC ambiguity
-/// code, silently becomes `PCT_N`. So `PCT_N` means "not one of the four bases", not "N".
+/// code, silently becomes `PCT_N`. So `PCT_N` means "not one of the four bases", not "N", and is
+/// counted here as the bases that are none of them.
 ///
 /// The case folding is **unreachable through BAM input**, and this is worth stating because a
 /// sabotage test was written for it and found nothing. BAM stores bases as nibbles and decoding
 /// always yields upper case (see htsjdk-rs decision 0008), so a lower-case base cannot survive
 /// the file format. The branch matters only for SAM text input, which is not yet ported. The
 /// ambiguity codes *do* survive, and sabotaging their mapping diverges all 7 corpus cases.
-fn base_to_int(base: u8) -> usize {
-    match base {
-        b'A' | b'a' => 0,
-        b'C' | b'c' => 1,
-        b'G' | b'g' => 2,
-        b'T' | b't' => 3,
-        _ => 4,
+const BASES: [u8; 4] = *b"acgt";
+
+impl BaseCounts {
+    fn add(&mut self, bases: &[u8], reverse: bool) {
+        let length = bases.len();
+        if self.lengths.len() <= length {
+            self.lengths.resize(length + 1, 0);
+            for (totals, few) in self.totals.iter_mut().zip(&mut self.few) {
+                totals.resize(length + 1, 0);
+                few.resize(length + 1, 0);
+            }
+        }
+        self.lengths[length] += 1;
+        for (few, wanted) in self.few.iter_mut().zip(BASES) {
+            // Setting the bit folds the case, and no other byte becomes one of the four.
+            add_by_cycle(&mut few[1..=length], bases, reverse, |base| {
+                u8::from(base | 0x20 == wanted)
+            });
+        }
+        self.reads += 1;
+        if self.reads == FEW {
+            self.settle();
+        }
+    }
+
+    fn settle(&mut self) {
+        for (totals, few) in self.totals.iter_mut().zip(&mut self.few) {
+            for (total, few) in totals.iter_mut().zip(few) {
+                *total += i64::from(std::mem::take(few));
+            }
+        }
+        self.reads = 0;
+    }
+
+    /// A row for each cycle that was read, numbered from `offset`, and the last such cycle.
+    fn rows(
+        &mut self,
+        read_end: i32,
+        offset: usize,
+        out: &mut Vec<BaseDistributionByCycleMetrics>,
+    ) -> usize {
+        self.settle();
+        let mut last = 0;
+        for (i, count) in reads_by_cycle(&self.lengths).into_iter().enumerate() {
+            if count == 0 {
+                continue;
+            }
+            let totals = self.totals.each_ref().map(|totals| totals[i]);
+            let pct = |total: i64| 100.0 * total as f64 / count as f64;
+            let [pct_a, pct_c, pct_g, pct_t] = totals.map(pct);
+            out.push(BaseDistributionByCycleMetrics {
+                read_end,
+                cycle: (i + offset) as i32,
+                pct_a,
+                pct_c,
+                pct_g,
+                pct_t,
+                pct_n: pct(count - totals.iter().sum::<i64>()),
+            });
+            last = i;
+        }
+        last
     }
 }
 
 impl CollectBaseDistributionByCycle {
-    fn ensure(&mut self, length: usize) {
-        if length > self.max_length {
-            for i in 0..5 {
-                self.first_totals[i].resize(length, 0);
-                self.second_totals[i].resize(length, 0);
-            }
-            self.first_counts.resize(length, 0);
-            self.second_counts.resize(length, 0);
-            self.max_length = length;
-        }
-    }
-
     pub fn accept(&mut self, rec: &BamRecord) {
-        if skip(rec, self.pf_reads_only, self.aligned_reads_only) {
+        if skip(rec, self.pf_reads_only, self.aligned_reads_only) || rec.read_bases.is_empty() {
             return;
         }
-        let bases = &rec.read_bases;
-        if bases.is_empty() {
-            return;
-        }
-        let length = bases.len();
-        let reverse = rec.flags & READ_REVERSE != 0;
-        self.ensure(length + 1);
-        let second = is_second_of_pair(rec);
-        if second {
-            self.seen_second_end = true;
-        }
-        for (i, &b) in bases.iter().enumerate() {
-            let cycle = cycle_of(reverse, length, i);
-            if second {
-                self.second_totals[base_to_int(b)][cycle] += 1;
-                self.second_counts[cycle] += 1;
-            } else {
-                self.first_totals[base_to_int(b)][cycle] += 1;
-                self.first_counts[cycle] += 1;
-            }
-        }
+        let end = if is_second_of_pair(rec) {
+            &mut self.second
+        } else {
+            &mut self.first
+        };
+        end.add(&rec.read_bases, rec.flags & READ_REVERSE != 0);
     }
 
     /// `addToMetricsFile`.
@@ -340,53 +420,15 @@ impl CollectBaseDistributionByCycle {
     /// `firstReadLength` is the last cycle that had first-end data, and the second end's cycles
     /// are offset by it, exactly as in `MeanQualityByCycle`. The two tools reach that offset by
     /// separate code that happens to agree.
-    pub fn finish(&self) -> Vec<BaseDistributionByCycleMetrics> {
+    pub fn finish(&mut self) -> Vec<BaseDistributionByCycleMetrics> {
         let mut out = Vec::new();
-        let mut first_read_length = 0usize;
-        for i in 0..self.max_length {
-            if self.first_counts[i] != 0 {
-                out.push(self.metric(1, i as i32, &self.first_totals, self.first_counts[i], i));
-                first_read_length = i;
-            }
-        }
-        if self.seen_second_end {
-            for i in 0..self.max_length {
-                if self.second_counts[i] != 0 {
-                    out.push(self.metric(
-                        2,
-                        (i + first_read_length) as i32,
-                        &self.second_totals,
-                        self.second_counts[i],
-                        i,
-                    ));
-                }
-            }
-        }
+        let first_read_length = self.first.rows(1, 0, &mut out);
+        self.second.rows(2, first_read_length, &mut out);
         out
     }
 
-    fn metric(
-        &self,
-        read_end: i32,
-        cycle: i32,
-        totals: &[Vec<i64>; 5],
-        count: i64,
-        i: usize,
-    ) -> BaseDistributionByCycleMetrics {
-        let pct = |b: usize| 100.0 * totals[b][i] as f64 / count as f64;
-        BaseDistributionByCycleMetrics {
-            read_end,
-            cycle,
-            pct_a: pct(0),
-            pct_c: pct(1),
-            pct_g: pct(2),
-            pct_t: pct(3),
-            pct_n: pct(4),
-        }
-    }
-
     pub fn is_empty(&self) -> bool {
-        self.max_length == 0
+        self.first.lengths.is_empty() && self.second.lengths.is_empty()
     }
 }
 
@@ -419,10 +461,37 @@ mod tests {
     /// read's first base is the LAST cycle, and its last base is cycle 1.
     #[test]
     fn the_cycle_convention_is_asymmetric() {
-        assert_eq!(cycle_of(false, 5, 0), 1);
-        assert_eq!(cycle_of(false, 5, 4), 5);
-        assert_eq!(cycle_of(true, 5, 0), 5);
-        assert_eq!(cycle_of(true, 5, 4), 1);
+        let sums = |reverse| {
+            let mut sums = [0i32; 6];
+            add_by_cycle(&mut sums[1..=5], &[1, 2, 3, 4, 5], reverse, i32::from);
+            sums
+        };
+        assert_eq!(sums(false), [0, 1, 2, 3, 4, 5]);
+        assert_eq!(sums(true), [0, 5, 4, 3, 2, 1]);
+    }
+
+    /// The narrow sums go to the wide ones before they overflow, and a longer read after shorter
+    /// ones keeps what those counted.
+    #[test]
+    fn many_reads_of_several_lengths_count_as_each_does() {
+        let mut quality = MeanQualityByCycle::default();
+        let mut bases = CollectBaseDistributionByCycle::default();
+        for n in 0..1000 {
+            let length = 2 + n / 400;
+            let read = read(&b"ATTN"[..length], vec![127; length], 0);
+            quality.accept(&read);
+            bases.accept(&read);
+        }
+        let means = quality.finish().remove(0).bins;
+        let expected: Vec<(String, f64)> = (1..=4).map(|c| (c.to_string(), 127.0)).collect();
+        assert_eq!(means, expected);
+        let rows: Vec<[f64; 3]> = bases
+            .finish()
+            .iter()
+            .map(|row| [row.pct_a, row.pct_t, row.pct_n])
+            .collect();
+        let (a, t, n) = ([100.0, 0.0, 0.0], [0.0, 100.0, 0.0], [0.0, 0.0, 100.0]);
+        assert_eq!(rows, [a, t, t, n]);
     }
 
     #[test]
@@ -441,16 +510,11 @@ mod tests {
     /// `PCT_N` is "not one of the four bases", not "N". A `=` lands there too.
     #[test]
     fn pct_n_is_everything_that_is_not_acgt() {
-        assert_eq!(base_to_int(b'N'), 4);
-        assert_eq!(base_to_int(b'='), 4);
-        for code in *b"MRSVWYHKDB" {
-            assert_eq!(
-                base_to_int(code),
-                4,
-                "IUPAC code {} is not A/C/G/T",
-                code as char
-            );
-        }
+        let mut c = CollectBaseDistributionByCycle::default();
+        c.accept(&read(b"N=MRSVWYHKDB", vec![30; 12], 0));
+        let rows = c.finish();
+        assert_eq!(rows.len(), 12);
+        assert!(rows.iter().all(|row| row.pct_n == 100.0));
     }
 
     /// The case folding exists and is unreachable through BAM, because BAM stores bases as
@@ -458,8 +522,12 @@ mod tests {
     /// while the conformance corpus honestly cannot reach it.
     #[test]
     fn case_folding_exists_but_no_bam_can_exercise_it() {
-        assert_eq!(base_to_int(b'a'), base_to_int(b'A'));
-        assert_eq!(base_to_int(b't'), base_to_int(b'T'));
+        let rows = |bases: &[u8]| {
+            let mut c = CollectBaseDistributionByCycle::default();
+            c.accept(&read(bases, vec![30; 4], 0));
+            c.finish()
+        };
+        assert_eq!(rows(b"acgt"), rows(b"ACGT"));
         // What a BAM round trip actually yields:
         assert_eq!(
             htsjdk_bam::bases::compressed_bases_to_bytes(

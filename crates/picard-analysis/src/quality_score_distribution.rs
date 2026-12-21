@@ -54,7 +54,9 @@ pub struct Options {
 /// htsjdk's and is kept.
 pub struct QualityScoreDistribution {
     options: Options,
-    q_counts: [i64; 128],
+    /// The sum of four tallies: a run of equal qualities, which is what reads are made of, has each
+    /// count wait for the one before it when they go to the same place.
+    q_counts: [[i64; 128]; 4],
     oq_counts: [i64; 128],
 }
 
@@ -62,7 +64,7 @@ impl QualityScoreDistribution {
     pub fn new(options: Options) -> Self {
         QualityScoreDistribution {
             options,
-            q_counts: [0; 128],
+            q_counts: [[0; 128]; 4],
             oq_counts: [0; 128],
         }
     }
@@ -85,9 +87,26 @@ impl QualityScoreDistribution {
         if oq.is_none() {
             // The loop below without the OQ count, as the common record has no OQ: the zip ends
             // where the bases do, as its `break` does.
-            let include_no_calls = self.options.include_no_calls;
-            for (&qual, &base) in quals.iter().zip(bases) {
-                self.q_counts[qual as usize] += i64::from(include_no_calls || !is_no_call(base));
+            let length = quals.len().min(bases.len());
+            let (quals, bases) = (&quals[..length], &bases[..length]);
+            let [a, b, c, d] = &mut self.q_counts;
+            let (fours, rest) = quals.as_chunks::<4>();
+            for four in fours {
+                a[four[0] as usize] += 1;
+                b[four[1] as usize] += 1;
+                c[four[2] as usize] += 1;
+                d[four[3] as usize] += 1;
+            }
+            for &qual in rest {
+                a[qual as usize] += 1;
+            }
+            // Few reads have a no-call, and to look for one is a fraction of counting around it.
+            if !self.options.include_no_calls
+                && bases.iter().fold(false, |any, &b| any | is_no_call(b))
+            {
+                for (&qual, &base) in quals.iter().zip(bases) {
+                    a[qual as usize] -= i64::from(is_no_call(base));
+                }
             }
             return;
         }
@@ -101,7 +120,7 @@ impl QualityScoreDistribution {
                 None => break,
             };
             if self.options.include_no_calls || is_call {
-                self.q_counts[qual as usize] += 1;
+                self.q_counts[0][qual as usize] += 1;
                 if let Some(oq) = &oq {
                     if let Some(&v) = oq.get(i) {
                         self.oq_counts[v as usize] += 1;
@@ -126,7 +145,8 @@ impl QualityScoreDistribution {
                 .map(|(i, &c)| (i as u8, c as f64))
                 .collect()
         };
-        (collect(&self.q_counts), collect(&self.oq_counts))
+        let q_counts = std::array::from_fn(|q| self.q_counts.iter().map(|counts| counts[q]).sum());
+        (collect(&q_counts), collect(&self.oq_counts))
     }
 
     /// The tool's metrics file under `headers`: the two histograms of [`Self::finish`].

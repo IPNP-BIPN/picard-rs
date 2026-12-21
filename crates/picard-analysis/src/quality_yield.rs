@@ -107,9 +107,9 @@ pub struct QualityYieldMetricsCollector {
 ///
 /// The cast to `byte` is Java's, and it is why a character above 160 wraps into a negative
 /// score rather than being rejected.
-fn fastq_to_phred(s: &str) -> Vec<i8> {
+fn fastq_to_phred(s: &str) -> Vec<u8> {
     s.chars()
-        .map(|c| (c as u32 as u8).wrapping_sub(33) as i8)
+        .map(|c| (c as u32 as u8).wrapping_sub(33))
         .collect()
 }
 
@@ -143,7 +143,7 @@ impl QualityYieldMetricsCollector {
 
         // `getOriginalBaseQualities()` returns null when OQ is absent or empty, and the
         // collector then falls back to the primary qualities.
-        let original: Option<Vec<i8>> = if self.options.use_original_qualities {
+        let original: Option<Vec<u8>> = if self.options.use_original_qualities {
             match rec.tags.find(Tag::new(b"OQ")).as_deref() {
                 Some(TagValue::Str(s)) if !s.is_empty() => Some(fastq_to_phred(s)),
                 _ => None,
@@ -153,15 +153,20 @@ impl QualityYieldMetricsCollector {
         };
         // Java iterates `byte[]` widened to `int`, so a stored quality above 127 is negative
         // here rather than large. Reproduced by keeping the scores signed.
+        let quals = original.as_ref().unwrap_or(&rec.base_qualities);
         let (mut sum, mut q20, mut q30) = (0i64, 0i64, 0i64);
-        let mut count = |qual: i8| {
-            sum += qual as i64;
-            q20 += (qual >= 20) as i64;
-            q30 += (qual >= 30) as i64;
-        };
-        match original {
-            Some(oq) => oq.into_iter().for_each(&mut count),
-            None => rec.base_qualities.iter().for_each(|&b| count(b as i8)),
+        // As many at a time as the narrow counts hold, for a vector instruction to count many.
+        for quals in quals.chunks(128) {
+            let (mut few_sum, mut few_q20, mut few_q30) = (0i16, 0u8, 0u8);
+            for &qual in quals {
+                let qual = qual as i8;
+                few_sum += i16::from(qual);
+                few_q20 += u8::from(qual >= 20);
+                few_q30 += u8::from(qual >= 30);
+            }
+            sum += i64::from(few_sum);
+            q20 += i64::from(few_q20);
+            q30 += i64::from(few_q30);
         }
         self.metrics.q20_equivalent_yield += sum;
         self.metrics.q20_bases += q20;

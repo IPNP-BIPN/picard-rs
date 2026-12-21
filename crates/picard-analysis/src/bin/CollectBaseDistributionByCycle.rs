@@ -16,6 +16,7 @@ use htsjdk_bam::header::SamHeader;
 use htsjdk_bam::record::BamRecord;
 use htsjdk_metrics::file::MetricsFile;
 use picard_analysis::args::arg;
+use picard_analysis::bam_stream::Records;
 use picard_analysis::cycle::CollectBaseDistributionByCycle;
 use picard_analysis::single_pass_rejections::{
     check_sort_order, walk_reference, Rejection, SortOrder,
@@ -32,7 +33,7 @@ use picard_analysis::single_pass_rejections::{
 fn drive(
     input: &str,
     header: &SamHeader,
-    records: impl IntoIterator<Item = BamRecord>,
+    records: Records,
     assume_sorted: bool,
     with_reference: bool,
     stop_after: i64,
@@ -49,8 +50,8 @@ fn drive(
 
     let mut current: Option<i32> = None;
     let mut count = 0i64;
-    for record in records {
-        let record = &record;
+    let mut records = records.lend();
+    while let Some(record) = records.next_record() {
         if with_reference && record.reference_index != -1 {
             current = Some(walk_reference(current, record.reference_index)?);
         }

@@ -831,7 +831,7 @@ impl Collector {
                 single_pass = Some((r::Script::QualityScoreDistribution, any));
                 file
             }
-            Collector::MeanQualityByCycle(c) => {
+            Collector::MeanQualityByCycle(mut c) => {
                 let mut file = MetricsFile::new();
                 for header in headers {
                     file.add_header(header);
@@ -841,7 +841,7 @@ impl Collector {
                 single_pass = Some((r::Script::MeanQualityByCycle, any));
                 file
             }
-            Collector::BaseDistributionByCycle(c) => {
+            Collector::BaseDistributionByCycle(mut c) => {
                 let mut file = MetricsFile::new();
                 for header in headers {
                     file.add_header(header);

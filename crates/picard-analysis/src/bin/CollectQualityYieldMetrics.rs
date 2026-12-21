@@ -68,8 +68,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .transpose()?
         .unwrap_or(0);
     let mut collector = QualityYieldMetricsCollector::new(options);
-    for (count, record) in (1i64..).zip(records) {
-        collector.accept(&record);
+    let mut records = records.lend();
+    let mut count = 0i64;
+    while let Some(record) = records.next_record() {
+        collector.accept(record);
+        count += 1;
         if stop_after > 0 && count >= stop_after {
             break;
         }
