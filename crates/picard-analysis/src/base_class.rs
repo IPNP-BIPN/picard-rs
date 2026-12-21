@@ -1,6 +1,10 @@
 //! `SequenceUtil.basesEqual` as two table reads the compiler can inline into a per-base loop,
 //! where htsjdk-rs's own is a call per base.
 
+use htsjdk_bam::alignment_block::AlignmentBlock;
+
+use crate::fasta_records::Stretch;
+
 /// A byte no base equals, itself included: out of `basesEqual`'s table.
 const NONE: u8 = u8::MAX;
 
@@ -38,8 +42,60 @@ pub fn bases_equal(lhs: u8, rhs: u8) -> bool {
     BaseClasses::get().equal(lhs, rhs)
 }
 
+/// Whether every base is the letter of the reference under it, in either case, and none is a
+/// no-call: true of most reads, and answered many bases at a time.
+pub fn all_match(bases: &[u8], under: &[u8]) -> bool {
+    bases.iter().zip(under).fold(true, |all, (&base, &under)| {
+        let letter = base & !0x20;
+        all & (letter == under & !0x20) & (letter.wrapping_sub(b'A') < 26) & (letter != b'N')
+    })
+}
+
+/// `SequenceUtil.countMismatches` where nothing is bisulfite.
+pub fn count_mismatches(read: &[u8], blocks: &[AlignmentBlock], reference: Stretch) -> i64 {
+    let classes = BaseClasses::get();
+    let of = |block: &AlignmentBlock| {
+        let length = block.length as usize;
+        let (at, on) = (
+            block.read_start as usize - 1,
+            block.reference_start as usize - 1,
+        );
+        let (bases, under) = (&read[at..at + length], reference.slice(on..on + length));
+        if all_match(bases, under) {
+            return 0;
+        }
+        let differ = |(&base, &under): &(&u8, &u8)| !classes.equal(base, under);
+        bases.iter().zip(under).filter(differ).count() as i64
+    };
+    blocks.iter().map(of).sum()
+}
+
+/// How many of the bytes are wanted, counted many at a time.
+pub fn count(bytes: &[u8], wanted: impl Fn(u8) -> bool) -> i64 {
+    // As many as a byte counts.
+    let few = |bytes: &[u8]| bytes.iter().map(|&byte| u8::from(wanted(byte))).sum::<u8>();
+    bytes.chunks(255).map(|bytes| i64::from(few(bytes))).sum()
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn counts_and_matches_as_one_byte_at_a_time() {
+        let bytes: Vec<u8> = (0..1000).map(|i| (i % 251) as u8).collect();
+        let slow = bytes.iter().filter(|&&b| b >= 20).count() as i64;
+        assert_eq!(super::count(&bytes, |b| b >= 20), slow);
+        for a in 0..=255u8 {
+            for b in 0..=255u8 {
+                let whole = super::all_match(&[b'A', a], &[b'a', b]);
+                assert!(!whole || super::bases_equal(a, b));
+                assert!(!whole || !htsjdk_bam::sequence::is_no_call(a));
+            }
+        }
+        assert!(super::all_match(b"ACGTacgt", b"acgtACGT"));
+        assert!(!super::all_match(b"ACNT", b"ACNT"));
+        assert!(!super::all_match(b"ACAT", b"ACGT"));
+    }
+
     #[test]
     fn agrees_with_htsjdk_on_every_pair() {
         for a in 0..=255u8 {

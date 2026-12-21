@@ -15,13 +15,13 @@
 use picard_analysis::collect_sequencing_artifact_metrics::{
     error_summaries, file_names, ArtifactCounter, CounterMetrics,
 };
+use picard_analysis::fasta_records::Reference;
 use picard_analysis::java_hash_map::JavaHashMap;
 use picard_analysis::metrics_cli::{
     check_coordinate_sorted, open_input, original_qualities, read_group, read_interval_list,
     refuse_validation, thrown, Args, DbSnpMask, IntervalMask, ReferenceWalker,
 };
 
-use htsjdk_bam::fasta::read_fasta_file;
 use htsjdk_metrics::file::MetricsFile;
 
 const TOOL: &str = "CollectSequencingArtifactMetrics";
@@ -127,9 +127,11 @@ fn main() {
     let context_size = context_size as usize;
 
     // makeItSo.
-    let (header, records) = open_input(&input).into_parts();
+    let (header, records) = open_input(&input)
+        .keeping_tags(&[b"RG", b"OQ"])
+        .into_parts();
     picard_analysis::metrics_cli::check_reference_dictionary(&input, &header, Some(&reference));
-    let contigs = read_fasta_file(&reference)
+    let contigs = Reference::open(&reference)
         .unwrap_or_else(|e| picard_analysis::metrics_cli::fail(&format!("{e:?}")));
     check_coordinate_sorted(&input, &header, assume_sorted);
 
@@ -202,10 +204,11 @@ fn main() {
     };
 
     let mut walker = ReferenceWalker::default();
-    let mut upper: Option<(i32, Vec<u8>)> = None;
+    let mut bases_of = contigs.spots();
+    let mut contexts = Vec::new();
     let mut count = 0i64;
-    for record in records {
-        let record = &record;
+    let mut records = records.lend();
+    while let Some(record) = records.next_record() {
         if record.reference_index != -1 {
             walker.get(record.reference_index);
         }
@@ -223,12 +226,10 @@ fn main() {
                 ));
             }
             let index = record.reference_index;
-            if upper.as_ref().is_none_or(|(i, _)| *i != index) {
-                let bases = contigs[index as usize].bases.to_ascii_uppercase();
-                upper = Some((index, bases));
-            }
-            let reference_bases = &upper.as_ref().expect("reference").1;
-            let contig_name = &contigs[index as usize].name;
+            let reference_bases = bases_of
+                .under(record, context_size)
+                .expect("a contig of the reference");
+            let contig_name = &contigs.names()[index as usize];
             let original = if use_oq {
                 original_qualities(record)
             } else {
@@ -243,44 +244,45 @@ fn main() {
             let negative = record.flags & REVERSE != 0;
             let paired = record.flags & PAIRED != 0;
             let second = record.flags & SECOND != 0;
-            let full_length = 2 * context_size + 1;
             for block in
                 htsjdk_bam::alignment_block::alignment_blocks(&record.cigar, record.alignment_start)
             {
-                for offset in 0..block.length {
-                    let read_pos = (block.read_start + offset) as usize;
-                    let ref_pos = block.reference_start + offset;
-                    let qual = quals[read_pos - 1] as i8;
-                    if i64::from(qual) < minimum_quality {
+                // The bases with a whole context around them on the contig.
+                let first = block.reference_start as usize - 1;
+                let end = (first + block.length as usize)
+                    .min(reference_bases.length.saturating_sub(context_size));
+                let start = first.max(context_size);
+                if start >= end {
+                    continue;
+                }
+                counter.contexts(
+                    reference_bases.slice(start - context_size..end + context_size),
+                    &mut contexts,
+                );
+                let read = block.read_start as usize - 1 + (start - first);
+                let read = read..read + (end - start);
+                let called = record.read_bases[read.clone()].iter().zip(&quals[read]);
+                for ((position, (base, &qual)), context) in (start + 1..).zip(called).zip(&contexts)
+                {
+                    let Some(context) = *context else {
+                        continue;
+                    };
+                    if i64::from(qual as i8) < minimum_quality {
                         continue;
                     }
-                    let read_base = record.read_bases[read_pos - 1].to_ascii_uppercase();
-                    if read_base == b'N' {
-                        continue;
-                    }
+                    let position = position as i32;
                     if let Some(mask) = &interval_mask {
-                        if !mask.get(index, ref_pos) {
+                        if !mask.get(index, position) {
                             continue;
                         }
                     }
                     if let Some(db) = &db_snp {
-                        if db.is_db_snp_site(contig_name, ref_pos) {
+                        if db.is_db_snp_site(contig_name, position) {
                             continue;
                         }
                     }
-                    let start = i64::from(ref_pos) - context_size as i64 - 1;
-                    if start < 0 || start as usize + full_length > reference_bases.len() {
-                        continue;
-                    }
-                    let start = start as usize;
-                    let context = &reference_bases[start..start + full_length];
-                    if context.contains(&b'N') {
-                        continue;
-                    }
-                    if !matches!(read_base, b'A' | b'C' | b'G' | b'T' | b'N') {
-                        continue;
-                    }
-                    counter.count(context, read_base, negative, paired, second);
+                    let base = base.to_ascii_uppercase();
+                    counter.count(context, base, negative, paired, second);
                 }
             }
         }

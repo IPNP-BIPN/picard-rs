@@ -654,30 +654,32 @@ impl ArtifactCounter {
         }
     }
 
-    /// `countRecord`: a context of another length or with a base outside A, C, G, T is no key
-    /// of `full`, and is ignored.
-    pub fn count(
-        &mut self,
-        context: &[u8],
-        called: u8,
-        negative: bool,
-        paired: bool,
-        second: bool,
-    ) {
-        let Some(i) = base_index(called) else {
-            return;
-        };
-        if context.len() != 2 * self.context_size + 1 {
-            return;
+    /// The context centred on each of `bases` that has one, as [`Self::count`] takes it: `None`
+    /// where a base of it is outside A, C, G, T in either case, which makes it no key of `full`.
+    pub fn contexts(&self, bases: &[u8], out: &mut Vec<Option<u32>>) {
+        let length = 2 * self.context_size + 1;
+        out.clear();
+        let (mut code, mut known) = (0, 0);
+        for (i, base) in bases.iter().enumerate() {
+            match base_index(base.to_ascii_uppercase()) {
+                Some(k) => {
+                    // As many contexts as a power of four.
+                    code = (code * 4 + k) & (self.dense.len() - 1);
+                    known += 1;
+                }
+                None => known = 0,
+            }
+            if i + 1 >= length {
+                out.push((known >= length).then_some(code as u32));
+            }
         }
-        let mut code = 0;
-        for &b in context {
-            let Some(k) = base_index(b) else {
-                return;
-            };
-            code = code * 4 + k;
+    }
+
+    /// `countRecord`.
+    pub fn count(&mut self, context: u32, called: u8, negative: bool, paired: bool, second: bool) {
+        if let Some(i) = base_index(called) {
+            self.dense[context as usize][i].count(negative, paired, second);
         }
-        self.dense[code][i].count(negative, paired, second);
     }
 
     /// `getWorstMetrics`: the first strictly-worst of each kind, chosen independently.
@@ -812,21 +814,29 @@ pub fn error_summaries(details: &[PreAdapterDetail]) -> Vec<ErrorSummary> {
 mod tests {
     use super::*;
 
-    /// Each context counted lands on the key it spells, and only a key of `full` is counted.
+    /// Each context counted lands on the key it spells, and only a key of `full` is a context.
     #[test]
     fn dense_counts_fold_into_the_keys_they_spell() {
         for context_size in [0, 1, 2] {
             let mut counter = ArtifactCounter::new("s", "l", context_size, false);
             let keys: Vec<String> = counter.full.map.keys().cloned().collect();
+            let mut found = Vec::new();
             for (n, key) in keys.iter().enumerate().step_by(7) {
+                counter.contexts(key.to_lowercase().as_bytes(), &mut found);
+                assert_eq!(found, [Some(n as u32)]);
                 for _ in 0..=n % 5 {
-                    counter.count(key.as_bytes(), b"ACGT"[n % 4], n % 2 == 0, true, n % 3 == 0);
+                    counter.count(n as u32, b"ACGT"[n % 4], n % 2 == 0, true, n % 3 == 0);
                 }
             }
-            counter.count(b"ANA", b'A', false, false, false);
-            counter.count(b"acg", b'A', false, false, false);
-            counter.count(b"AAAAAAAAAAA", b'A', false, false, false);
-            counter.count(keys[0].as_bytes(), b'N', false, false, false);
+            counter.count(0, b'N', false, false, false);
+            let bases = b"ACGTTGCANGATTACAcgtga.ACGTACG";
+            counter.contexts(bases, &mut found);
+            let one = |window: &[u8]| {
+                let window = String::from_utf8_lossy(window).to_uppercase();
+                keys.iter().position(|key| *key == window).map(|n| n as u32)
+            };
+            let each: Vec<Option<u32>> = bases.windows(2 * context_size + 1).map(one).collect();
+            assert_eq!(found, each);
             for (into, from) in counter.full.map.values_mut().zip(&counter.dense) {
                 ContextAccumulator::merge(into, from);
             }

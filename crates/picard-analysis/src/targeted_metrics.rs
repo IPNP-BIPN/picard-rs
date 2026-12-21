@@ -28,6 +28,7 @@ use htsjdk_metrics::histogram::Histogram;
 
 use crate::adapter::AdapterUtility;
 use crate::bam_stream::Records;
+use crate::base_class::count;
 use crate::mark_duplicates::{estimate_library_size, estimate_roi};
 use crate::theoretical_sensitivity::{het_snp_sensitivity, java_round, normalize};
 
@@ -514,15 +515,7 @@ impl Unit {
                 // are those of each.
                 let length = e.length as usize;
                 let quals = &qualities[read_offset..read_offset + length];
-                let high = |quals: &[u8]| -> i64 {
-                    quals
-                        .chunks(128)
-                        .map(|quals| {
-                            let high = |&q: &u8| u8::from(i32::from(q as i8) >= minimum);
-                            i64::from(quals.iter().map(high).sum::<u8>())
-                        })
-                        .sum()
-                };
+                let high = |quals: &[u8]| count(quals, |q| i32::from(q as i8) >= minimum);
                 let high_qual = high(quals);
                 let mut on_target = 0;
                 for &t in &targets {

@@ -115,6 +115,7 @@
 //!   additions as the Java's `for` loops (`sum(int[])` and the totals in
 //!   `calculateDropoutMetrics`), not a compensated stream sum.
 
+use crate::base_class::count;
 use crate::fasta_records::Stretch;
 use htsjdk_bam::sequence::bases_equal;
 use htsjdk_metrics::file::{MetricBean, Value};
@@ -271,12 +272,10 @@ impl WindowGcs {
         if start == 0 || start >= self.last_window_start {
             return 0;
         }
-        let class = classes();
-        let (mut gc_count, mut n_count) = (0, 0);
-        for &base in reference.slice(start..start + self.window_size) {
-            gc_count += i32::from(class[base as usize] == GC);
-            n_count += i32::from(class[base as usize] == N);
-        }
+        // [`GC`] and [`N`] by hand, which a vector instruction asks of many bases at once.
+        let window = reference.slice(start..start + self.window_size);
+        let gc_count = count(window, |b| b | 0x20 == b'g' || b | 0x20 == b'c') as i32;
+        let mut n_count = count(window, |b| b | 0x20 == b'n' || b == b'.') as i32;
         // The first window, at 1, counts every no-call; the ones that came in after it do not.
         let slid_in = |at: &&usize| (1 + self.window_size..start + self.window_size).contains(*at);
         n_count -= self.uncounted.iter().filter(slid_in).count() as i32;
@@ -435,6 +434,15 @@ mod tests {
         );
         // Unfolded: none were.
         assert!(!unfolded[1..30].contains(&-1));
+    }
+
+    #[test]
+    fn the_classes_are_the_letters_a_window_is_counted_by() {
+        for b in 0..=u8::MAX {
+            let class = classes()[usize::from(b)];
+            assert_eq!(class == GC, b"GCgc".contains(&b), "{b}");
+            assert_eq!(class == N, b"Nn.".contains(&b), "{b}");
+        }
     }
 
     /// Each entry is the array's, no-calls the sliding window forgets to count in included.

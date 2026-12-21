@@ -74,7 +74,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::base_class::{bases_equal, BaseClasses};
+use crate::base_class::{all_match, bases_equal, count, BaseClasses};
 use crate::fasta_records::Stretch;
 use htsjdk_bam::alignment_block::alignment_blocks;
 use htsjdk_bam::cigar::Op;
@@ -701,6 +701,9 @@ impl IndividualCollector {
                 let bases = &read_bases[read_index..read_end];
                 let under = reference.map(|r| r.slice(ref_index..ref_index + in_reference));
                 let mut block_mismatches = 0i64;
+                // Nothing to look for in most blocks.
+                let clean = under.is_some_and(|under| all_match(bases, under));
+                let bases = if clean { &[] } else { bases };
                 for (i, &base) in bases.iter().enumerate() {
                     let mismatch = under.is_some_and(|under| !bases_equal(base, under[i]));
                     if mismatch {
@@ -720,10 +723,10 @@ impl IndividualCollector {
                 if high_quality_mapping {
                     self.metrics.pf_hq_aligned_bases += in_reference as i64;
                     self.hq_non_bisulfite_aligned_bases += in_reference as i64;
-                    self.metrics.pf_hq_aligned_q20_bases += qualities[read_index..read_end]
-                        .iter()
-                        .filter(|&&q| q >= BASE_QUALITY_THRESHOLD)
-                        .count() as i64;
+                    self.metrics.pf_hq_aligned_q20_bases +=
+                        count(&qualities[read_index..read_end], |q| {
+                            q >= BASE_QUALITY_THRESHOLD
+                        });
                     hq_mismatch_count += block_mismatches;
                 }
                 continue;

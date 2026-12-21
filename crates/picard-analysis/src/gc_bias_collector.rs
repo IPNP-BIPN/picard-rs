@@ -14,9 +14,10 @@
 use htsjdk_bam::alignment_block::alignment_blocks;
 use htsjdk_bam::header::SamHeader;
 use htsjdk_bam::record::BamRecord;
-use htsjdk_bam::sequence::{count_deleted_bases, count_inserted_bases, count_mismatches};
+use htsjdk_bam::sequence::{self, count_deleted_bases, count_inserted_bases};
 use htsjdk_metrics::file::MetricsFile;
 
+use crate::base_class::count_mismatches;
 use crate::fasta_records::{Reference, Stretch};
 use crate::gc::{
     calculate_ref_windows_by_gc, dropout_metrics, phred_score_from_obs_and_errors,
@@ -88,14 +89,20 @@ fn binned(
     }
     let bin = usize::try_from(gcs.at(reference, pos as usize)).ok()?;
     let blocks = alignment_blocks(&rec.cigar, rec.alignment_start);
-    let errors = i64::from(count_mismatches(
-        &rec.read_bases,
-        &blocks,
-        reference.bases,
-        reference.start as i32,
-        rec.flags & REVERSE != 0,
-        bisulfite,
-    )) + i64::from(count_inserted_bases(&rec.cigar))
+    let mismatches = if bisulfite {
+        i64::from(sequence::count_mismatches(
+            &rec.read_bases,
+            &blocks,
+            reference.bases,
+            reference.start as i32,
+            rec.flags & REVERSE != 0,
+            bisulfite,
+        ))
+    } else {
+        count_mismatches(&rec.read_bases, &blocks, reference)
+    };
+    let errors = mismatches
+        + i64::from(count_inserted_bases(&rec.cigar))
         + i64::from(count_deleted_bases(&rec.cigar));
     Some((bin, errors))
 }
