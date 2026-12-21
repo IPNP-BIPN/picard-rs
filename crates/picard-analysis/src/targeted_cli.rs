@@ -480,6 +480,7 @@ pub fn main_for(tool: Tool) {
 
     let (header, records) = crate::bam_stream::Input::open(&input)
         .unwrap_or_else(|e| fail(&e.message()))
+        .keeping_tags(&[b"RG"])
         .into_parts();
     let names: Vec<String> = header.sequences.iter().map(|s| s.name.clone()).collect();
     let raw_targets = read_intervals(&targets_paths, &names);

@@ -20,12 +20,14 @@
 //! `TargetedPcrMetricsCollector.convertMetric`, and htsjdk 4.2.0
 //! `SAMUtils.getNumOverlappingAlignedBasesToClip`/`clipOverlappingAlignedBases`.
 
-use htsjdk_bam::alignment_block::alignment_blocks;
-use htsjdk_bam::cigar::{soft_clip_end_of_read, Cigar, Op};
+use std::borrow::Cow;
+
+use htsjdk_bam::cigar::{soft_clip_end_of_read, Cigar, CigarElement, Op};
 use htsjdk_bam::record::BamRecord;
 use htsjdk_metrics::histogram::Histogram;
 
 use crate::adapter::AdapterUtility;
+use crate::bam_stream::Records;
 use crate::mark_duplicates::{estimate_library_size, estimate_roi};
 use crate::theoretical_sensitivity::{het_snp_sensitivity, java_round, normalize};
 
@@ -92,8 +94,7 @@ pub struct Panel {
 /// of the whole list, in its order, without the scan.
 #[derive(Debug, Clone, Default)]
 pub struct SpanIndex {
-    /// Per contig: `(start, end, index in the list)` by start, and the longest `end - start`.
-    contigs: std::collections::HashMap<i32, ContigSpans>,
+    contigs: Vec<ContigSpans>,
 }
 
 /// One contig's `(start, end, index in the list)` by start, and its longest `end - start`.
@@ -101,13 +102,17 @@ type ContigSpans = (Vec<(i32, i32, usize)>, i64);
 
 impl SpanIndex {
     pub fn new(spans: &[Span]) -> Self {
-        let mut contigs: std::collections::HashMap<i32, ContigSpans> = Default::default();
+        let mut contigs: Vec<ContigSpans> = Vec::new();
         for (i, s) in spans.iter().enumerate() {
-            let entry = contigs.entry(s.0).or_default();
+            let at = s.0 as usize;
+            if contigs.len() <= at {
+                contigs.resize_with(at + 1, Default::default);
+            }
+            let entry = &mut contigs[at];
             entry.0.push((s.1, s.2, i));
             entry.1 = entry.1.max(i64::from(s.2) - i64::from(s.1));
         }
-        for (list, _) in contigs.values_mut() {
+        for (list, _) in &mut contigs {
             list.sort_unstable();
         }
         SpanIndex { contigs }
@@ -115,7 +120,8 @@ impl SpanIndex {
 
     /// The list indices, ascending, of the spans on `contig` with `start <= hi` and `end >= lo`.
     pub fn overlapping(&self, contig: i32, lo: i64, hi: i64) -> Vec<usize> {
-        let Some((list, longest)) = self.contigs.get(&contig) else {
+        let contig = usize::try_from(contig).ok();
+        let Some((list, longest)) = contig.and_then(|contig| self.contigs.get(contig)) else {
             return Vec::new();
         };
         let from = list.partition_point(|&(start, _, _)| i64::from(start) < lo - longest);
@@ -199,11 +205,8 @@ impl Coverage {
     }
 
     fn add_base(&mut self, offset: i32) {
-        if offset >= 0
-            && (offset as usize) < self.depths.len()
-            && self.depths[offset as usize] < i32::MAX - 1
-        {
-            self.depths[offset as usize] += 1;
+        if let Some(depth) = self.depths.get_mut(offset as usize) {
+            add_one(depth);
         }
     }
 
@@ -225,6 +228,10 @@ impl Coverage {
     }
 }
 
+fn add_one(depth: &mut i32) {
+    *depth += i32::from(*depth < i32::MAX - 1);
+}
+
 struct Unit {
     metrics: TargetMetrics,
     base_q: [i64; 127],
@@ -244,11 +251,19 @@ struct Shared {
     uncapped_base_q: Histogram,
 }
 
-fn aligned_bases(cigar: &Cigar, start: i32) -> i64 {
-    alignment_blocks(cigar, start)
-        .iter()
-        .map(|b| b.length as i64)
-        .sum()
+/// Whether the element is one of an alignment block.
+fn aligns(e: &CigarElement) -> bool {
+    matches!(e.op, Op::M | Op::Eq | Op::X)
+}
+
+fn aligned_bases(cigar: &Cigar) -> i64 {
+    let blocks = cigar.elements.iter().filter(|e| aligns(e));
+    blocks.map(|e| i64::from(e.length)).sum()
+}
+
+/// How many positions `start..=end` and the span share.
+fn shared(start: i32, end: i32, span: &Span) -> i32 {
+    (end.min(span.2) - start.max(span.1) + 1).max(0)
 }
 
 fn reference_length(cigar: &Cigar) -> i32 {
@@ -302,25 +317,23 @@ fn overlapping_bases_to_clip(record: &BamRecord) -> i32 {
     clip.max(0)
 }
 
-/// The record a unit walks after `clipOverlappingAlignedBases`, or `None` when the clip made it
-/// unmapped (the mate starts at or before it).
-fn clipped_cigar(record: &BamRecord, to_clip: i32) -> Option<Cigar> {
+/// The elements a unit walks after `clipOverlappingAlignedBases`, or `None` when the clip made the
+/// record unmapped (the mate starts at or before it).
+fn clipped_cigar(record: &BamRecord, to_clip: i32) -> Option<Cow<'_, [CigarElement]>> {
+    let elements = &record.cigar.elements;
     if to_clip <= 0 || record.flags & UNMAPPED != 0 || record.flags & MATE_UNMAPPED != 0 {
-        return Some(record.cigar.clone());
+        return Some(Cow::Borrowed(elements));
     }
     if record.mate_alignment_start <= record.alignment_start {
         return None;
     }
     let mut clip_from = record.read_length() as i32 - to_clip + 1;
-    if let Some(last) = record.cigar.elements.last() {
+    if let Some(last) = elements.last() {
         if last.op == Op::S {
             clip_from -= last.length as i32;
         }
     }
-    Some(Cigar::new(soft_clip_end_of_read(
-        clip_from,
-        &record.cigar.elements,
-    )))
+    Some(Cow::Owned(soft_clip_end_of_read(clip_from, elements)))
 }
 
 impl Unit {
@@ -382,7 +395,7 @@ impl Unit {
         let bases_aligned = if unmapped {
             0
         } else {
-            aligned_bases(&record.cigar, record.alignment_start)
+            aligned_bases(&record.cigar)
         };
         let m = &mut self.metrics;
         if !supplementary {
@@ -445,14 +458,17 @@ impl Unit {
 
         if !probes.is_empty() {
             let mut on_bait: i64 = 0;
-            for bait in &probes {
-                for block in alignment_blocks(&record.cigar, record.alignment_start) {
-                    let end = block.reference_start + block.length - 1;
-                    for pos in block.reference_start..=end {
-                        if pos >= bait.1 && pos <= bait.2 {
-                            on_bait += 1;
-                        }
-                    }
+            let mut start = record.alignment_start;
+            for e in &record.cigar.elements {
+                if aligns(e) {
+                    let end = start + e.length as i32 - 1;
+                    let on = probes
+                        .iter()
+                        .map(|bait| i64::from(shared(start, end, bait)));
+                    on_bait += on.sum::<i64>();
+                }
+                if e.op.consumes_reference_bases() {
+                    start += e.length as i32;
                 }
             }
             m.on_probe_bases += on_bait;
@@ -466,11 +482,11 @@ impl Unit {
             return;
         }
         if adapter.is_adapter(record) {
-            self.adapter_bases += bases_aligned_any(record);
+            self.adapter_bases += bases_aligned;
             return;
         }
         if (record.mapping_quality as i32) < options.minimum_mapping_quality {
-            self.mapq_bases += bases_aligned_any(record);
+            self.mapq_bases += bases_aligned;
             return;
         }
 
@@ -483,56 +499,123 @@ impl Unit {
                 None => return,
             }
         } else {
-            record.cigar.clone()
+            Cow::Borrowed(&record.cigar.elements[..])
         };
 
         let m = &mut self.metrics;
         let mut covered_targets: Vec<usize> = Vec::new();
+        let minimum = options.minimum_base_quality;
         let mut read_offset: usize = 0;
         let mut ref_pos = record.alignment_start;
-        for e in &cigar.elements {
+        for e in cigar.iter() {
             let op = e.op;
-            let alignment = matches!(op, Op::M | Op::Eq | Op::X);
-            let indel = matches!(op, Op::I | Op::D);
-            for _ in 0..e.length {
-                if alignment || (options.include_indels && indel) {
-                    let qual = qualities[read_offset] as i8 as i32;
-                    let high_qual = qual >= options.minimum_base_quality;
-                    let on_target = targets.iter().any(|&t| {
-                        let t = panel.targets[t];
-                        ref_pos >= t.1 && ref_pos <= t.2
-                    });
-                    let per_target = op != Op::I;
-                    if !high_qual {
-                        m.pct_exc_baseq += 1.0;
-                    } else if !on_target {
-                        m.pct_exc_off_target += 1.0;
-                    } else {
-                        m.on_target_bases += 1;
-                        if mapped_in_pair {
-                            m.on_target_from_pair_bases += 1;
+            if aligns(e) {
+                // Every base of the element at once: the targets do not overlap, so those on one
+                // are those of each.
+                let length = e.length as usize;
+                let quals = &qualities[read_offset..read_offset + length];
+                let high = |quals: &[u8]| -> i64 {
+                    quals
+                        .chunks(128)
+                        .map(|quals| {
+                            let high = |&q: &u8| u8::from(i32::from(q as i8) >= minimum);
+                            i64::from(quals.iter().map(high).sum::<u8>())
+                        })
+                        .sum()
+                };
+                let high_qual = high(quals);
+                let mut on_target = 0;
+                for &t in &targets {
+                    let span = &panel.targets[t];
+                    let on = shared(ref_pos, ref_pos + length as i32 - 1, span) as usize;
+                    if on == 0 {
+                        continue;
+                    }
+                    let from = (span.1 - ref_pos).max(0) as usize;
+                    let quals = &quals[from..from + on];
+                    on_target += high(quals);
+                    let at = (ref_pos - span.1).max(0) as usize;
+                    let unfiltered = &mut self.unfiltered[t].depths[at..at + on];
+                    let high_quality = &mut self.high_quality[t];
+                    let mut covered = false;
+                    let depths = high_quality.depths[at..at + on].iter_mut();
+                    for ((&qual, unfiltered), depth) in quals.iter().zip(unfiltered).zip(depths) {
+                        let value = i32::from(qual as i8);
+                        if value <= 2 {
+                            continue;
+                        }
+                        add_one(unfiltered);
+                        self.base_q[qual as usize] +=
+                            i64::from(*unfiltered <= options.coverage_cap);
+                        self.uncapped_base_q[qual as usize] += 1;
+                        if value >= minimum {
+                            add_one(depth);
+                            self.hq_max_depth = self.hq_max_depth.max(i64::from(*depth));
+                            covered = true;
                         }
                     }
-                    if qual > 2 && per_target && on_target {
-                        for &t in &targets {
-                            let span = panel.targets[t];
-                            if ref_pos >= span.1 && ref_pos <= span.2 {
-                                let offset = ref_pos - span.1;
-                                let uf = &mut self.unfiltered[t];
-                                uf.add_base(offset);
-                                if uf.depths[offset as usize] <= options.coverage_cap {
-                                    self.base_q[qual as usize] += 1;
-                                }
-                                self.uncapped_base_q[qual as usize] += 1;
-                                if high_qual {
-                                    let hq = &mut self.high_quality[t];
-                                    hq.add_base(offset);
-                                    self.hq_max_depth =
-                                        self.hq_max_depth.max(hq.depths[offset as usize] as i64);
-                                    if !covered_targets.contains(&t) {
-                                        covered_targets.push(t);
-                                        hq.read_count += 1;
-                                    }
+                    if covered && !covered_targets.contains(&t) {
+                        covered_targets.push(t);
+                        high_quality.read_count += 1;
+                    }
+                }
+                m.pct_exc_baseq += (length as i64 - high_qual) as f64;
+                m.pct_exc_off_target += (high_qual - on_target) as f64;
+                m.on_target_bases += on_target;
+                if mapped_in_pair {
+                    m.on_target_from_pair_bases += on_target;
+                }
+                read_offset += length;
+                ref_pos += length as i32;
+                continue;
+            }
+            let indel = matches!(op, Op::I | Op::D);
+            if !(options.include_indels && indel) {
+                if op.consumes_read_bases() {
+                    read_offset += e.length as usize;
+                }
+                if op.consumes_reference_bases() {
+                    ref_pos += e.length as i32;
+                }
+                continue;
+            }
+            for _ in 0..e.length {
+                let qual = qualities[read_offset] as i8 as i32;
+                let high_qual = qual >= options.minimum_base_quality;
+                let on_target = targets.iter().any(|&t| {
+                    let t = panel.targets[t];
+                    ref_pos >= t.1 && ref_pos <= t.2
+                });
+                let per_target = op != Op::I;
+                if !high_qual {
+                    m.pct_exc_baseq += 1.0;
+                } else if !on_target {
+                    m.pct_exc_off_target += 1.0;
+                } else {
+                    m.on_target_bases += 1;
+                    if mapped_in_pair {
+                        m.on_target_from_pair_bases += 1;
+                    }
+                }
+                if qual > 2 && per_target && on_target {
+                    for &t in &targets {
+                        let span = panel.targets[t];
+                        if ref_pos >= span.1 && ref_pos <= span.2 {
+                            let offset = ref_pos - span.1;
+                            let uf = &mut self.unfiltered[t];
+                            uf.add_base(offset);
+                            if uf.depths[offset as usize] <= options.coverage_cap {
+                                self.base_q[qual as usize] += 1;
+                            }
+                            self.uncapped_base_q[qual as usize] += 1;
+                            if high_qual {
+                                let hq = &mut self.high_quality[t];
+                                hq.add_base(offset);
+                                self.hq_max_depth =
+                                    self.hq_max_depth.max(hq.depths[offset as usize] as i64);
+                                if !covered_targets.contains(&t) {
+                                    covered_targets.push(t);
+                                    hq.read_count += 1;
                                 }
                             }
                         }
@@ -694,12 +777,6 @@ impl Unit {
     }
 }
 
-/// `CountingFilter`'s base count: the record's alignment blocks, read from its cigar whatever
-/// its flags say.
-fn bases_aligned_any(record: &BamRecord) -> i64 {
-    aligned_bases(&record.cigar, record.alignment_start)
-}
-
 /// `normalizeHistogram`'s view of a histogram: `get(i)` for `i` in `0..size()`, a missing key
 /// reading as zero.
 fn histogram_as_array(h: &Histogram) -> Vec<f64> {
@@ -748,7 +825,7 @@ fn key_of(level: Level, group: &ReadGroup) -> Option<String> {
 /// Runs the collector over `records`. `group_of` gives each record's `@RG`, if it has one the
 /// header knows.
 pub fn collect(
-    records: impl IntoIterator<Item = BamRecord>,
+    records: Records,
     group_of: impl Fn(&BamRecord) -> Option<usize>,
     groups: &[ReadGroup],
     panel: &Panel,
@@ -796,16 +873,15 @@ pub fn collect(
         distributors.push(d);
     }
 
-    for record in records {
-        let record = &record;
-        let group = group_of(record).map(|i| &groups[i]);
+    let mut records = records.lend();
+    while let Some(record) = records.next_record() {
         for d in distributors.iter_mut() {
             if d.level == Level::AllReads {
                 d.units[0].accept(record, panel, &index, options, &adapter);
                 continue;
             }
-            let key = group
-                .and_then(|g| key_of(d.level, g))
+            let key = group_of(record)
+                .and_then(|i| key_of(d.level, &groups[i]))
                 .unwrap_or_else(|| "unknown".to_string());
             let at = d
                 .keys
