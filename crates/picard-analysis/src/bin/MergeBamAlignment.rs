@@ -40,6 +40,7 @@ use htsjdk_bam::record::BamRecord;
 use htsjdk_bam::sequence::{reverse_complement, reverse_qualities};
 use htsjdk_bam::tag::{Tag, TagValue};
 use picard_analysis::bam_stream::Input;
+use picard_analysis::fasta_records::{span, Reference, Stretch};
 use picard_analysis::insert_size::forward_mate_five_prime;
 use picard_analysis::java_hash_map::string_hash_code;
 use picard_analysis::metrics_cli::{
@@ -195,7 +196,7 @@ fn out_of_bounds(index: i64, length: usize) -> String {
 /// block stops at the end of the reference and ends the walk there, but reads the read's base
 /// first only after that test, so it overruns a read the cigar is longer than; a deletion reads
 /// the reference with no test at all.
-fn md_out_of_bounds(rec: &BamRecord, reference: &[u8]) -> Option<String> {
+fn md_out_of_bounds(rec: &BamRecord, reference: Stretch) -> Option<String> {
     let mut reference_position = rec.alignment_start as i64 - 1;
     let mut read_position: i64 = 0;
     for element in &rec.cigar.elements {
@@ -203,7 +204,7 @@ fn md_out_of_bounds(rec: &BamRecord, reference: &[u8]) -> Option<String> {
         match element.op {
             Op::M | Op::Eq | Op::X => {
                 for offset in 0..length {
-                    if reference.len() as i64 <= reference_position + offset {
+                    if reference.length as i64 <= reference_position + offset {
                         return None;
                     }
                     if read_position + offset >= rec.read_bases.len() as i64 {
@@ -216,10 +217,10 @@ fn md_out_of_bounds(rec: &BamRecord, reference: &[u8]) -> Option<String> {
             Op::D => {
                 for offset in 0..length {
                     let index = reference_position + offset;
-                    if index >= reference.len() as i64 {
-                        return Some(out_of_bounds(index, reference.len()));
+                    if index >= reference.length as i64 {
+                        return Some(out_of_bounds(index, reference.length));
                     }
-                    if reference[index as usize] == 0 {
+                    if reference.at(index as usize) == 0 {
                         return None;
                     }
                 }
@@ -235,7 +236,7 @@ fn md_out_of_bounds(rec: &BamRecord, reference: &[u8]) -> Option<String> {
 
 /// The first array read `SequenceUtil.sumQualitiesOfMismatches` makes out of bounds, if any: it
 /// walks every alignment block with no bound, reading the read's base before the reference's.
-fn uq_out_of_bounds(rec: &BamRecord, reference: &[u8]) -> Option<String> {
+fn uq_out_of_bounds(rec: &BamRecord, reference: Stretch) -> Option<String> {
     for (read_start, reference_start, length) in alignment_blocks(&rec.cigar, rec.alignment_start) {
         for offset in 0..length as i64 {
             let read_index = read_start as i64 - 1 + offset;
@@ -243,8 +244,8 @@ fn uq_out_of_bounds(rec: &BamRecord, reference: &[u8]) -> Option<String> {
                 return Some(out_of_bounds(read_index, rec.read_bases.len()));
             }
             let reference_index = reference_start as i64 - 1 + offset;
-            if reference_index >= reference.len() as i64 {
-                return Some(out_of_bounds(reference_index, reference.len()));
+            if reference_index >= reference.length as i64 {
+                return Some(out_of_bounds(reference_index, reference.length));
             }
         }
     }
@@ -2674,9 +2675,7 @@ fn main() {
             matching.join(",")
         ));
     }
-    // shortcut: the whole reference is held, where Picard walks it a contig at a time; walk it
-    // with picard_analysis::fasta_records once that lands.
-    let contigs = htsjdk_bam::fasta::read_fasta_file(&reference)
+    let contigs = Reference::open(&reference)
         .unwrap_or_else(|e| thrown(&format!("htsjdk.samtools.SAMException: {e:?}")));
 
     // The program record: the command line's, or the aligned file's when it has exactly one.
@@ -2750,10 +2749,9 @@ fn main() {
     };
     let mut header = merger.header.clone();
     header.set_sort_order("coordinate");
-    let bases: HashMap<&str, &[u8]> = contigs
-        .iter()
-        .map(|c| (c.name.as_str(), c.bases.as_slice()))
-        .collect();
+    // The FASTA's contig for each sequence of the header, by name.
+    let named = contigs.places_of(header.sequences.iter().map(|s| &s.name[..]));
+    let mut contigs = contigs.spots();
     let sorted = sorting
         .into_sorted()
         .unwrap_or_else(|e| thrown(&format!("htsjdk.samtools.util.RuntimeIOException: {e}")));
@@ -2762,8 +2760,9 @@ fn main() {
         let mut rec = rec
             .unwrap_or_else(|e| thrown(&format!("htsjdk.samtools.util.RuntimeIOException: {e}")));
         if !is_unmapped(&rec) {
-            let name = &header.sequences[rec.reference_index as usize].name;
-            let reference_bases = bases.get(name.as_str()).copied().unwrap_or(&[]);
+            let reference_bases = named[rec.reference_index as usize]
+                .map(|contig| contigs.around(contig, span(&rec), 0))
+                .unwrap_or(Stretch::from(&[][..]));
             // `calculateMdAndNmTags` stops where the reference does, but not where the read
             // does: a cigar consuming more bases than the read holds reads past its end.
             if let Some(failure) = md_out_of_bounds(&rec, reference_bases) {
@@ -2773,7 +2772,7 @@ fn main() {
             if settings.bisulfite
                 && !picard_analysis::set_nm_md_and_uq_tags::aligned_within_reference(
                     &rec,
-                    reference_bases,
+                    reference_bases.length,
                 )
             {
                 // `calculateMdAndNmTags` has set MD by the time the count throws, and the

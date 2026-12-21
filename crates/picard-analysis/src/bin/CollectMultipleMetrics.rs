@@ -28,12 +28,12 @@ use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::sync_channel;
 use std::sync::Arc;
 
-use htsjdk_bam::fasta::read_fasta_file;
 use htsjdk_bam::header::SamHeader;
 use htsjdk_bam::record::BamRecord;
 use htsjdk_metrics::file::MetricsFile;
 use picard_analysis::alignment_summary::{LevelCollectors, Options as AlignmentSummaryOptions};
 use picard_analysis::cycle::{CollectBaseDistributionByCycle, MeanQualityByCycle};
+use picard_analysis::fasta_records::{span, Piece, Reference, Stretch};
 use picard_analysis::gc_bias_collector::{
     GcBiasCollector, Level as GcLevel, Options as GcBiasOptions,
 };
@@ -52,6 +52,13 @@ const TOOL: &str = "CollectMultipleMetrics";
 
 /// Records handed to the collectors at a time.
 const BATCH: usize = 1024;
+
+/// Records of one contig, with the bases about them when a program reads those.
+type Batch = Arc<(Vec<BamRecord>, Option<Piece>)>;
+
+/// As far off a read as a program here asks for a base: CollectGcBiasMetrics' window, and the base
+/// its forward windows start after.
+const MARGIN: usize = 101;
 
 /// `CollectMultipleMetrics.Program`, in declaration order.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -492,16 +499,17 @@ fn main() {
     let in_process = |program: &Program| !extra.iter().any(|(p, _)| p == program) && program.here();
     let contigs = match &reference {
         Some(path) if programs.iter().any(|p| in_process(p) && p.reads_bases()) => {
-            read_fasta_file(path).map_err(|e| format!("{e:?}"))
+            Some(Reference::open(path).map_err(|e| format!("{e:?}")))
         }
-        _ => Ok(Vec::new()),
+        _ => None,
     };
     // The programs with a collector here take the records of this one pass; the others, and any
     // given arguments of its own, are their port's process over the input, run side by side.
     let mut slots: Vec<Slot> = Vec::new();
     for (program, binary, program_args, _) in &runs {
         slots.push(
-            match in_process(program).then(|| Collector::new(*program, &levels, &header, &contigs))
+            match in_process(program)
+                .then(|| Collector::new(*program, &levels, &header, contigs.as_ref()))
             {
                 Some(collector) => Slot::Here(collector),
                 _ => {
@@ -533,7 +541,7 @@ fn main() {
     }
     // The pass: the reference walker sees every record up to `STOP_AFTER` and, unless every
     // program ignores them, past the first unmapped one.
-    let contigs = contigs.unwrap_or_default();
+    let contigs = contigs.as_ref().and_then(|c| c.as_ref().ok());
     let mut children: Vec<&mut Child> = Vec::new();
     let mut states: Vec<&mut Result<Collector, String>> = Vec::new();
     for slot in slots.iter_mut() {
@@ -546,18 +554,15 @@ fn main() {
     // Each collector takes the records on a thread of its own, in batches, so that the pass lasts
     // as long as its slowest collector rather than as long as all of them.
     std::thread::scope(|scope| {
-        let (header, contigs) = (&header, &contigs);
+        let header = &header;
         let mut senders = Vec::new();
         for state in states {
-            let (sender, batches) = sync_channel::<Arc<Vec<BamRecord>>>(4);
+            let (sender, batches) = sync_channel::<Batch>(4);
             senders.push(sender);
             scope.spawn(move || {
                 for batch in batches {
-                    for record in batch.iter() {
-                        let bases = usize::try_from(record.reference_index)
-                            .ok()
-                            .and_then(|i| contigs.get(i))
-                            .map(|c| c.bases.as_slice());
+                    let bases = batch.1.as_ref().map(Piece::stretch);
+                    for record in &batch.0 {
                         if let Some(Err(failure)) =
                             state.as_mut().ok().map(|c| c.accept(header, record, bases))
                         {
@@ -567,13 +572,25 @@ fn main() {
                 }
             });
         }
-        let send = |batch: Vec<BamRecord>| {
-            let batch = Arc::new(batch);
+        let mut spots = contigs.map(Reference::spots);
+        let mut send = |batch: Vec<BamRecord>| {
+            let spans = batch.iter().map(span);
+            let all = spans.reduce(|a, b| a.start.min(b.start)..a.end.max(b.end));
+            let on = batch
+                .first()
+                .and_then(|r| usize::try_from(r.reference_index).ok());
+            let piece = match (&mut spots, on, all) {
+                (Some(spots), Some(on), Some(all)) if on < spots.contigs() => {
+                    Some(spots.around(on, all, MARGIN).into())
+                }
+                _ => None,
+            };
+            let batch = Arc::new((batch, piece));
             for sender in &senders {
                 let _ = sender.send(Arc::clone(&batch));
             }
         };
-        let mut batch = Vec::with_capacity(BATCH);
+        let mut batch: Vec<BamRecord> = Vec::with_capacity(BATCH);
         let mut walker = ReferenceWalker::default();
         let mut count = 0i64;
         for record in records {
@@ -595,6 +612,12 @@ fn main() {
                 walker.get(record.reference_index);
             } else if reference.is_none() && senders.is_empty() {
                 break;
+            }
+            if batch
+                .last()
+                .is_some_and(|last| last.reference_index != record.reference_index)
+            {
+                send(std::mem::take(&mut batch));
             }
             count += 1;
             let last = (stop_after > 0 && count >= stop_after)
@@ -693,11 +716,11 @@ impl Collector {
         program: Program,
         levels: &[String],
         header: &SamHeader,
-        contigs: &Result<Vec<htsjdk_bam::fasta::ReferenceSequence>, String>,
+        contigs: Option<&Result<Reference, String>>,
     ) -> Result<Collector, String> {
         Ok(match program {
             Program::CollectAlignmentSummaryMetrics => {
-                if let Err(e) = contigs {
+                if let Some(Err(e)) = contigs {
                     return Err(format!("Error: {e:?}\n"));
                 }
                 Collector::AlignmentSummary(LevelCollectors::new(
@@ -720,15 +743,15 @@ impl Collector {
             }
             // `makeInstance`: the levels, a window of 100, neither bisulfite nor duplicates.
             Program::CollectGcBiasMetrics => {
-                let contigs = contigs.as_ref().map_err(|e| format!("{e}\n"))?;
-                let bases: Vec<&[u8]> = contigs.iter().map(|c| c.bases.as_slice()).collect();
+                let contigs = contigs.map_or(Ok(None), |c| c.as_ref().map(Some));
+                let contigs = contigs.map_err(|e| format!("{e}\n"))?;
                 let options = GcBiasOptions {
                     levels: levels.iter().filter_map(|l| GcLevel::parse(l)).collect(),
                     window: 100,
                     bisulfite: false,
                     ignore_duplicates: false,
                 };
-                Collector::GcBias(Box::new(GcBiasCollector::new(&options, header, &bases)))
+                Collector::GcBias(Box::new(GcBiasCollector::new(&options, header, contigs)))
             }
             Program::CollectQualityYieldMetrics => Collector::QualityYield(Box::new(
                 QualityYieldMetricsCollector::new(QualityYieldOptions::default()),
@@ -744,7 +767,7 @@ impl Collector {
         &mut self,
         header: &SamHeader,
         record: &BamRecord,
-        bases: Option<&[u8]>,
+        bases: Option<Stretch>,
     ) -> Result<(), String> {
         match self {
             Collector::AlignmentSummary(c) => c.accept(record, bases),

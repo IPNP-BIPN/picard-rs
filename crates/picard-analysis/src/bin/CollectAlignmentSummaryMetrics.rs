@@ -16,9 +16,9 @@
 //! What it shares with the real thing is the work: the same reader, the same collector, the same
 //! `MetricsFile` writer. A benchmark that measured a different code path would be worthless.
 
-use htsjdk_bam::fasta::read_fasta_file;
 use picard_analysis::alignment_summary::{LevelCollectors, Options};
 use picard_analysis::args::{arg, every};
+use picard_analysis::fasta_records::{Reference, Stretch};
 use picard_analysis::insert_size::PairOrientation;
 
 /// Coarse phase timing, printed to stderr when `PICARD_RS_TIMING=1`.
@@ -111,9 +111,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     t = phase("check_input", t);
 
     let contigs = match &reference {
-        Some(path) => read_fasta_file(path).map_err(|e| format!("{e:?}"))?,
-        None => Vec::new(),
+        Some(path) => Some(Reference::open(path).map_err(|e| format!("{e:?}"))?),
+        None => None,
     };
+    let mut whole = contigs.as_ref().map(Reference::walk);
+    let mut spots = contigs.as_ref().map(Reference::spots);
     t = phase("read_reference", t);
 
     let mut collectors = LevelCollectors::new(&options, &levels, &header);
@@ -128,12 +130,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // The record's own contig. The benchmark corpus has one and the covering array's fixture
         // has two, and handing every record the first contig's bases makes every mismatch on the
         // second one imaginary.
-        let bases = if rec.reference_index >= 0 {
-            contigs
-                .get(rec.reference_index as usize)
-                .map(|c| c.bases.as_slice())
+        // The bisulfite test looks where the read's own indices are in the contig, at its start.
+        let bases = if options.is_bisulfite_sequenced {
+            whole
+                .as_mut()
+                .and_then(|contigs| contigs.bases(rec.reference_index))
+                .map(Stretch::from)
         } else {
-            None
+            spots.as_mut().and_then(|contigs| contigs.under(rec, 0))
         };
         collectors.accept(rec, bases);
     }

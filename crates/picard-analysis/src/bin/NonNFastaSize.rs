@@ -25,7 +25,7 @@
 use std::io::Write;
 
 use picard_analysis::args::arg;
-use picard_analysis::fasta_records::{records, unreadable};
+use picard_analysis::fasta_records::{each_line, unreadable, Line};
 
 /// One interval of a Picard interval list: 1-based, inclusive, on the contig at `index` in the
 /// list's own dictionary (`None` for a contig the dictionary lacks).
@@ -60,6 +60,29 @@ fn read_intervals(path: &str) -> Result<Vec<Interval>, String> {
     Ok(intervals)
 }
 
+/// The positions of the contig at `index` that the list masks, as spans apart from each other, the
+/// last first. The mask is a union of bits, so overlapping intervals count a position once. It is
+/// keyed by INDEX: `IntervalListReferenceSequenceMask` asks the list's own dictionary for an
+/// interval's contig index and compares it with the reference's, so a list on another dictionary
+/// masks the reference's contigs by their position, whatever their names.
+fn spans_on(intervals: &[Interval], index: usize) -> Vec<(usize, usize)> {
+    let mut found: Vec<(usize, usize)> = intervals
+        .iter()
+        .filter(|i| i.index == Some(index) && i.start <= i.end)
+        .map(|i| (i.start, i.end))
+        .collect();
+    found.sort_unstable();
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    for (start, end) in found {
+        match spans.last_mut() {
+            Some(last) if start <= last.1 => last.1 = last.1.max(end),
+            _ => spans.push((start, end)),
+        }
+    }
+    spans.reverse();
+    spans
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     picard_analysis::argument_check::check("NonNFastaSize");
     picard_analysis::output::install();
@@ -71,43 +94,45 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         None => None,
     };
 
-    let mut non_n: u64 = 0;
-    let sequences = records(std::fs::File::open(&input)?, true);
-    for (contig_index, sequence) in sequences.enumerate() {
-        let sequence = sequence.map_err(|e| match unreadable(&input) {
-            Some(io) => Box::<dyn std::error::Error>::from(io),
-            None => format!("{e:?}").into(),
-        })?;
-        // The mask is a union of bits, so overlapping intervals count a position once. Building it
-        // per contig keeps that true without sorting or uniquing the list. It is keyed by INDEX:
-        // `IntervalListReferenceSequenceMask` asks the list's own dictionary for an interval's
-        // contig index and compares it with the reference's, so a list on another dictionary
-        // masks the reference's contigs by their position, whatever their names.
-        let mask: Option<Vec<bool>> = intervals.as_ref().map(|intervals| {
-            let mut bits = vec![false; sequence.bases.len() + 1];
-            for interval in intervals {
-                if interval.index != Some(contig_index) {
-                    continue;
-                }
-                let last = interval.end.min(sequence.bases.len());
-                if interval.start <= last {
-                    bits[interval.start..=last].fill(true);
-                }
+    // `StringUtil.toUpperCase(bases)` before the comparison against `SequenceUtil.N`.
+    let count = |bases: &[u8]| {
+        bases
+            .iter()
+            .filter(|b| !b.eq_ignore_ascii_case(&b'N'))
+            .count()
+    };
+    let mut non_n = 0;
+    // The contig's place in the file, how many of its bases have gone by, and its masked spans.
+    let (mut contigs, mut at) = (0, 0);
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    each_line(std::fs::File::open(&input)?, true, |line| {
+        match line {
+            Line::Name(_) => {
+                spans = spans_on(intervals.as_deref().unwrap_or_default(), contigs);
+                contigs += 1;
+                at = 0;
             }
-            bits
-        });
-        for (offset, &base) in sequence.bases.iter().enumerate() {
-            if let Some(mask) = &mask {
-                if !mask[offset + 1] {
-                    continue;
+            Line::Bases(bases, _) if intervals.is_none() => non_n += count(bases),
+            Line::Bases(bases, _) => {
+                let last = at + bases.len();
+                while let Some(&(start, end)) = spans.last() {
+                    if start <= last && end > at {
+                        non_n += count(&bases[start.max(at + 1) - at - 1..end.min(last) - at]);
+                    }
+                    if end > last {
+                        break;
+                    }
+                    spans.pop();
                 }
-            }
-            // `StringUtil.toUpperCase(bases)` before the comparison against `SequenceUtil.N`.
-            if !base.eq_ignore_ascii_case(&b'N') {
-                non_n += 1;
+                at = last;
             }
         }
-    }
+        Ok::<_, htsjdk_bam::fasta::FastaError>(())
+    })
+    .map_err(|e| match unreadable(&input) {
+        Some(io) => Box::<dyn std::error::Error>::from(io),
+        None => format!("{e:?}").into(),
+    })?;
 
     let mut out = std::fs::File::create(&output)?;
     writeln!(out, "{non_n}")?;

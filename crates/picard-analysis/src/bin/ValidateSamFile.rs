@@ -9,8 +9,12 @@
 //! which ends the whole validation -- not just the printing -- and the catch prints one last line.
 //! The corpus raises 421 errors and warnings, so every verbose row ends there.
 
+use htsjdk_bam::record::BamRecord;
 use picard_analysis::args::{arg, every};
+use picard_analysis::fasta_records::{span, Reference, Stretch};
+use picard_analysis::set_nm_md_and_uq_tags::md_and_nm;
 use picard_analysis::validate_sam_file::{validate_records, Options};
+use std::collections::HashMap;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     picard_analysis::argument_check::check("ValidateSamFile");
@@ -65,13 +69,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .unvalidated()
         .into_parts();
 
-    // The reference is read only for the NM VALUE check; without an `NM` tag on a record there is
-    // nothing to compare, which is the case for every read in this corpus.
+    // The reference is read only for the NM VALUE check: the bases under each record as a sorted
+    // file goes through them, and otherwise each contig a record is on, kept.
     let reference = arg(&args, "REFERENCE_SEQUENCE=")
-        .map(std::fs::read)
+        .map(|path| Reference::open(&path).map_err(|e| format!("{e:?}")))
         .transpose()?;
+    let sorted = header.attributes.get("SO") == Some("coordinate");
+    let names = || header.sequences.iter().map(|s| &s.name[..]);
+    let places = reference.as_ref().map(|r| r.places_of(names()));
+    let mut spots = reference.as_ref().map(Reference::spots);
+    let mut kept: HashMap<usize, Vec<u8>> = HashMap::new();
+    let mut nm_of = |record: &BamRecord| {
+        let contig = places.as_ref()?[record.reference_index as usize]?;
+        let bases = if sorted {
+            spots.as_mut()?.around(contig, span(record), 0)
+        } else {
+            let reference = reference.as_ref()?;
+            let bases = kept.entry(contig).or_insert_with(|| reference.read(contig));
+            Stretch::from(&bases[..])
+        };
+        Some(md_and_nm(record, bases).1)
+    };
 
-    let validation = validate_records(&header, records, reference.as_deref(), &options)
+    let validation = validate_records(&header, records, Some(&mut nm_of), &options)
         .map_err(|e| format!("{e:?}"))?;
 
     match &output {

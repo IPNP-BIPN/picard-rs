@@ -28,6 +28,7 @@ use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader, Read, Write};
 
 use htsjdk_bam::fasta::FastaError;
+use htsjdk_bam::fasta_index::FastaIndexEntry;
 use htsjdk_bam::interval::{Interval, IntervalList, ParseError};
 use htsjdk_bam::sequence::reverse_complement;
 
@@ -116,13 +117,40 @@ struct Run {
 
 /// Where a contig's bases sit in the FASTA.
 #[derive(Default)]
-struct Contig {
-    len: u64,
+pub(crate) struct Contig {
+    pub(crate) len: u64,
     runs: Vec<Run>,
 }
 
 impl Contig {
-    fn push(&mut self, file: u64, line: u64) {
+    /// Where a line of the FASTA's `.fai` says.
+    pub(crate) fn indexed(entry: &FastaIndexEntry) -> Contig {
+        let (line, stride) = (entry.bases_per_line.max(1), entry.bytes_per_line);
+        let (count, rest) = (entry.size / line, entry.size % line);
+        let runs = vec![
+            Run {
+                file: entry.location,
+                pos: 0,
+                line,
+                stride,
+                count,
+            },
+            Run {
+                file: entry.location + count * stride,
+                pos: count * line,
+                line: rest.max(1),
+                stride,
+                count: 1,
+            },
+        ];
+        Contig {
+            len: entry.size,
+            runs,
+        }
+    }
+
+    /// The contig's next base line: `line` bases at byte `file`.
+    pub(crate) fn push(&mut self, file: u64, line: u64) {
         if let Some(run) = self.runs.last_mut() {
             if run.line == line && (run.count == 1 || file == run.file + run.count * run.stride) {
                 if run.count == 1 {
@@ -144,7 +172,7 @@ impl Contig {
     }
 
     /// The bases of `[start, end)`, 0-based, read from `fasta` into `bases`.
-    fn read<F: ReadAt>(
+    pub(crate) fn read<F: ReadAt>(
         &self,
         fasta: &F,
         start: u64,

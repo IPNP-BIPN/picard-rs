@@ -24,6 +24,7 @@
 //!   through `calculateSamNmTag`, and `UQ`, both of which forgive C to T on the positive strand
 //!   and G to A on the negative one.
 
+use crate::fasta_records::Stretch;
 use std::collections::HashMap;
 
 use htsjdk_bam::cigar::Op;
@@ -81,15 +82,15 @@ fn bisulfite_bases_equal(negative_strand: bool, read: u8, reference: u8) -> bool
 /// `SequenceUtil.countMismatches(read, ref, 0, bisulfiteSequence, matchAmbiguousRef = false)`.
 ///
 /// Walks the same alignment blocks as [`sum_qualities_of_mismatches`] and counts, rather than sums.
-fn count_mismatches(rec: &BamRecord, ref_bases: &[u8], bisulfite: bool) -> i32 {
+fn count_mismatches(rec: &BamRecord, ref_bases: Stretch, bisulfite: bool) -> i32 {
     let negative_strand = rec.flags & READ_REVERSE_STRAND != 0;
     let mut mismatches: i32 = 0;
     walk_alignment(rec, |read_offset, ref_index| {
-        if ref_index >= ref_bases.len() {
+        if ref_index >= ref_bases.length {
             return;
         }
         let read_base = rec.read_bases[read_offset];
-        let ref_base = ref_bases[ref_index];
+        let ref_base = ref_bases.at(ref_index);
         let matched = if bisulfite {
             bisulfite_bases_equal(negative_strand, read_base, ref_base)
         } else {
@@ -106,13 +107,13 @@ fn count_mismatches(rec: &BamRecord, ref_bases: &[u8], bisulfite: bool) -> i32 {
 /// indexes the reference bases directly, so a block that runs off either end of the contig is
 /// an exception there ("Exception counting mismatches for read ..."), which the bisulfite NM
 /// recomputation reaches.
-pub fn aligned_within_reference(rec: &BamRecord, ref_bases: &[u8]) -> bool {
+pub fn aligned_within_reference(rec: &BamRecord, ref_length: usize) -> bool {
     let mut position = rec.alignment_start as i64 - 1;
     for ce in &rec.cigar.elements {
         let len = ce.length as i64;
         match ce.op {
             Op::M | Op::Eq | Op::X => {
-                if position < 0 || position + len > ref_bases.len() as i64 {
+                if position < 0 || position + len > ref_length as i64 {
                     return false;
                 }
                 position += len;
@@ -126,7 +127,7 @@ pub fn aligned_within_reference(rec: &BamRecord, ref_bases: &[u8]) -> bool {
 
 /// `SequenceUtil.calculateSamNmTag(read, ref, 0, bisulfiteSequence)`: the mismatches, plus every
 /// inserted and deleted base.
-fn calculate_sam_nm_tag(rec: &BamRecord, ref_bases: &[u8], bisulfite: bool) -> i32 {
+fn calculate_sam_nm_tag(rec: &BamRecord, ref_bases: Stretch, bisulfite: bool) -> i32 {
     let mut nm = count_mismatches(rec, ref_bases, bisulfite);
     for ce in &rec.cigar.elements {
         if matches!(ce.op, Op::I | Op::D) {
@@ -166,20 +167,20 @@ fn walk_alignment(rec: &BamRecord, mut visit: impl FnMut(usize, usize)) {
 /// `SequenceUtil.sumQualitiesOfMismatches` (non-bisulfite, referenceOffset 0): the sum of the read's
 /// base qualities at positions where it mismatches the reference, walking the alignment (`M`/`=`/`X`)
 /// blocks.
-fn sum_qualities_of_mismatches_with(rec: &BamRecord, ref_bases: &[u8], bisulfite: bool) -> i32 {
+fn sum_qualities_of_mismatches_with(rec: &BamRecord, ref_bases: Stretch, bisulfite: bool) -> i32 {
     if !bisulfite {
         return sum_qualities_of_mismatches(rec, ref_bases);
     }
     let negative_strand = rec.flags & READ_REVERSE_STRAND != 0;
     let mut qualities: i32 = 0;
     walk_alignment(rec, |read_offset, ref_index| {
-        if ref_index >= ref_bases.len() {
+        if ref_index >= ref_bases.length {
             return;
         }
         if !bisulfite_bases_equal(
             negative_strand,
             rec.read_bases[read_offset],
-            ref_bases[ref_index],
+            ref_bases.at(ref_index),
         ) {
             qualities += rec.base_qualities[read_offset] as i32;
         }
@@ -187,7 +188,7 @@ fn sum_qualities_of_mismatches_with(rec: &BamRecord, ref_bases: &[u8], bisulfite
     qualities
 }
 
-fn sum_qualities_of_mismatches(rec: &BamRecord, ref_bases: &[u8]) -> i32 {
+fn sum_qualities_of_mismatches(rec: &BamRecord, ref_bases: Stretch) -> i32 {
     let mut qualities: i32 = 0;
     let mut block_ref = (rec.alignment_start - 1) as isize;
     let mut block_read: usize = 0;
@@ -197,11 +198,11 @@ fn sum_qualities_of_mismatches(rec: &BamRecord, ref_bases: &[u8]) -> i32 {
             Op::M | Op::Eq | Op::X => {
                 for i in 0..len {
                     let ref_idx = block_ref + i as isize;
-                    if ref_idx < 0 || ref_idx as usize >= ref_bases.len() {
+                    if ref_idx < 0 || ref_idx as usize >= ref_bases.length {
                         continue;
                     }
                     let read_base = rec.read_bases[block_read + i];
-                    if !bases_equal(read_base, ref_bases[ref_idx as usize]) {
+                    if !bases_equal(read_base, ref_bases.at(ref_idx as usize)) {
                         qualities += rec.base_qualities[block_read + i] as i32;
                     }
                 }
@@ -249,7 +250,7 @@ fn set_tags(
         let ref_bases = *by_name
             .get(name.as_str())
             .ok_or_else(|| SetTagsError::MissingReferenceContig(name.clone()))?;
-        fix_nm_md_and_uq(rec, ref_bases);
+        fix_nm_md_and_uq(rec, ref_bases[..].into());
     }
 
     Ok((header, records))
@@ -258,14 +259,20 @@ fn set_tags(
 /// `AbstractAlignmentMerger.fixNmMdAndUq` (non-bisulfite): recompute `MD`/`NM` from the reference and,
 /// when the read carries qualities, `UQ`. Shared with the alignment merger, which recomputes the same
 /// tags in its coordinate-sorted final pass.
-pub(crate) fn fix_nm_md_and_uq(rec: &mut BamRecord, ref_bases: &[u8]) {
+pub(crate) fn fix_nm_md_and_uq(rec: &mut BamRecord, ref_bases: Stretch) {
     fix_record(rec, ref_bases, Options::default());
+}
+
+/// `calculateMdAndNmTags(record, ref, true, true)`, of the contig from where `ref_bases` start.
+pub fn md_and_nm(rec: &BamRecord, ref_bases: Stretch) -> (String, i32) {
+    let start = rec.alignment_start - ref_bases.start as i32;
+    calculate_md_and_nm(start, &rec.cigar, &rec.read_bases, ref_bases.bases)
 }
 
 /// The first half of `calculateMdAndNmTags(record, ref, true, false)`: `MD` alone, which is set
 /// before the bisulfite `NM` is counted and so is on the record when that count throws.
-pub fn set_md(rec: &mut BamRecord, ref_bases: &[u8]) {
-    let (md, _) = calculate_md_and_nm(rec.alignment_start, &rec.cigar, &rec.read_bases, ref_bases);
+pub fn set_md(rec: &mut BamRecord, ref_bases: Stretch) {
+    let (md, _) = md_and_nm(rec, ref_bases);
     rec.tags.insert(Tag::new(b"MD"), TagValue::Str(md));
 }
 
@@ -283,7 +290,7 @@ pub struct Options {
 ///
 /// The unmapped guard is the caller's in Picard (`if (!record.getReadUnmappedFlag())`) and is kept
 /// here so a caller cannot forget it: an unmapped read has no reference bases to compare against.
-pub fn fix_record(rec: &mut BamRecord, ref_bases: &[u8], options: Options) {
+pub fn fix_record(rec: &mut BamRecord, ref_bases: Stretch, options: Options) {
     if rec.flags & READ_UNMAPPED != 0 {
         return;
     }
@@ -291,8 +298,7 @@ pub fn fix_record(rec: &mut BamRecord, ref_bases: &[u8], options: Options) {
         // `calculateMdAndNmTags(record, ref, true, !isBisulfiteSequence)`: MD always, NM only when
         // this is not bisulfite data, because bisulfite NM is recomputed just below by a function
         // that forgives the conversion.
-        let (md, nm) =
-            calculate_md_and_nm(rec.alignment_start, &rec.cigar, &rec.read_bases, ref_bases);
+        let (md, nm) = md_and_nm(rec, ref_bases);
         rec.tags.insert(Tag::new(b"MD"), TagValue::Str(md));
         let nm = if options.is_bisulfite_sequence {
             calculate_sam_nm_tag(rec, ref_bases, true)

@@ -17,9 +17,10 @@ use htsjdk_bam::record::BamRecord;
 use htsjdk_bam::sequence::{count_deleted_bases, count_inserted_bases, count_mismatches};
 use htsjdk_metrics::file::MetricsFile;
 
+use crate::fasta_records::{Reference, Stretch};
 use crate::gc::{
-    calculate_all_gcs, calculate_ref_windows_by_gc, dropout_metrics,
-    phred_score_from_obs_and_errors, GcBiasDetailMetrics, GcBiasSummaryMetrics, GcObject, BINS,
+    calculate_ref_windows_by_gc, dropout_metrics, phred_score_from_obs_and_errors,
+    GcBiasDetailMetrics, GcBiasSummaryMetrics, GcObject, WindowGcs, BINS,
 };
 use crate::metrics_cli::read_group;
 
@@ -68,40 +69,44 @@ struct Distributor {
     units: Vec<(String, Unit)>,
 }
 
-fn add_read(
-    object: &mut GcObject,
+/// What a mapped read adds to its bin, the same for every unit it counts in: the bin, and its
+/// errors; `None` where its window has no bin.
+fn binned(
     rec: &BamRecord,
-    gc: &[i8],
-    reference: &[u8],
+    gcs: &WindowGcs,
+    reference: Stretch,
     window: i32,
     bisulfite: bool,
-) {
-    if rec.flags & PAIRED == 0 || rec.flags & FIRST != 0 {
-        object.total_clusters += 1;
-    }
+) -> Option<(usize, i64)> {
     let pos = if rec.flags & REVERSE != 0 {
         rec.alignment_end() - window
     } else {
         rec.alignment_start
     };
+    if pos <= 0 {
+        return None;
+    }
+    let bin = usize::try_from(gcs.at(reference, pos as usize)).ok()?;
+    let blocks = alignment_blocks(&rec.cigar, rec.alignment_start);
+    let errors = i64::from(count_mismatches(
+        &rec.read_bases,
+        &blocks,
+        reference.bases,
+        reference.start as i32,
+        rec.flags & REVERSE != 0,
+        bisulfite,
+    )) + i64::from(count_inserted_bases(&rec.cigar))
+        + i64::from(count_deleted_bases(&rec.cigar));
+    Some((bin, errors))
+}
+
+fn add_read(object: &mut GcObject, rec: &BamRecord, binned: Option<(usize, i64)>) {
+    clusters(object, rec);
     object.total_aligned_reads += 1;
-    if pos > 0 {
-        let window_gc = gc[pos as usize];
-        if window_gc >= 0 {
-            let bin = window_gc as usize;
-            object.reads_by_gc[bin] += 1;
-            object.bases_by_gc[bin] += rec.read_bases.len() as i64;
-            let blocks = alignment_blocks(&rec.cigar, rec.alignment_start);
-            object.errors_by_gc[bin] += i64::from(count_mismatches(
-                &rec.read_bases,
-                &blocks,
-                reference,
-                0,
-                rec.flags & REVERSE != 0,
-                bisulfite,
-            )) + i64::from(count_inserted_bases(&rec.cigar))
-                + i64::from(count_deleted_bases(&rec.cigar));
-        }
+    if let Some((bin, errors)) = binned {
+        object.reads_by_gc[bin] += 1;
+        object.bases_by_gc[bin] += rec.read_bases.len() as i64;
+        object.errors_by_gc[bin] += errors;
     }
 }
 
@@ -217,12 +222,11 @@ pub struct Options {
     pub ignore_duplicates: bool,
 }
 
-/// One run's collector: every level's units, and the GC array of the contig being read.
+/// One run's collector: every level's units, and each contig's GC windows.
 pub struct GcBiasCollector {
     distributors: Vec<Distributor>,
     windows_by_gc: Vec<i32>,
-    // The GC array and the upper-cased contig are the collector's, shared by its units.
-    gc: Option<(i32, Vec<i8>, Vec<u8>)>,
+    gcs: Vec<WindowGcs>,
     window: i32,
     bisulfite: bool,
     ignore_duplicates: bool,
@@ -240,9 +244,25 @@ fn key_of(level: Level, group: &htsjdk_bam::header::ReadGroup) -> Option<String>
 
 impl GcBiasCollector {
     /// `setup`: the units of every level, and the reference's windows by GC.
-    pub fn new(options: &Options, header: &SamHeader, contigs: &[&[u8]]) -> GcBiasCollector {
-        let windows_by_gc =
-            calculate_ref_windows_by_gc(BINS, contigs, options.window.max(0) as usize);
+    pub fn new(
+        options: &Options,
+        header: &SamHeader,
+        reference: Option<&Reference>,
+    ) -> GcBiasCollector {
+        let window = options.window.max(0) as usize;
+        let mut windows_by_gc = vec![0; BINS];
+        let gcs = reference.map_or(Vec::new(), |reference| {
+            let mut spots = reference.spots();
+            let mut of = |index| {
+                let read = |range, bases: &mut Vec<u8>| {
+                    bases.clear();
+                    bases.extend_from_slice(spots.get(index, range).expect("bases of the contig"));
+                };
+                let length = reference.length(index);
+                calculate_ref_windows_by_gc(&mut windows_by_gc, length, read, window)
+            };
+            (0..reference.names().len()).map(&mut of).collect()
+        });
         let ignore_duplicates = options.ignore_duplicates;
         let new_unit = |level: Level, name: &str| Unit {
             level,
@@ -277,7 +297,7 @@ impl GcBiasCollector {
         GcBiasCollector {
             distributors,
             windows_by_gc,
-            gc: None,
+            gcs,
             window: options.window,
             bisulfite: options.bisulfite,
             ignore_duplicates,
@@ -289,11 +309,13 @@ impl GcBiasCollector {
         &mut self,
         header: &SamHeader,
         record: &BamRecord,
-        reference_bases: Option<&[u8]>,
+        reference_bases: Option<Stretch>,
     ) -> Result<(), String> {
         let (window, bisulfite, ignore_duplicates) =
             (self.window, self.bisulfite, self.ignore_duplicates);
         let group = read_group(header, record);
+        // Worked out for the first unit that counts the read.
+        let mut found = None;
         for distributor in self.distributors.iter_mut() {
             let index = if distributor.level == Level::AllReads {
                 0
@@ -327,28 +349,20 @@ impl GcBiasCollector {
                 continue;
             }
             if record.flags & UNMAPPED == 0 {
-                if self
-                    .gc
-                    .as_ref()
-                    .is_none_or(|(i, _, _)| *i != record.reference_index)
-                {
-                    let upper = match reference_bases {
-                        Some(b) => b.to_ascii_uppercase(),
-                        None => return Err("java.lang.NullPointerException".to_string()),
-                    };
-                    let last_window_start = upper.len() as i64 - i64::from(window);
-                    let gcs = calculate_all_gcs(
-                        &upper,
-                        last_window_start.max(0) as usize,
-                        window.max(0) as usize,
-                    );
-                    self.gc = Some((record.reference_index, gcs, upper));
-                }
-                let (_, gcs, upper) = self.gc.as_ref().expect("gc");
-                add_read(&mut unit.all, record, gcs, upper, window, bisulfite);
+                let binned = match found {
+                    Some(binned) => binned,
+                    None => {
+                        let Some(reference) = reference_bases else {
+                            return Err("java.lang.NullPointerException".to_string());
+                        };
+                        let gcs = &self.gcs[record.reference_index as usize];
+                        *found.insert(binned(record, gcs, reference, window, bisulfite))
+                    }
+                };
+                add_read(&mut unit.all, record, binned);
                 if let Some(unique) = unit.unique.as_mut() {
                     if record.flags & DUPLICATE == 0 {
-                        add_read(unique, record, gcs, upper, window, bisulfite);
+                        add_read(unique, record, binned);
                     }
                 }
             } else {

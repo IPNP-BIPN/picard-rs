@@ -4,7 +4,6 @@
 //! Ported from Picard 3.4.0 `CollectTargetedMetrics`, `CollectHsMetrics` and
 //! `CollectTargetedPcrMetrics`. What runs is [`crate::targeted_metrics`].
 
-use htsjdk_bam::fasta::read_fasta_file;
 use htsjdk_bam::interval::IntervalList;
 use htsjdk_bam::record::BamRecord;
 use htsjdk_bam::tag::Tag;
@@ -488,12 +487,15 @@ pub fn main_for(tool: Tool) {
     let targets = uniqued(raw_targets.clone());
     let genome_size: i64 = header.sequences.iter().map(|s| s.length as i64).sum();
     let target_gc = reference.as_ref().map(|path| {
-        let contigs = read_fasta_file(path).unwrap_or_else(|e| fail(&format!("{e:?}")));
+        let contigs =
+            crate::fasta_records::Reference::open(path).unwrap_or_else(|e| fail(&format!("{e:?}")));
+        let mut contigs = contigs.spots();
         targets
             .iter()
             .map(|&(seq, start, end)| {
-                let bases = &contigs[seq as usize].bases;
-                calculate_gc(&bases[(start - 1) as usize..end as usize])
+                let span = (start - 1) as usize..end as usize;
+                let bases = contigs.get(seq as usize, span);
+                calculate_gc(bases.expect("bases of the contig"))
             })
             .collect()
     });

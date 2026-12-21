@@ -31,7 +31,7 @@
 //!
 //! - The reference-based `NM` **value** check (`INVALID_TAG_NM`), when a `REFERENCE_SEQUENCE` is
 //!   given: each mapped read's `NM` tag is compared against the value recomputed from the reference
-//!   by [`calculate_md_and_nm`], reusing the same primitive as `SetNmMdAndUqTags`.
+//!   by [`md_and_nm`], reusing the same primitive as `SetNmMdAndUqTags`.
 //! - The sort-order check (`SAMSortOrderChecker` / `RECORD_OUT_OF_ORDER`): each record is compared
 //!   against the previous one under the header's comparator for `SO:coordinate`
 //!   (`SAMRecordCoordinateComparator.fileOrderCompare`) and `SO:queryname` (`String.compareTo`).
@@ -51,11 +51,11 @@
 //! Every spec-conformant SAM `QUAL` character is in `[33,126]`, so Standard always survives and the
 //! tool never emits `INVALID_QUALITY_FORMAT` for conformant input.
 
+use crate::set_nm_md_and_uq_tags::md_and_nm;
 use std::collections::{BTreeMap, HashMap};
 
 use htsjdk_bam::fasta::{read_fasta, FastaError};
 use htsjdk_bam::header::SamHeader;
-use htsjdk_bam::md_nm::calculate_md_and_nm;
 use htsjdk_bam::record::BamRecord;
 use htsjdk_bam::sam_file::read_sam_with;
 use htsjdk_bam::tag::Tag;
@@ -641,14 +641,18 @@ impl Validation {
     }
 }
 
-/// `ValidateSamFile` over already-parsed records, with the tool's arguments.
+/// A mapped record's `NM` by the reference, or `None` where the reference has not its contig.
+pub type NmOf<'a> = dyn FnMut(&BamRecord) -> Option<i32> + 'a;
+
+/// `ValidateSamFile` over already-parsed records, with the tool's arguments; `nm_of` when there is
+/// a reference to count by.
 pub fn validate_records(
     header: &SamHeader,
     records: impl IntoIterator<Item = impl std::borrow::Borrow<BamRecord>>,
-    fasta: Option<&[u8]>,
+    nm_of: Option<&mut NmOf>,
     options: &Options,
 ) -> Result<Validation, ValidateError> {
-    validate_inner(header, records, fasta, options)
+    validate_inner(header, records, nm_of, options)
 }
 
 /// `ValidateSamFile MODE=VERBOSE`, SAM text input, no reference: the raw verbose report.
@@ -691,28 +695,28 @@ fn validate(input_sam: &str, fasta: Option<&[u8]>, verbose: bool) -> Result<Stri
         verbose,
         ..Options::default()
     };
-    Ok(validate_inner(&header, &records, fasta, &options)?.report)
+    let contigs = fasta.map(read_fasta).transpose()?.unwrap_or_default();
+    let by_name: HashMap<&str, &[u8]> = contigs
+        .iter()
+        .map(|c| (c.name.as_str(), c.bases.as_slice()))
+        .collect();
+    let mut nm_of = |rec: &BamRecord| {
+        let name = &header.sequences[rec.reference_index as usize].name;
+        let bases = by_name.get(name.as_str())?;
+        Some(md_and_nm(rec, (*bases).into()).1)
+    };
+    let nm_of = fasta.is_some().then_some(&mut nm_of as &mut NmOf);
+    Ok(validate_inner(&header, &records, nm_of, &options)?.report)
 }
 
 /// The validation itself, over parsed records.
 fn validate_inner(
     header: &SamHeader,
     records: impl IntoIterator<Item = impl std::borrow::Borrow<BamRecord>>,
-    fasta: Option<&[u8]>,
+    mut nm_of: Option<&mut NmOf>,
     options: &Options,
 ) -> Result<Validation, ValidateError> {
     let verbose = options.verbose;
-
-    // The reference bases by contig name, resolved once, for the `NM` value check.
-    let contigs = match fasta {
-        Some(bytes) => read_fasta(bytes)?,
-        None => Vec::new(),
-    };
-    let ref_by_name: HashMap<&str, &[u8]> = contigs
-        .iter()
-        .map(|c| (c.name.as_str(), c.bases.as_slice()))
-        .collect();
-    let have_reference = fasta.is_some();
 
     let mut rep = Report::new(verbose);
     rep.ignore = options.ignore.clone();
@@ -802,15 +806,8 @@ fn validate_inner(
                     Some(&rec.read_name),
                     "NM tag (nucleotide differences) is missing",
                 ),
-                Some(htsjdk_bam::tag::TagValue::Int(tag_nm)) if have_reference => {
-                    let name = &header.sequences[rec.reference_index as usize].name;
-                    if let Some(ref_bases) = ref_by_name.get(name.as_str()) {
-                        let (_, actual) = calculate_md_and_nm(
-                            rec.alignment_start,
-                            &rec.cigar,
-                            &rec.read_bases,
-                            ref_bases,
-                        );
+                Some(htsjdk_bam::tag::TagValue::Int(tag_nm)) => {
+                    if let Some(actual) = nm_of.as_mut().and_then(|nm_of| nm_of(rec)) {
                         if *tag_nm != actual as i64 {
                             rep.add(
                                 ERROR,

@@ -20,7 +20,7 @@
 
 use std::collections::VecDeque;
 
-use crate::fasta_records::records;
+use crate::fasta_records::{each_line, Line};
 use htsjdk_bam::fasta::FastaError;
 use htsjdk_bam::interval::Interval;
 use std::io::Read;
@@ -97,23 +97,35 @@ pub fn scatter_intervals_by_ns(
 ) -> Result<String, FastaError> {
     // Build the alternating N / ACGT runs across every contig, in dictionary (file) order.
     let mut preliminary: Vec<Interval> = Vec::new();
-    for contig in records(reference_fasta, true) {
-        let contig = contig?;
-        let bases = &contig.bases;
-        if bases.is_empty() {
-            continue;
-        }
-        let mut n_open = is_no_call(bases[0]);
-        let mut start = 0usize;
-        for (i, &base) in bases.iter().enumerate() {
-            let current_is_n = is_no_call(base);
-            if n_open != current_is_n {
-                preliminary.push(run(&contig.name, start + 1, i, n_open));
-                start = i;
-                n_open = !n_open;
+    // The contig being read, how many of its bases have gone by, and its open run: where it starts
+    // and whether it is one of no-calls.
+    let (mut contig, mut at) = (String::new(), 0);
+    let mut open: Option<(usize, bool)> = None;
+    each_line(reference_fasta, true, |line| {
+        match line {
+            Line::Name(name) => {
+                if let Some((start, n)) = open.take() {
+                    preliminary.push(run(&contig, start + 1, at, n));
+                }
+                contig = name.to_string();
+                at = 0;
+            }
+            Line::Bases(mut bases, _) => {
+                let (mut start, mut n) = open.unwrap_or((0, is_no_call(bases[0])));
+                while let Some(same) = bases.iter().position(|&b| is_no_call(b) != n) {
+                    at += same;
+                    preliminary.push(run(&contig, start + 1, at, n));
+                    (start, n) = (at, !n);
+                    bases = &bases[same..];
+                }
+                at += bases.len();
+                open = Some((start, n));
             }
         }
-        preliminary.push(run(&contig.name, start + 1, bases.len(), n_open));
+        Ok::<_, FastaError>(())
+    })?;
+    if let Some((start, n)) = open {
+        preliminary.push(run(&contig, start + 1, at, n));
     }
 
     // Fold `ACGT, short-N, ACGT` trios back into one `ACGT`, reconsidering the merged run each time.

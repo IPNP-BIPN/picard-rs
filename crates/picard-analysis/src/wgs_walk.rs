@@ -23,6 +23,7 @@
 //! `SamRecordIntervalIteratorFactory`, and Picard 3.4.0 `CollectWgsMetrics.WgsMetricsCollector`,
 //! `FastWgsMetricsCollector`, `CounterManager`, `WgsMetricsProcessorImpl` and the `Counting*Filter`s.
 
+use crate::fasta_records::{Reference, Spots};
 use std::cell::Cell;
 use std::collections::{HashSet, VecDeque};
 use std::ops::Index;
@@ -913,7 +914,7 @@ impl CounterManager {
 }
 
 struct Collector<'a> {
-    references: &'a [Vec<u8>],
+    reference: Spots<'a>,
     options: WalkOptions,
     result: WalkResult,
     counter: i64,
@@ -928,16 +929,16 @@ impl<'a> Collector<'a> {
         self.options.stop_after > 0 && processed > self.options.stop_after - 1
     }
 
-    fn reference_base_n(&self, sequence: i32, position: i32) -> Result<bool, Thrown> {
-        let bases = &self.references[sequence as usize];
-        match bases.get((position - 1) as usize) {
-            Some(&b) => Ok(is_no_call(b)),
-            None => Err(format!(
+    fn reference_base_n(&mut self, sequence: i32, position: i32) -> Result<bool, Thrown> {
+        let (sequence, index) = (sequence as usize, (position - 1) as usize);
+        let base = self.reference.get(sequence, index..index.wrapping_add(1));
+        base.map(|base| is_no_call(base[0])).ok_or_else(|| {
+            format!(
                 "java.lang.ArrayIndexOutOfBoundsException: Index {} out of bounds for length {}",
                 position - 1,
-                bases.len()
-            )),
-        }
+                self.reference.length(sequence)
+            )
+        })
     }
 
     /// `CollectWgsMetrics.WgsMetricsCollector.addInfo`.
@@ -1150,11 +1151,11 @@ impl<'a> Collector<'a> {
 
 /// `WgsMetricsProcessorImpl.processFile` over a fresh locus iterator and collector.
 ///
-/// `references` holds each dictionary sequence's bases, in dictionary order; `lengths` the
-/// dictionary's lengths, which the whole-genome mask reads.
+/// `reference` has the dictionary's sequences, in its order; `lengths` is the dictionary's lengths,
+/// which the whole-genome mask reads.
 pub fn walk(
     records: impl Iterator<Item = BamRecord>,
-    references: &[Vec<u8>],
+    reference: &Reference,
     lengths: &[i32],
     source: Source<'_>,
     options: &WalkOptions,
@@ -1209,7 +1210,7 @@ pub fn walk(
     };
     let cap = options.coverage_cap.max(0) as usize;
     let mut collector = Collector {
-        references,
+        reference: reference.spots(),
         options: options.clone(),
         result: WalkResult {
             high_quality_depth: vec![0; cap + 1],

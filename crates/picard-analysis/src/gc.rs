@@ -115,6 +115,7 @@
 //!   additions as the Java's `for` loops (`sum(int[])` and the totals in
 //!   `calculateDropoutMetrics`), not a compensated stream sum.
 
+use crate::fasta_records::Stretch;
 use htsjdk_bam::sequence::bases_equal;
 use htsjdk_metrics::file::{MetricBean, Value};
 
@@ -236,11 +237,10 @@ pub fn calculate_gc(bases: &[u8], start: usize, end: usize, state: &mut Calculat
 /// `GcBiasUtils.java:97-111`. The `while` loop is the Java's
 /// `for (int i = 1; i < lastWindowStart; ++i)`, and `as i8` is its `(byte) windowGc`: the value
 /// is -1 or 0 to 100, so the narrowing never changes it.
-pub fn calculate_all_gcs(
-    ref_bases: &[u8],
-    last_window_start: usize,
-    window_size: usize,
-) -> Vec<i8> {
+///
+/// The collector asks [`WindowGcs`] for one entry at a time instead; this is what it is held to.
+#[cfg(test)]
+fn calculate_all_gcs(ref_bases: &[u8], last_window_start: usize, window_size: usize) -> Vec<i8> {
     let mut state = CalculateGcState::default();
     let mut gc = vec![0i8; ref_bases.len() + 1];
     let mut i = 1;
@@ -252,48 +252,106 @@ pub fn calculate_all_gcs(
     gc
 }
 
-/// `GcBiasUtils.calculateRefWindowsByGc(windows, referenceSequence, windowSize)`, taking the
-/// contigs already read rather than a path.
+/// The array `GcBiasUtils.calculateAllGcs` fills for a contig, one entry at a time and none of it
+/// held: a read asks for one window, and counting its bases then costs less than an array as long
+/// as the contig.
+#[derive(Clone)]
+pub struct WindowGcs {
+    window_size: usize,
+    last_window_start: usize,
+    /// Where a no-call other than an `N` is, in order: the ones a sliding window counts out but
+    /// not in (the asymmetry above).
+    uncounted: Vec<usize>,
+}
+
+impl WindowGcs {
+    /// The entry at `start`, of the contig this was made for, whose case is ignored.
+    pub fn at(&self, reference: Stretch, start: usize) -> i32 {
+        assert!(start <= reference.length, "a window past the contig's end");
+        if start == 0 || start >= self.last_window_start {
+            return 0;
+        }
+        let class = classes();
+        let (mut gc_count, mut n_count) = (0, 0);
+        for &base in reference.slice(start..start + self.window_size) {
+            gc_count += i32::from(class[base as usize] == GC);
+            n_count += i32::from(class[base as usize] == N);
+        }
+        // The first window, at 1, counts every no-call; the ones that came in after it do not.
+        let slid_in = |at: &&usize| (1 + self.window_size..start + self.window_size).contains(*at);
+        n_count -= self.uncounted.iter().filter(slid_in).count() as i32;
+        if n_count > 4 {
+            -1
+        } else {
+            (gc_count * 100) / self.window_size as i32
+        }
+    }
+}
+
+/// One contig of `GcBiasUtils.calculateRefWindowsByGc(windows, referenceSequence, windowSize)`: its
+/// windows added to `windows_by_gc`, and what a read's window is counted by. `read` gives a range
+/// of the contig's `length` bases, which are never held whole.
 ///
 /// **This one uppercases and `calculate_all_gcs` does not**, which is the whole of the
 /// difference between them. htsjdk's FASTA reader returns bases with their case intact, so a
 /// soft-masked reference arrives lowercase; this function folds it and the other does not.
-/// (`calculate_all_gcs`'s one caller, the collector below, uppercases before calling it, as
-/// `GcBiasMetricsCollector.java:148` does.)
+/// (The collector uppercases before calling it, `GcBiasMetricsCollector.java:148`.)
 ///
-/// `GcBiasUtils.java:70-92`; `to_ascii_uppercase` is `StringUtil.toUpperCase(refBases)` made on
-/// a copy rather than in place.
-pub fn calculate_ref_windows_by_gc<B: AsRef<[u8]>>(
-    windows: usize,
-    contigs: &[B],
+/// `GcBiasUtils.java:70-92`; `make_ascii_uppercase` is `StringUtil.toUpperCase(refBases)`.
+pub fn calculate_ref_windows_by_gc(
+    windows_by_gc: &mut [i32],
+    length: usize,
+    mut read: impl FnMut(std::ops::Range<usize>, &mut Vec<u8>),
     window_size: usize,
-) -> Vec<i32> {
-    let mut windows_by_gc = vec![0i32; windows];
-    for contig in contigs {
-        let ref_bases: Vec<u8> = contig.as_ref().to_ascii_uppercase();
-        // Java's `refLength - windowSize` goes negative for a short contig and the loop runs
-        // zero times. `usize` cannot go negative (the subtraction would underflow), so the short
-        // contig is skipped before subtracting; the windows counted are the same, none.
-        if ref_bases.len() < window_size {
-            continue;
+) -> WindowGcs {
+    const PIECE: usize = 1 << 18;
+    let class = classes();
+    let odd: Vec<u8> = (0..=u8::MAX)
+        .filter(|b| class[usize::from(*b)] == N && !b.eq_ignore_ascii_case(&b'N'))
+        .collect();
+    // Java's `refLength - windowSize` goes negative for a short contig and the loop runs zero
+    // times; here it stops at zero, which is no window either.
+    let last_window_start = length.saturating_sub(window_size);
+    let mut state = CalculateGcState::default();
+    let mut uncounted = Vec::new();
+    let mut bases = Vec::new();
+    for from in (0..length).step_by(PIECE) {
+        let to = length.min(from + PIECE);
+        read(from..length.min(to + window_size), &mut bases);
+        bases.make_ascii_uppercase();
+        let own = &bases[..to - from];
+        if odd.iter().any(|b| own.contains(b)) {
+            let places = (from..).zip(own).filter(|(_, b)| odd.contains(b));
+            uncounted.extend(places.map(|(at, _)| at));
         }
-        let last_window_start = ref_bases.len() - window_size;
-        let mut state = CalculateGcState::default();
-        let mut i = 1;
-        while i < last_window_start {
-            let gc_bin = calculate_gc(&ref_bases, i, i + window_size, &mut state);
+        for i in from.max(1)..to.min(last_window_start) {
+            let at = i - from;
+            let gc_bin = calculate_gc(&bases, at, at + window_size, &mut state);
             if gc_bin != -1 {
                 windows_by_gc[gc_bin as usize] += 1;
             }
-            i += 1;
         }
     }
-    windows_by_gc
+    WindowGcs {
+        window_size,
+        last_window_start,
+        uncounted,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The windows by GC of one contig, and its [`WindowGcs`].
+    fn by_gc(contig: &[u8], window: usize) -> (Vec<i32>, WindowGcs) {
+        let mut windows = vec![0; 101];
+        let read = |range: std::ops::Range<usize>, bases: &mut Vec<u8>| {
+            *bases = contig[range].to_vec();
+        };
+        let one = calculate_ref_windows_by_gc(&mut windows, contig.len(), read, window);
+        (windows, one)
+    }
 
     fn gcs(seq: &str, window: usize) -> Vec<i8> {
         let bases = seq.as_bytes();
@@ -367,7 +425,7 @@ mod tests {
     #[test]
     fn only_the_windows_by_gc_entry_point_folds_case() {
         let seq = b"GCGCGCGCGCGnnnnnnnGCGCGCGCGCGCATATATATAT".to_vec();
-        let folded = calculate_ref_windows_by_gc(101, std::slice::from_ref(&seq), 10);
+        let (folded, _) = by_gc(&seq, 10);
         let unfolded = calculate_all_gcs(&seq, seq.len() - 10, 10);
         // Folded: the no-call windows are rejected, so they contribute to no bin.
         let total: i32 = folded.iter().sum();
@@ -379,16 +437,34 @@ mod tests {
         assert!(!unfolded[1..30].contains(&-1));
     }
 
+    /// Each entry is the array's, no-calls the sliding window forgets to count in included.
+    #[test]
+    fn a_window_counted_alone_is_the_array_s() {
+        let mut state = 7u32;
+        let bases: Vec<u8> = (0..(1 << 18) + 5_000)
+            .map(|_| {
+                state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                b"ACGTacgtNNnRY.GC"[(state >> 16) as usize % 16]
+            })
+            .collect();
+        for (bases, window) in [(&bases[..], 10), (&bases[..], 100), (&bases[..50], 100)] {
+            let last = bases.len().saturating_sub(window);
+            let all = calculate_all_gcs(&bases.to_ascii_uppercase(), last, window);
+            let (windows, one) = by_gc(bases, window);
+            assert!((0..=bases.len()).all(|i| one.at(bases.into(), i) == i32::from(all[i])));
+            let mut counted = vec![0; 101];
+            for &gc in all.iter().take(last).skip(1).filter(|&&gc| gc >= 0) {
+                counted[gc as usize] += 1;
+            }
+            assert_eq!(windows, counted);
+        }
+    }
+
     /// A contig shorter than the window produces no windows rather than panicking on the
     /// underflow that `refLength - windowSize` would give.
     #[test]
     fn a_contig_shorter_than_the_window_is_skipped() {
-        assert_eq!(
-            calculate_ref_windows_by_gc(101, &[b"GCGC".to_vec()], 10)
-                .iter()
-                .sum::<i32>(),
-            0
-        );
+        assert_eq!(by_gc(b"GCGC", 10).0.iter().sum::<i32>(), 0);
     }
 }
 

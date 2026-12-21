@@ -11,6 +11,7 @@
 //! alleles is the reference base, leaves a VCF with a header and no records, and exit code 0.
 
 use crate::crosscheck_run::{merge_by, DataType};
+use crate::fasta_records::{Reference, Spots};
 use crate::fingerprint::{
     fingerprint_sam_file, reference_path, Evidence, HaplotypeMap, Probs, SamOptions, SharedRandom,
     Snp,
@@ -18,6 +19,7 @@ use crate::fingerprint::{
 use crate::metrics_cli::{thrown, Args};
 use crate::theoretical_sensitivity::JavaRandom;
 use crate::vcf_io::{log_error, parse_sam_dictionary, set_sequence_dictionary, Record};
+use htsjdk_bam::fasta::FastaError;
 use htsjdk_vcf::header::{Cardinality, HeaderLine, LineType, VcfHeader};
 use htsjdk_vcf::variant::{Genotype, VariantContext};
 
@@ -37,17 +39,19 @@ fn pls(gls: [f64; 3]) -> Vec<i32> {
 
 /// `getVariantContextFromSnp`.
 fn variant(
-    reference: &[(String, Vec<u8>)],
+    reference: &mut Spots,
     sample: &str,
     probs: &Probs,
     snp: &Snp,
 ) -> Result<VariantContext, String> {
-    let bases = reference
-        .iter()
-        .find(|(n, _)| *n == snp.chrom)
-        .map(|(_, b)| b)
+    let contig = reference
+        .place_of(&snp.chrom)
         .ok_or_else(|| format!("Unable to find entry for contig: {}", snp.chrom))?;
-    let ref_base = bases[(snp.pos - 1) as usize].to_ascii_uppercase();
+    let at = (snp.pos - 1) as usize;
+    let ref_base = reference
+        .get(contig, at..at + 1)
+        .expect("a base of the contig")[0]
+        .to_ascii_uppercase();
     if snp.allele1 != ref_base && snp.allele2 != ref_base {
         return Err(
             "picard.PicardException: Don't know how to deal with missing reference allele in fingerprinting map"
@@ -82,7 +86,7 @@ fn variant(
 fn records(
     map: &HaplotypeMap,
     fp: &crate::fingerprint::Fingerprint,
-    reference: &[(String, Vec<u8>)],
+    reference: &mut Spots,
     dictionary: &[String],
     sample: &str,
     representative_only: bool,
@@ -206,12 +210,10 @@ pub fn run(args: &Args, extract_contamination: bool, locus_max_reads: i64) {
     };
 
     // `getVariantContextWriter`: the header, written before any record is built.
-    let fasta = std::fs::read(&reference).unwrap_or_else(|e| thrown(&format!("{e}")));
-    let sequences: Vec<(String, Vec<u8>)> = htsjdk_bam::fasta::read_fasta(&fasta[..])
-        .unwrap_or_else(|e| thrown(&format!("{e:?}")))
-        .into_iter()
-        .map(|s| (s.name, s.bases))
-        .collect();
+    let fasta = Reference::open(&reference).unwrap_or_else(|e| match e {
+        FastaError::Io(e) => thrown(&format!("{e}")),
+        e => thrown(&format!("{e:?}")),
+    });
     let dict_path = match reference.rsplit_once('.') {
         Some((stem, _)) => format!("{stem}.dict"),
         None => format!("{reference}.dict"),
@@ -257,7 +259,14 @@ pub fn run(args: &Args, extract_contamination: bool, locus_max_reads: i64) {
     set_sequence_dictionary(&mut header, &dictionary);
     let names: Vec<String> = dictionary.iter().map(|d| d.name.clone()).collect();
     let representative_only = !args.bool("EXTRACT_NON_REPRESENTATIVES_TOO", false);
-    let body = match records(&map, fp, &sequences, &names, &sample, representative_only) {
+    let body = match records(
+        &map,
+        fp,
+        &mut fasta.spots(),
+        &names,
+        &sample,
+        representative_only,
+    ) {
         Ok(vcs) => vcs,
         Err(e) => {
             log_error("ExtractFingerprint", &e);

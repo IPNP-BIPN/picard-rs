@@ -14,6 +14,7 @@
 //! The output is a BAM, written presorted, with the input's header unchanged and no `@PG`.
 
 use picard_analysis::args::arg;
+use picard_analysis::fasta_records::{span, Reference};
 use picard_analysis::set_nm_md_and_uq_tags::{fix_record, Options};
 use picard_analysis::stream_output::Output;
 
@@ -54,20 +55,22 @@ pub fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::process::exit(1);
     }
 
-    let contigs = htsjdk_bam::fasta::read_fasta_file(&reference).map_err(|e| format!("{e:?}"))?;
-    let bases: std::collections::HashMap<&str, &[u8]> = contigs
-        .iter()
-        .map(|c| (c.name.as_str(), c.bases.as_slice()))
-        .collect();
+    let contigs = Reference::open(&reference).map_err(|e| format!("{e:?}"))?;
+    // The FASTA's contig for each sequence of the header, by name.
+    let named = contigs.places_of(header.sequences.iter().map(|s| &s.name[..]));
+    let mut contigs = contigs.spots();
 
     // A BAM whatever the name, as the whole-file writer wrote it, and no file when a record fails.
     let mut out = Output::create(&output, &header, false)?;
     for mut record in records {
         if record.reference_index >= 0 {
-            let name = &header.sequences[record.reference_index as usize].name;
-            let reference_bases = *bases
-                .get(name.as_str())
-                .ok_or_else(|| format!("no reference bases for contig {name}"))?;
+            let index = record.reference_index as usize;
+            let reference_bases = named[index]
+                .map(|contig| contigs.around(contig, span(&record), 0))
+                .ok_or_else(|| {
+                    let name = &header.sequences[index].name;
+                    format!("no reference bases for contig {name}")
+                })?;
             fix_record(&mut record, reference_bases, options);
         }
         out.write(&record)?;

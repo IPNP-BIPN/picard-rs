@@ -11,7 +11,7 @@
 //! whitespace only when requested). Each sequence is written as `>name`, then its bases wrapped at
 //! `LINE_LENGTH`, then a newline; a zero-base sequence writes only its `>name` line.
 
-use crate::fasta_records::records;
+use crate::fasta_records::{each_line, Line};
 use htsjdk_bam::fasta::FastaError;
 use std::io::{Read, Write};
 
@@ -61,22 +61,42 @@ pub fn normalize_fasta(input: &str, opts: &Options) -> Result<String, NormalizeE
     Ok(String::from_utf8(out).expect("FASTA bases are ASCII"))
 }
 
-/// [`normalize_fasta`] one sequence at a time, from a reader to a writer.
+/// [`normalize_fasta`] a line at a time, from a reader to a writer.
 pub fn normalize_fasta_to(
     input: impl Read,
     opts: &Options,
     out: &mut impl Write,
 ) -> Result<(), NormalizeError> {
     let io = |e: std::io::Error| NormalizeError::Io(e.to_string());
-    for seq in records(input, opts.truncate_names_at_whitespace) {
-        let seq = seq?;
-        writeln!(out, ">{}", seq.name).map_err(io)?;
-        if !seq.bases.is_empty() {
-            for chunk in seq.bases.chunks(opts.line_length) {
-                out.write_all(chunk).map_err(io)?;
-                out.write_all(b"\n").map_err(io)?;
+    // How many bases the output line being written has.
+    let mut column = 0;
+    each_line(input, opts.truncate_names_at_whitespace, |line| {
+        match line {
+            Line::Name(name) => {
+                if column > 0 {
+                    out.write_all(b"\n").map_err(io)?;
+                    column = 0;
+                }
+                writeln!(out, ">{name}").map_err(io)?;
+            }
+            Line::Bases(mut bases, _) => {
+                assert_ne!(opts.line_length, 0, "LINE_LENGTH must be non-zero");
+                while !bases.is_empty() {
+                    if column == opts.line_length {
+                        out.write_all(b"\n").map_err(io)?;
+                        column = 0;
+                    }
+                    let (fits, rest) = bases.split_at(bases.len().min(opts.line_length - column));
+                    out.write_all(fits).map_err(io)?;
+                    column += fits.len();
+                    bases = rest;
+                }
             }
         }
+        Ok::<_, NormalizeError>(())
+    })?;
+    if column > 0 {
+        out.write_all(b"\n").map_err(io)?;
     }
     Ok(())
 }

@@ -17,7 +17,7 @@
 //! (`r_charts`). The reference ignores R's exit status, so a chart that fails (an empty summary)
 //! does not fail the run, and the port's run does not either.
 
-use htsjdk_bam::fasta::read_fasta_file;
+use picard_analysis::fasta_records::Reference;
 use picard_analysis::gc_bias_collector::{GcBiasCollector, Level, Options};
 use picard_analysis::metrics_cli::{
     check_coordinate_sorted, fail, open_input, thrown, Args, ReferenceWalker,
@@ -72,11 +72,10 @@ fn main() {
 
     let (header, records) = open_input(&input).into_parts();
     picard_analysis::metrics_cli::check_reference_dictionary(&input, &header, Some(&reference));
-    let contigs = read_fasta_file(&reference).unwrap_or_else(|e| fail(&format!("{e:?}")));
+    let contigs = Reference::open(&reference).unwrap_or_else(|e| fail(&format!("{e:?}")));
     check_coordinate_sorted(&input, &header, assume_sorted);
 
     // setup.
-    let bases: Vec<&[u8]> = contigs.iter().map(|c| c.bases.as_slice()).collect();
     let mut collector = GcBiasCollector::new(
         &Options {
             levels,
@@ -85,18 +84,20 @@ fn main() {
             ignore_duplicates,
         },
         &header,
-        &bases,
+        Some(&contigs),
     );
 
     let mut walker = ReferenceWalker::default();
+    let mut contigs = contigs.spots();
+    // As far off a read as its window starts, and that window's length.
+    let margin = window.max(0) as usize + 1;
     let mut count = 0i64;
     for record in records {
         let record = &record;
-        let mut reference_bases: Option<&[u8]> = None;
         if record.reference_index != -1 {
             walker.get(record.reference_index);
-            reference_bases = Some(&contigs[record.reference_index as usize].bases);
         }
+        let reference_bases = contigs.under(record, margin);
         if let Err(e) = collector.accept(&header, record, reference_bases) {
             thrown(&e);
         }

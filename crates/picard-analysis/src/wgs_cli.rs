@@ -12,7 +12,6 @@
 
 use std::io::Read;
 
-use htsjdk_bam::fasta::read_fasta_file;
 use htsjdk_bam::interval::IntervalList;
 use htsjdk_metrics::file::{MetricBean, MetricsFile, Value};
 use htsjdk_metrics::format::format_double;
@@ -304,7 +303,8 @@ pub fn main_for(tool: Tool) {
         locus_accumulation_cap = coverage_cap;
     }
 
-    let contigs = read_fasta_file(&reference).unwrap_or_else(|e| fail(&format!("{e:?}")));
+    let contigs = crate::fasta_records::Reference::open(&reference)
+        .unwrap_or_else(|e| fail(&format!("{e:?}")));
 
     // AbstractLocusIterator's constructor: an unsorted header is a warning, any order but
     // coordinate a refusal.
@@ -362,11 +362,11 @@ pub fn main_for(tool: Tool) {
 
     // SequenceDictionaryUtils.assertSequenceDictionariesEqual(input, reference).
     if !header.sequences.is_empty() {
-        let same = contigs.len() == header.sequences.len()
-            && contigs
-                .iter()
-                .zip(&header.sequences)
-                .all(|(c, s)| c.name == s.name && c.bases.len() as i32 == s.length);
+        let same =
+            contigs.names().len() == header.sequences.len()
+                && header.sequences.iter().enumerate().all(|(i, s)| {
+                    contigs.names()[i] == s.name && contigs.length(i) as i32 == s.length
+                });
         if !same {
             thrown(&format!(
                 "picard.PicardException: Sequence dictionary for ({}) does not match sequence \
@@ -380,7 +380,6 @@ pub fn main_for(tool: Tool) {
         thrown("java.lang.IllegalArgumentException: Coverage cap must be positive.");
     }
 
-    let references: Vec<Vec<u8>> = contigs.into_iter().map(|c| c.bases).collect();
     let options = WalkOptions {
         minimum_mapping_quality,
         minimum_base_quality,
@@ -409,8 +408,7 @@ pub fn main_for(tool: Tool) {
         Some(query) => Box::new(query),
         None => Box::new(records),
     };
-    let result =
-        walk(records, &references, &lengths, source, &options).unwrap_or_else(|e| thrown(&e));
+    let result = walk(records, &contigs, &lengths, source, &options).unwrap_or_else(|e| thrown(&e));
 
     let class_name = tool.class_name();
     let mut columns: Vec<&'static str> = Vec::new();

@@ -28,24 +28,10 @@
 //! that path either refuses or names every contig exactly as this does. `ALT_NAMES` and the alias
 //! handling are a separate surface.
 
-use crate::fasta_records::records;
+use crate::fasta_records::{each_line, Line};
 use htsjdk_bam::fasta::FastaError;
 use md5::{Digest, Md5};
 use std::io::Read;
-
-/// `SequenceUtil.calculateMD5`: the MD5 of the bases uppercased, rendered as lower-case hex.
-fn calculate_md5(bases: &[u8]) -> String {
-    let mut digest = Md5::new();
-    // Uppercase byte by byte, as htsjdk does, so a soft-masked (lower-case) reference hashes the same
-    // as its upper-case form.
-    let upper: Vec<u8> = bases.iter().map(u8::to_ascii_uppercase).collect();
-    digest.update(&upper);
-    let mut hex = String::with_capacity(32);
-    for b in digest.finalize() {
-        hex.push_str(&format!("{b:02x}"));
-    }
-    hex
-}
 
 /// `CreateSequenceDictionary.makeSequenceDictionary` for a FASTA input. `fasta` is the reference
 /// bytes; `reference_uri` is the `UR` value (its `file:` URI).
@@ -75,28 +61,54 @@ pub fn create_sequence_dictionary_with(
 ) -> Result<String, FastaError> {
     let mut out = String::from("@HD\tVN:1.6\n");
     let keep = options.num_sequences.unwrap_or(usize::MAX);
-    // Every contig is read, as the whole-file parse did, so a bad one past the limit still refuses.
-    for (i, contig) in records(fasta, true).enumerate() {
-        let contig = contig?;
-        if i >= keep {
-            continue;
+    // `SamSequenceRecordsIterator.makeSequenceRecord`'s order: M5, then AS when given, then UR,
+    // then SP when given. The attributes keep insertion order, so this is the file's.
+    let mut rest = String::new();
+    if let Some(assembly) = &options.genome_assembly {
+        rest.push_str(&format!("\tAS:{assembly}"));
+    }
+    rest.push_str(&format!("\tUR:{reference_uri}"));
+    if let Some(species) = &options.species {
+        rest.push_str(&format!("\tSP:{species}"));
+    }
+    // `SequenceUtil.calculateMD5` as the contig goes by: the MD5 of the bases uppercased, so a
+    // soft-masked (lower-case) reference hashes the same as its upper-case form.
+    let end = |out: &mut String, digest: &mut Md5, length: usize| {
+        out.push_str(&format!("\tLN:{length}\tM5:"));
+        for byte in digest.finalize_reset() {
+            out.push_str(&format!("{byte:02x}"));
         }
-        // `SamSequenceRecordsIterator.makeSequenceRecord`'s order: M5, then AS when given, then
-        // UR, then SP when given. The attributes keep insertion order, so this is the file's.
-        out.push_str(&format!(
-            "@SQ\tSN:{}\tLN:{}\tM5:{}",
-            contig.name,
-            contig.bases.len(),
-            calculate_md5(&contig.bases),
-        ));
-        if let Some(assembly) = &options.genome_assembly {
-            out.push_str(&format!("\tAS:{assembly}"));
-        }
-        out.push_str(&format!("\tUR:{reference_uri}"));
-        if let Some(species) = &options.species {
-            out.push_str(&format!("\tSP:{species}"));
-        }
+        out.push_str(&rest);
         out.push('\n');
+    };
+    let (mut digest, mut upper) = (Md5::new(), Vec::new());
+    let (mut contigs, mut length) = (0, 0);
+    // Every contig is read, as the whole-file parse did, so a bad one past the limit still refuses.
+    each_line(fasta, true, |line| {
+        match line {
+            Line::Name(name) => {
+                if (1..=keep).contains(&contigs) {
+                    end(&mut out, &mut digest, length);
+                }
+                contigs += 1;
+                length = 0;
+                if contigs <= keep {
+                    out.push_str(&format!("@SQ\tSN:{name}"));
+                }
+            }
+            Line::Bases(bases, _) if contigs <= keep => {
+                length += bases.len();
+                upper.clear();
+                upper.extend_from_slice(bases);
+                upper.make_ascii_uppercase();
+                digest.update(&upper);
+            }
+            Line::Bases(..) => {}
+        }
+        Ok::<_, FastaError>(())
+    })?;
+    if (1..=keep).contains(&contigs) {
+        end(&mut out, &mut digest, length);
     }
     Ok(out)
 }
@@ -138,6 +150,8 @@ mod tests {
 
     #[test]
     fn the_md5_uppercases_so_soft_masking_does_not_change_it() {
-        assert_eq!(calculate_md5(b"acgt"), calculate_md5(b"ACGT"));
+        let dict = |fasta: &[u8]| create_sequence_dictionary(fasta, "u").unwrap();
+        assert_eq!(dict(b">c\nacgt\n"), dict(b">c\nACGT\n"));
+        assert_ne!(dict(b">c\nacgt\n"), dict(b">c\nACGA\n"));
     }
 }

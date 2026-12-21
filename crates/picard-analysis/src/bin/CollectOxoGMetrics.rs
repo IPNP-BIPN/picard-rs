@@ -16,9 +16,9 @@
 use std::collections::BTreeMap;
 
 use htsjdk_bam::alignment_block::alignment_blocks;
-use htsjdk_bam::fasta::read_fasta_file;
 use htsjdk_metrics::file::{MetricBean, MetricsFile, Value};
 use picard_analysis::collect_oxo_g_metrics::{finish, Counts, Metrics};
+use picard_analysis::fasta_records::{Reference, Spots};
 use picard_analysis::java_hash_map::JavaHashMap;
 use picard_analysis::metrics_cli::{
     fail, open_input, original_qualities, read_group, read_interval_list, refuse_validation,
@@ -208,7 +208,7 @@ fn main() {
     let context_size = context_size.max(0) as usize;
 
     // doWork.
-    let contigs = read_fasta_file(&reference).unwrap_or_else(|e| fail(&format!("{e:?}")));
+    let contigs = Reference::open(&reference).unwrap_or_else(|e| fail(&format!("{e:?}")));
     let input_file = open_input(&input);
     let streamed = input_file.streams();
     let (header, records) = input_file.into_parts();
@@ -308,6 +308,7 @@ fn main() {
     let count = |calculators: &mut Vec<(String, Vec<Calculator>)>,
                  (sequence, position): (i32, i32),
                  pile: &[Base],
+                 reference: &mut Spots,
                  context: &mut Vec<u8>,
                  counts: &mut Vec<[i64; 4]>|
      -> bool {
@@ -316,23 +317,23 @@ fn main() {
                 return false;
             }
         }
-        let contig = &contigs[sequence as usize];
         if let Some(db) = &db_snp {
-            if db.is_db_snp_site(&contig.name, position) {
+            if db.is_db_snp_site(&contigs.names()[sequence as usize], position) {
                 return false;
             }
         }
-        let bases = &contig.bases;
-        let pos = position as usize;
-        if pos <= context_size || pos > bases.len() - context_size {
+        let (sequence, pos) = (sequence as usize, position as usize);
+        if pos <= context_size || pos > reference.length(sequence) - context_size {
             return false;
         }
         let index = pos - 1;
-        let base = bases[index].to_ascii_uppercase();
+        let window = reference
+            .get(sequence, index - context_size..index + context_size + 1)
+            .expect("bases of the contig");
+        let base = window[context_size].to_ascii_uppercase();
         if base != b'C' && base != b'G' {
             return false;
         }
-        let window = &bases[index - context_size..=index + context_size];
         if base == b'C' {
             context.clear();
             context.extend(window.iter().map(|b| b.to_ascii_uppercase()));
@@ -432,6 +433,7 @@ fn main() {
         // The piles by (sequence, position / CHUNK), a chunk of loci per entry.
         let mut pileups: BTreeMap<(i32, i32), Chunk> = BTreeMap::new();
         let (mut context, mut counts) = (Vec::new(), Vec::new());
+        let mut reference = contigs.spots();
         // Counts the loci before `until`; whether STOP_AFTER was reached.
         let mut flush = |pileups: &mut BTreeMap<(i32, i32), Chunk>,
                          calculators: &mut Vec<(String, Vec<Calculator>)>,
@@ -452,7 +454,14 @@ fn main() {
                         continue;
                     }
                     let pile = std::mem::take(pile);
-                    if count(calculators, locus, &pile, &mut context, &mut counts) {
+                    if count(
+                        calculators,
+                        locus,
+                        &pile,
+                        &mut reference,
+                        &mut context,
+                        &mut counts,
+                    ) {
                         *sites += 1;
                         if *sites >= stop_after {
                             return true;

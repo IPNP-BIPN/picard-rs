@@ -75,6 +75,7 @@
 use std::collections::BTreeMap;
 
 use crate::base_class::{bases_equal, BaseClasses};
+use crate::fasta_records::Stretch;
 use htsjdk_bam::alignment_block::alignment_blocks;
 use htsjdk_bam::cigar::Op;
 use htsjdk_bam::record::BamRecord;
@@ -530,7 +531,7 @@ impl IndividualCollector {
     pub fn accept(
         &mut self,
         rec: &BamRecord,
-        reference: Option<&[u8]>,
+        reference: Option<Stretch>,
         opts: &Options,
         adapters: &AdapterUtility,
     ) {
@@ -542,7 +543,7 @@ impl IndividualCollector {
         &mut self,
         rec: &BamRecord,
         tags: ReadTags,
-        reference: Option<&[u8]>,
+        reference: Option<Stretch>,
         opts: &Options,
         adapters: &AdapterUtility,
     ) {
@@ -650,7 +651,12 @@ impl IndividualCollector {
     }
 
     /// `collectQualityData`.
-    fn collect_quality_data(&mut self, rec: &BamRecord, reference: Option<&[u8]>, opts: &Options) {
+    fn collect_quality_data(
+        &mut self,
+        rec: &BamRecord,
+        reference: Option<Stretch>,
+        opts: &Options,
+    ) {
         let unmapped = rec.flags & READ_UNMAPPED != 0;
         let vendor_failed = rec.flags & VENDOR_FAILED != 0;
         let negative_strand = rec.flags & READ_REVERSE != 0;
@@ -675,7 +681,7 @@ impl IndividualCollector {
         }
 
         let qualities = &rec.base_qualities;
-        let ref_length = reference.map_or(i32::MAX as usize, |r| r.len());
+        let ref_length = reference.map_or(i32::MAX as usize, |r| r.length);
         let mut mismatch_count = 0i64;
         let mut hq_mismatch_count = 0i64;
         let classes = BaseClasses::get();
@@ -693,9 +699,10 @@ impl IndividualCollector {
                 && (!high_quality_mapping || read_end <= qualities.len())
             {
                 let bases = &read_bases[read_index..read_end];
+                let under = reference.map(|r| r.slice(ref_index..ref_index + in_reference));
                 let mut block_mismatches = 0i64;
                 for (i, &base) in bases.iter().enumerate() {
-                    let mismatch = reference.is_some_and(|r| !bases_equal(base, r[ref_index + i]));
+                    let mismatch = under.is_some_and(|under| !bases_equal(base, under[i]));
                     if mismatch {
                         block_mismatches += 1;
                     }
@@ -727,8 +734,9 @@ impl IndividualCollector {
                     break;
                 }
                 let read_base_index = read_index + i;
-                let mut mismatch = reference
-                    .is_some_and(|r| !classes.equal(read_bases[read_base_index], r[ref_index + i]));
+                let mut mismatch = reference.is_some_and(|r| {
+                    !classes.equal(read_bases[read_base_index], r.at(ref_index + i))
+                });
 
                 // Picard indexes the *reference* with the **read** index here. With a deletion
                 // in the CIGAR the two differ, so the bisulfite test compares a read base
@@ -736,11 +744,11 @@ impl IndividualCollector {
                 // IS_BISULFITE_SEQUENCED, which is not the default.
                 let bisulfite_match = reference.is_some_and(|r| {
                     opts.is_bisulfite_sequenced
-                        && read_base_index < r.len()
+                        && read_base_index < r.length
                         && bisulfite_bases_equal(
                             negative_strand,
                             read_bases[read_base_index],
-                            r[read_base_index],
+                            r.at(read_base_index),
                         )
                 });
 
@@ -954,7 +962,7 @@ impl GroupCollector {
     ///
     /// A paired record goes to **two** collectors: its own end and the PAIR aggregate. So
     /// `TOTAL_READS` summed over the categories double-counts every paired read, by design.
-    pub fn accept(&mut self, rec: &BamRecord, reference: Option<&[u8]>) {
+    pub fn accept(&mut self, rec: &BamRecord, reference: Option<Stretch>) {
         if rec.flags & SECONDARY != 0 || rec.flags & SUPPLEMENTARY != 0 {
             return;
         }
@@ -1156,7 +1164,7 @@ impl LevelCollectors {
 
     /// Hands the record, and its own contig's bases when the reference was read, to every unit
     /// it belongs to.
-    pub fn accept(&mut self, rec: &BamRecord, bases: Option<&[u8]>) {
+    pub fn accept(&mut self, rec: &BamRecord, bases: Option<Stretch>) {
         let group = read_group_of(rec);
         let sample = group.as_ref().and_then(|id| self.sample_of.get(id));
         let library = group.as_ref().and_then(|id| self.library_of.get(id));
@@ -1281,21 +1289,21 @@ mod tests {
 
         // Reference position 4 aligns to read index 3 (block offset 3); reference position 19
         // aligns to read index 13 (also block offset 3).
-        let mut reference = vec![b'A'; 100];
+        let mut reference = [b'A'; 100];
         reference[3] = b'C';
         reference[18] = b'C';
         let mut c = IndividualCollector::new(Category::Unpaired);
-        c.accept(&read, Some(&reference), &opts, &adapters);
+        c.accept(&read, Some((&reference[..]).into()), &opts, &adapters);
         c.finish(&opts).unwrap();
         assert_eq!(c.metrics.bad_cycles, 1, "two mismatches, one bad cycle");
         assert_eq!(c.metrics.pf_hq_median_mismatches, 2.0, "both were counted");
 
         // Reference position 21 aligns to read index 15, block offset 5: no collision.
-        let mut reference = vec![b'A'; 100];
+        let mut reference = [b'A'; 100];
         reference[3] = b'C';
         reference[20] = b'C';
         let mut c = IndividualCollector::new(Category::Unpaired);
-        c.accept(&read, Some(&reference), &opts, &adapters);
+        c.accept(&read, Some((&reference[..]).into()), &opts, &adapters);
         c.finish(&opts).unwrap();
         assert_eq!(c.metrics.bad_cycles, 2);
         assert_eq!(c.metrics.pf_hq_median_mismatches, 2.0);
@@ -1397,11 +1405,14 @@ mod tests {
     #[test]
     fn a_supplementary_record_reaches_neither_counter_through_the_group_collector() {
         let mut g = GroupCollector::new(Options::default());
-        let reference = vec![b'A'; 100];
-        g.accept(&rec(&[(10, Op::M)], &[b'A'; 10], 0), Some(&reference));
+        let reference = [b'A'; 100];
+        g.accept(
+            &rec(&[(10, Op::M)], &[b'A'; 10], 0),
+            Some((&reference[..]).into()),
+        );
         g.accept(
             &rec(&[(10, Op::M)], &[b'A'; 10], SUPPLEMENTARY),
-            Some(&reference),
+            Some((&reference[..]).into()),
         );
         assert_eq!(g.unpaired.metrics.total_reads, 1);
         assert_eq!(g.unpaired.metrics.pf_aligned_bases, 10, "not 20");
@@ -1414,10 +1425,10 @@ mod tests {
         let opts = Options::default();
         let adapters = AdapterUtility::with_defaults();
         let mut c = IndividualCollector::new(Category::Unpaired);
-        let reference = vec![b'A'; 100];
+        let reference = [b'A'; 100];
         c.accept(
             &rec(&[(10, Op::M)], &[b'A'; 10], SUPPLEMENTARY),
-            Some(&reference),
+            Some((&reference[..]).into()),
             &opts,
             &adapters,
         );

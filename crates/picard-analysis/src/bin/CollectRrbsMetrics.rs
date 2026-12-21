@@ -21,12 +21,12 @@
 use std::collections::BTreeMap;
 
 use htsjdk_bam::alignment_block::alignment_blocks;
-use htsjdk_bam::fasta::read_fasta_file;
 use htsjdk_bam::header::ReadGroup;
 use htsjdk_bam::sequence::{
     bases_equal, bisulfite_bases_equal, complement, count_mismatches, is_bisulfite_converted,
 };
 use htsjdk_metrics::file::{MetricBean, MetricsFile, Value};
+use picard_analysis::fasta_records::{Reference, Stretch};
 use picard_analysis::java_hash_map::JavaHashMap;
 use picard_analysis::metrics_cli::{
     absolute, fail, open_input, read_group, refuse_validation, thrown, Args, ReferenceWalker,
@@ -223,7 +223,7 @@ fn accept(
     unit: &mut Unit,
     record: &htsjdk_bam::record::BamRecord,
     sequence: &str,
-    reference: &[u8],
+    reference: Stretch,
     t: &Thresholds,
 ) {
     unit.mapped += 1;
@@ -238,8 +238,8 @@ fn accept(
     if i64::from(count_mismatches(
         &record.read_bases,
         &blocks,
-        reference,
-        0,
+        reference.bases,
+        reference.start as i32,
         negative,
         true,
     )) > bound
@@ -253,7 +253,9 @@ fn accept(
         let block_length = block.length as usize;
         let ref_start = (block.reference_start - 1) as usize;
         let read_start = (block.read_start - 1) as usize;
-        let mut ref_fragment = reference[ref_start..ref_start + block_length].to_vec();
+        let mut ref_fragment = reference
+            .slice(ref_start..ref_start + block_length)
+            .to_vec();
         let mut read_fragment = record.read_bases[read_start..read_start + block_length].to_vec();
         let mut quality_fragment = read_qualities[read_start..read_start + block_length].to_vec();
         if negative {
@@ -376,7 +378,7 @@ fn main() {
             absolute(&input)
         ));
     }
-    let contigs = read_fasta_file(&reference).unwrap_or_else(|e| fail(&format!("{e:?}")));
+    let contigs = Reference::open(&reference).unwrap_or_else(|e| fail(&format!("{e:?}")));
 
     // MultiLevelCollector.setup: units keyed per level, in header order.
     let key_of = |level: Level, group: &ReadGroup| -> Option<String> {
@@ -437,6 +439,7 @@ fn main() {
     }
 
     let mut walker = ReferenceWalker::default();
+    let mut bases_of = contigs.spots();
     for record in records {
         let record = &record;
         if record.flags & UNMAPPED != 0 {
@@ -451,7 +454,9 @@ fn main() {
             continue;
         }
         walker.get(record.reference_index);
-        let bases = &contigs[record.reference_index as usize].bases;
+        let bases = bases_of
+            .under(record, 0)
+            .expect("a contig of the reference");
         let group = read_group(&header, record);
         for (level, units) in distributors.iter_mut() {
             let index = if *level == Level::AllReads {

@@ -25,10 +25,10 @@
 //! A record untouched by the lift keeps its genotype block as the file had it, when the file's
 //! samples were already sorted: htsjdk's lazy genotypes, which nothing here decodes.
 
-use std::collections::HashMap;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
-use htsjdk_bam::fasta::read_fasta_file;
 use htsjdk_bam::interval::Interval;
 use htsjdk_bam::liftover::LiftOver;
 use htsjdk_vcf::allele::Allele;
@@ -37,6 +37,7 @@ use htsjdk_vcf::encoder::{MissingFields, VcfEncoder};
 use htsjdk_vcf::header::{Cardinality, HeaderLine, LineType, VcfHeader};
 use htsjdk_vcf::header_parse::VcfVersion;
 use htsjdk_vcf::variant::{Genotype, Value, VariantContext};
+use picard_analysis::fasta_records::{Reference, Spots};
 use picard_analysis::liftover_vcf::LineSpool;
 use picard_analysis::metrics_cli::{absolute, Args};
 use picard_analysis::sort_sam::DEFAULT_MAX_RECORDS_IN_RAM;
@@ -163,7 +164,7 @@ fn is_indel_for_liftover(vc: &VariantContext) -> bool {
 }
 
 /// `referenceAlleleDiffersFromReferenceForIndel`.
-fn reference_differs(alleles: &[Allele], reference: &[u8], start: i64, end: i64) -> bool {
+fn reference_differs(alleles: &[Allele], reference: &Bases, start: i64, end: i64) -> bool {
     let ref_string = slice(reference, start, end);
     let ref_allele = alleles
         .iter()
@@ -175,10 +176,25 @@ fn reference_differs(alleles: &[Allele], reference: &[u8], start: i64, end: i64)
 }
 
 /// `StringUtil.bytesToString(bases, start - 1, end - start + 1)`.
-fn slice(reference: &[u8], start: i64, end: i64) -> String {
+fn slice(reference: &Bases, start: i64, end: i64) -> String {
     let from = (start - 1).max(0) as usize;
-    let to = (end.max(start - 1) as usize).min(reference.len());
-    String::from_utf8_lossy(&reference[from.min(to)..to]).into_owned()
+    let to = (end.max(start - 1) as usize).min(reference.length);
+    String::from_utf8_lossy(&reference.get(from.min(to), to)).into_owned()
+}
+
+/// The contig a record is lifted to.
+struct Bases<'a> {
+    spots: &'a RefCell<Spots<'a>>,
+    contig: usize,
+    length: usize,
+}
+
+impl Bases<'_> {
+    fn get(&self, from: usize, to: usize) -> Vec<u8> {
+        let mut spots = self.spots.borrow_mut();
+        let bases = spots.get(self.contig, from..to);
+        bases.expect("bases of the contig").to_vec()
+    }
 }
 
 /// `leftAlignVariant`: returns the new start, stop and alleles.
@@ -186,7 +202,7 @@ fn left_align(
     start: i64,
     end: i64,
     alleles: &[Allele],
-    reference: &[u8],
+    reference: &Bases,
 ) -> (i64, i64, Vec<Allele>) {
     // The map is keyed by allele; the order it is walked in changes nothing, every step being
     // applied to every allele.
@@ -195,6 +211,7 @@ fn left_align(
         .filter(|a| !is_span_del(a) && !a.is_symbolic())
         .map(|a| (a.clone(), a.base_string().into_bytes()))
         .collect();
+    let base_at = |index: i64| reference.get(index as usize, index as usize + 1)[0];
     let mut the_start = start;
     let mut the_end = end;
     loop {
@@ -210,11 +227,11 @@ fn left_align(
         }
         if bases.iter().any(|(_, b)| b.is_empty()) {
             let (extra, left) = if the_start > 1 {
-                let base = reference[(the_start - 2) as usize];
+                let base = base_at(the_start - 2);
                 the_start -= 1;
                 (base, true)
             } else {
-                let base = reference[the_end as usize];
+                let base = base_at(the_end);
                 the_end += 1;
                 (base, false)
             };
@@ -300,7 +317,7 @@ fn fix_genotypes(
 fn lift_variant(
     source: &VariantContext,
     target: &Interval,
-    reference: &[u8],
+    reference: &Bases,
     write_original_position: bool,
     write_original_alleles: bool,
 ) -> Option<(VariantContext, bool)> {
@@ -659,12 +676,15 @@ fn main() {
             std::process::exit(1);
         }
     };
-    let contigs = read_fasta_file(&reference).unwrap_or_else(|e| refuse(&format!("{e:?}")));
-    // The first contig of each name the dictionary has, moved rather than copied.
-    let mut ref_seqs: HashMap<String, Vec<u8>> = HashMap::new();
-    for contig in contigs {
-        if dictionary.iter().any(|s| s.name == contig.name) {
-            ref_seqs.entry(contig.name).or_insert(contig.bases);
+    let contigs = Reference::open(&reference).unwrap_or_else(|e| refuse(&format!("{e:?}")));
+    // The first contig of each name the dictionary has. A record asks for the few bases about it,
+    // on whichever contig its chain leads to.
+    let spots = RefCell::new(contigs.spots());
+    let in_dictionary: HashSet<&str> = dictionary.iter().map(|s| &s.name[..]).collect();
+    let mut ref_seqs: HashMap<&str, usize> = HashMap::new();
+    for (i, name) in contigs.names().iter().enumerate() {
+        if in_dictionary.contains(&name[..]) {
+            ref_seqs.entry(name).or_insert(i);
         }
     }
 
@@ -852,7 +872,7 @@ fn main() {
             );
             continue;
         }
-        let Some(reference_bases) = ref_seqs.get(&target.contig) else {
+        let Some(&contig) = ref_seqs.get(&target.contig[..]) else {
             add_rejected(reject_record(record, FILTER_NO_TARGET), &mut line);
             if !warn_on_missing_contig {
                 read_failure_first();
@@ -867,10 +887,15 @@ fn main() {
             }
             continue;
         };
+        let reference_bases = Bases {
+            spots: &spots,
+            contig,
+            length: contigs.length(contig),
+        };
         let Some((vc, touched)) = lift_variant(
             ctx,
             &target,
-            reference_bases,
+            &reference_bases,
             write_original_position,
             write_original_alleles,
         ) else {
@@ -882,7 +907,7 @@ fn main() {
         };
 
         // tryToAddVariant.
-        let ref_string = slice(reference_bases, vc.start, vc.stop);
+        let ref_string = slice(&reference_bases, vc.start, vc.stop);
         if !ref_string.eq_ignore_ascii_case(&vc.reference().base_string()) {
             if is_biallelic(&vc)
                 && is_snp(&vc)

@@ -11,9 +11,11 @@
 //! `DUPE`. The heading rows are written padded to the width of the first one, which is why
 //! `[Heading]` comes out as `[Heading],`.
 
+use htsjdk_bam::fasta::FastaError;
 use picard_analysis::create_extended_illumina_manifest::{
     process_snp, render_row, Flag, Record, Statistics, Strand, VERSION,
 };
+use picard_analysis::fasta_records::Reference;
 use picard_analysis::infinium::{check_utf8, text_lines, Egt, Reader};
 use picard_analysis::metrics_cli::normalized_absolute;
 use picard_analysis::metrics_cli::{refuse_validation, thrown, Args};
@@ -134,12 +136,11 @@ fn main() {
         refuse_validation(TOOL, &errors);
     }
 
-    let fasta = std::fs::read(&reference).unwrap_or_else(|e| thrown(&format!("{e}")));
-    let sequences: Vec<(String, Vec<u8>)> = htsjdk_bam::fasta::read_fasta(&fasta[..])
-        .unwrap_or_else(|e| thrown(&format!("{e:?}")))
-        .into_iter()
-        .map(|s| (s.name, s.bases))
-        .collect();
+    let fasta = Reference::open(&reference).unwrap_or_else(|e| match e {
+        FastaError::Io(e) => thrown(&format!("{e}")),
+        e => thrown(&format!("{e:?}")),
+    });
+    let mut sequences = fasta.spots();
 
     // `IlluminaManifest`: the heading rows up to "Loci Count", then the assay rows, read twice: to
     // find the duplicates and the dbSNP loci, then to write each row.
@@ -168,20 +169,19 @@ fn main() {
         .map(str::to_string)
         .collect();
     drop(assay_lines);
-    let reference_base = |record: &Record| -> String {
-        let bases = sequences
-            .iter()
-            .find(|(n, _)| *n == record.chr)
-            .map(|(_, b)| b)
+    let mut reference_base = |record: &Record| -> String {
+        let contig = sequences
+            .place_of(&record.chr)
             .unwrap_or_else(|| thrown("java.lang.NullPointerException"));
-        bases
-            .get((record.map_info - 1).max(0) as usize)
-            .map(|b| (b.to_ascii_uppercase() as char).to_string())
+        let at = (record.map_info - 1).max(0) as usize;
+        sequences
+            .get(contig, at..at + 1)
+            .map(|b| (b[0].to_ascii_uppercase() as char).to_string())
             .unwrap_or_else(|| {
                 thrown(&format!(
                     "htsjdk.samtools.SAMException: Malformed query; start point {} lies after end point {}",
                     record.map_info,
-                    bases.len()
+                    fasta.length(contig)
                 ))
             })
     };
