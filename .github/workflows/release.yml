@@ -88,7 +88,7 @@ jobs:
           CFLAGS_aarch64_unknown_linux_gnu: -DLIBDEFLATE_ASSEMBLER_DOES_NOT_SUPPORT_SHA3
         run: |
           python3 -m venv /tmp/zigbuild
-          /tmp/zigbuild/bin/pip install -q ziglang==0.13.0 cargo-zigbuild==0.19.8
+          /tmp/zigbuild/bin/pip install -q ziglang==0.13.0 cargo-zigbuild==0.24.1
           export PATH=/tmp/zigbuild/bin:$PATH
           cargo zigbuild --profile dist --locked --target ${{ matrix.target }}.2.17
       - name: Build every tool (macOS)
