@@ -1239,7 +1239,33 @@ enum Failure {
     Parse(String),
 }
 
+/// Each line of a text file, inflated when it is gzip whatever its name, without its terminator.
+pub fn each_line(path: &str, mut on: impl FnMut(&str)) -> std::io::Result<()> {
+    let mut lines = Lines::open(path)?;
+    let mut line = Vec::new();
+    while lines.read(&mut line).map_err(std::io::Error::other)? {
+        on(without_terminator(&String::from_utf8_lossy(&line)));
+        line.clear();
+    }
+    Ok(())
+}
+
 impl Lines {
+    fn open(path: &str) -> std::io::Result<Lines> {
+        use std::io::BufRead;
+
+        let mut reader = std::io::BufReader::with_capacity(BUFFER_SIZE, std::fs::File::open(path)?);
+        Ok(if reader.fill_buf()?.starts_with(&[0x1f, 0x8b]) {
+            Lines::Bgzf {
+                reader: htsjdk_bgzf::BgzfReader::new(reader),
+                block: Vec::new(),
+                at: 0,
+            }
+        } else {
+            Lines::Plain(reader)
+        })
+    }
+
     /// The next line appended to `line`, or false at the end of the input.
     fn read(&mut self, line: &mut Vec<u8>) -> Result<bool, String> {
         use std::io::BufRead;
@@ -1856,8 +1882,6 @@ impl VcfReader {
     }
 
     fn open_with(path: &str, parsing: GenotypeParsing) -> Result<VcfReader, String> {
-        use std::io::BufRead;
-
         if is_bcf(path) {
             let LazyVcf { mut file, records } = read_bcf_path(path)?;
             file.records = Vec::new();
@@ -1868,25 +1892,8 @@ impl VcfReader {
                 handed: Vec::new(),
             });
         }
-        let mut reader = std::io::BufReader::with_capacity(
-            BUFFER_SIZE,
-            std::fs::File::open(path).map_err(|e| format!("java.io.IOException: {e}"))?,
-        );
-        let gzip = reader
-            .fill_buf()
-            .map_err(|e| format!("java.io.IOException: {e}"))?
-            .starts_with(&[0x1f, 0x8b]);
-        let lines = if gzip {
-            Lines::Bgzf {
-                reader: htsjdk_bgzf::BgzfReader::new(reader),
-                block: Vec::new(),
-                at: 0,
-            }
-        } else {
-            Lines::Plain(reader)
-        };
         let mut source = TextSource {
-            lines,
+            lines: Lines::open(path).map_err(|e| format!("java.io.IOException: {e}"))?,
             offset: 0,
             line_number: 0,
             samples: std::sync::Arc::from(Vec::new()),

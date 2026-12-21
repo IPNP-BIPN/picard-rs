@@ -388,48 +388,99 @@ impl IntervalMask {
     }
 }
 
+/// Positions by contig, as spans in order and apart from each other.
+#[derive(Default)]
+struct Spans(HashMap<String, Vec<(i32, i32)>>);
+
+impl Spans {
+    fn add(&mut self, contig: &str, start: i32, end: i32) {
+        match self.0.get_mut(contig) {
+            Some(spans) => match spans.last_mut() {
+                Some(last) if (last.0..=last.1).contains(&start) => last.1 = last.1.max(end),
+                _ => spans.push((start, end)),
+            },
+            None => {
+                self.0.insert(contig.to_string(), vec![(start, end)]);
+            }
+        }
+    }
+
+    /// Puts the spans in order, which [`Spans::overlaps`] needs once all are added.
+    fn sorted(mut self) -> Spans {
+        for spans in self.0.values_mut() {
+            spans.sort_unstable();
+            spans.dedup_by(|next, last| {
+                let within = next.0 <= last.1;
+                if within {
+                    last.1 = last.1.max(next.1);
+                }
+                within
+            });
+        }
+        self
+    }
+
+    fn overlaps(&self, contig: &str, start: i32, end: i32) -> bool {
+        self.0.get(contig).is_some_and(|spans| {
+            let next = spans.partition_point(|span| span.1 < start);
+            spans.get(next).is_some_and(|span| span.0 <= end)
+        })
+    }
+}
+
 /// `DbSnpBitSetUtil` with no variant types named, which marks every variant's whole span.
 pub struct DbSnpMask {
-    sites: HashMap<String, Vec<(i32, i32)>>,
+    sites: Spans,
 }
 
 impl DbSnpMask {
     /// Every record of the VCF, or with `intervals` only those overlapping one of them, which is
     /// what `ByIntervalListVariantContextIterator`'s per-interval queries return between them.
     pub fn load(path: &str, intervals: Option<&IntervalList>) -> Self {
-        let text = std::fs::read_to_string(path).unwrap_or_else(|e| fail(&format!("{e}")));
-        let mut sites: HashMap<String, Vec<(i32, i32)>> = HashMap::new();
-        for line in text.lines() {
-            if line.starts_with('#') || line.is_empty() {
-                continue;
+        let within = intervals.map(|list| {
+            let mut spans = Spans::default();
+            for iv in &list.intervals {
+                spans.add(&iv.contig, iv.start, iv.end);
             }
-            let f: Vec<&str> = line.split('\t').collect();
+            spans.sorted()
+        });
+        Self::of(path, |f, start, end| {
+            within
+                .as_ref()
+                .is_none_or(|within| within.overlaps(f[0], start, end))
+        })
+    }
+
+    /// Every record that no filter took out.
+    pub fn passing(path: &str) -> Self {
+        Self::of(path, |f, _, _| f.len() > 6 && matches!(f[6], "." | "PASS"))
+    }
+
+    /// The records whose fields and span `keep` takes.
+    fn of(path: &str, keep: impl Fn(&[&str], i32, i32) -> bool) -> Self {
+        let mut sites = Spans::default();
+        crate::vcf_io::each_line(path, |line| {
+            if line.starts_with('#') || line.is_empty() {
+                return;
+            }
+            let f: Vec<&str> = line.splitn(9, '\t').collect();
             if f.len() < 5 {
-                continue;
+                return;
             }
             let start: i32 = f[1].parse().unwrap_or(0);
             let end = start + f[3].len() as i32 - 1;
-            if let Some(list) = intervals {
-                let overlaps = list
-                    .intervals
-                    .iter()
-                    .any(|iv| iv.contig == f[0] && iv.start <= end && start <= iv.end);
-                if !overlaps {
-                    continue;
-                }
+            if keep(&f, start, end) {
+                sites.add(f[0], start, end);
             }
-            sites
-                .entry(f[0].to_string())
-                .or_default()
-                .push((start, end));
+        })
+        .unwrap_or_else(|e| fail(&e.to_string()));
+        DbSnpMask {
+            sites: sites.sorted(),
         }
-        DbSnpMask { sites }
     }
 
     pub fn is_db_snp_site(&self, contig: &str, position: i32) -> bool {
-        self.sites
-            .get(contig)
-            .is_some_and(|spans| spans.iter().any(|&(s, e)| s <= position && position <= e))
+        self.sites.overlaps(contig, position, position)
     }
 }
 
@@ -455,6 +506,23 @@ pub fn normalized_absolute(path: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spans_answer_as_a_scan_of_them_does() {
+        let spans = [(8, 9), (1, 3), (3, 4), (6, 6), (20, 25), (21, 22), (12, 11)];
+        let mut sites = Spans::default();
+        for (start, end) in spans {
+            sites.add("c", start, end);
+        }
+        let sites = sites.sorted();
+        for start in 0..30 {
+            for end in start..30 {
+                let any = spans.iter().any(|&(s, e)| s <= end && start <= e);
+                assert_eq!(sites.overlaps("c", start, end), any, "{start}-{end}");
+            }
+        }
+        assert!(!sites.overlaps("d", 1, 9));
+    }
 
     #[test]
     fn the_reference_dictionary_is_found_as_htsjdk_finds_it() {

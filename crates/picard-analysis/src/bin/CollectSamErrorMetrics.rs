@@ -20,15 +20,16 @@
 //! of the library walk a file of several contigs without knowing.
 
 use htsjdk_bam::cigar::Op;
-use htsjdk_bam::fasta::read_fasta_file;
 use htsjdk_bam::tag::{Tag, TagValue};
 use htsjdk_metrics::file::{MetricBean, MetricsFile, Value};
 use picard_analysis::collect_sam_error_metrics::{
     aggregation_suffix, suffixes, Attribute, Calculator, Joint, Locus, Options, PileupBuilder,
     Read, Stratifier, Table, DEFAULT_ERROR_METRICS,
 };
+use picard_analysis::fasta_records::Reference;
 use picard_analysis::metrics_cli::{
-    fail, open_input, read_interval_list, refuse_validation, sort_order, thrown, Args, IntervalMask,
+    fail, open_input, read_interval_list, refuse_validation, sort_order, thrown, Args, DbSnpMask,
+    IntervalMask,
 };
 
 const TOOL: &str = "CollectSamErrorMetrics";
@@ -310,7 +311,7 @@ fn main() {
     let opened = open_input(&input);
     let streamed = opened.streams();
     let (header, records) = opened.into_parts();
-    let contigs = read_fasta_file(&reference).unwrap_or_else(|e| fail(&format!("{e:?}")));
+    let contigs = Reference::open(&reference).unwrap_or_else(|e| fail(&format!("{e:?}")));
     if let Some(path) = &vcf {
         if !has_index(path) {
             if interval_iterator {
@@ -338,38 +339,20 @@ fn main() {
         masks.push(IntervalMask::new(&read_interval_list(&path)));
     }
 
-    // One coordinate for every contig: `offsets[i] + position`, a position between contigs so a
-    // position of zero never lands on the last base of the one before.
-    let mut offsets: Vec<i32> = Vec::new();
-    let mut joined: Vec<u8> = Vec::with_capacity(contigs.iter().map(|c| c.bases.len() + 1).sum());
-    // Each contig's bases are let go once copied: only the names are read after.
-    let contigs: Vec<String> = contigs
-        .into_iter()
-        .map(|contig| {
-            offsets.push(joined.len() as i32);
-            joined.extend_from_slice(&contig.bases);
-            joined.push(b'N');
-            contig.name
-        })
-        .collect();
-    let contig_of = |position: i32| -> (i32, i32) {
-        let index = offsets.partition_point(|&offset| offset < position) - 1;
-        (index as i32, position - offsets[index])
-    };
-
     let to_read = |record: &htsjdk_bam::record::BamRecord| -> Read {
         let group = match record.tags.find(Tag::new(b"RG")).as_deref() {
             Some(TagValue::Str(id)) => id.to_string(),
             _ => String::new(),
         };
-        let mate_start = if record.mate_reference_index >= 0 {
-            offsets[record.mate_reference_index as usize] + record.mate_alignment_start
+        // Asked of reads on this read's contig alone.
+        let mate_start = if record.mate_reference_index == record.reference_index {
+            record.mate_alignment_start
         } else {
             0
         };
         Read {
             name: record.read_name.clone(),
-            start: offsets[record.reference_index as usize] + record.alignment_start,
+            start: record.alignment_start,
             bases: record.read_bases.clone(),
             qualities: record.base_qualities.clone(),
             flags: record.flags,
@@ -401,36 +384,14 @@ fn main() {
     };
 
     // The sites the VCF takes out: every unfiltered record's whole span.
-    let mut known_sites: Vec<i32> = Vec::new();
-    if let Some(path) = &vcf {
-        let text = std::fs::read_to_string(path).unwrap_or_else(|e| fail(&format!("{e}")));
-        for line in text
-            .lines()
-            .filter(|l| !l.starts_with('#') && !l.is_empty())
-        {
-            let f: Vec<&str> = line.split('\t').collect();
-            if f.len() < 7 || !(f[6] == "." || f[6] == "PASS") {
-                continue;
-            }
-            let Some(index) = contigs.iter().position(|name| name == f[0]) else {
-                continue;
-            };
-            let start: i32 = f[1].parse().unwrap_or(0);
-            for position in start..start + f[3].len() as i32 {
-                known_sites.push(offsets[index] + position);
-            }
-        }
-    }
-
-    // Looked up once per locus.
-    known_sites.sort_unstable();
-    known_sites.dedup();
+    let known_sites = vcf.as_deref().map(DbSnpMask::passing);
     let options = Options {
         min_mapping_q: min_mapping_q.clamp(0, 255) as u8,
         min_base_q: min_base_q.clamp(0, 255) as u8,
         prior_q: prior_q as i32,
         max_loci: max_loci as u64,
-        known_sites,
+        // Asked here, contig by contig, before the loci reach the library.
+        known_sites: Vec::new(),
         probability,
         long_homopolymer: long_homopolymer as i32,
         location_bin_size: location_bin_size as i32,
@@ -439,8 +400,9 @@ fn main() {
     // complete once a read starts past it, so only the loci a read can still reach are held, and
     // only the reads those loci can still show. Every aggregator takes each batch, on every core,
     // and keeps its table across them; the masks, the draw from Random(42), the known sites and
-    // MAX_LOCI take the loci in order, as before. A file whose reads are not in order is piled up
-    // whole, as it always was: a walk that meets one after it has handed on a batch starts again.
+    // MAX_LOCI take the loci in order, as before. A batch is of one contig, whose bases alone are
+    // held. A file whose reads are not in order is piled up whole, as it always was: a walk that
+    // meets one after it has handed on a batch starts again.
     // INTERVAL_ITERATOR without a VCF, which throws at the first counted locus, is piled up whole
     // too, so it throws once the whole file is read, as it did.
     //
@@ -469,13 +431,16 @@ fn main() {
         let mut interval_draw = picard_analysis::theoretical_sensitivity::JavaRandom::new(42);
         let (mut walked, mut done) = (0usize, false);
         let mut first: Option<Place> = None;
+        let mut bases = contigs.spots();
         let mut walk = |loci: Vec<Locus>, reads: &[Read], first_read: usize| {
-            if done || first.is_some() {
+            if done || first.is_some() || loci.is_empty() {
                 return;
             }
+            let index = reads[0].reference_index;
+            let contig = &contigs.names()[index as usize];
             let mut batch = Vec::with_capacity(loci.len());
             for mut locus in loci {
-                let (index, position) = contig_of(locus.position);
+                let position = locus.position;
                 if !masks.iter().all(|mask| mask.get(index, position)) {
                     continue;
                 }
@@ -491,7 +456,9 @@ fn main() {
                 }
                 // `processed_loci`: the draw, then the known sites, then the cap.
                 if draw.next_double() > options.probability
-                    || options.known_sites.binary_search(&locus.position).is_ok()
+                    || known_sites
+                        .as_ref()
+                        .is_some_and(|sites| sites.is_db_snp_site(contig, position))
                 {
                     continue;
                 }
@@ -504,6 +471,19 @@ fn main() {
                     break;
                 }
             }
+            let (Some(from), Some(to)) = (batch.first(), batch.last()) else {
+                return;
+            };
+            // A locus off the contig, which only a read running off it shows, has no base.
+            let length = bases.length(index as usize);
+            let start = (from.position.max(1) - 1) as usize;
+            let bases = bases
+                .get(
+                    index as usize,
+                    start.min(length)..(to.position.max(0) as usize).min(length),
+                )
+                .unwrap_or_default();
+            let start = start as i32 + 1;
             use rayon::prelude::*;
             let results: Vec<_> = pool.install(|| {
                 if overlapping {
@@ -513,7 +493,9 @@ fn main() {
                 }
                 joints
                     .par_iter_mut()
-                    .map(|joint| joint.add(reads, &joined, 1, &batch, walked, first_read, &options))
+                    .map(|joint| {
+                        joint.add(reads, bases, start, &batch, walked, first_read, &options)
+                    })
                     .collect()
             });
             for (aggregator, result) in results.into_iter().enumerate() {
@@ -532,8 +514,26 @@ fn main() {
         let mut reads: std::collections::VecDeque<Read> = std::collections::VecDeque::new();
         let mut first_read = 0usize;
         let (mut in_order, mut handed_on, mut previous) = (stream, false, None);
-        for record in records.filter(|record| record.reference_index >= 0) {
-            let read = to_read(&record);
+        let mut contig = -1;
+        let placed = records.filter(|record| record.reference_index >= 0);
+        let mut placed: Box<dyn Iterator<Item = Read>> = Box::new(placed.map(|r| to_read(&r)));
+        if !stream {
+            let mut all: Vec<Read> = placed.collect();
+            all.sort_by_key(|read| read.reference_index);
+            placed = Box::new(all.into_iter());
+        }
+        for read in placed {
+            if read.reference_index != contig {
+                if read.reference_index < contig {
+                    return None;
+                }
+                let done = std::mem::replace(&mut builder, PileupBuilder::new(&options));
+                walk(done.finish(), reads.make_contiguous(), first_read);
+                first_read += reads.len();
+                reads.clear();
+                contig = read.reference_index;
+                (in_order, handed_on, previous) = (stream, false, None);
+            }
             if previous.is_some_and(|start| start > read.start) && !read.is_unmapped() {
                 if handed_on {
                     return None;
