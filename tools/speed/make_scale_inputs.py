@@ -161,6 +161,35 @@ if not (D / "md.bam").exists():
     picard("MarkDuplicates I=/derived/bench.bam O=/derived/md.tmp.bam M=/derived/md.metrics")
     os.rename(D / "md.tmp.bam", D / "md.bam")
 
+
+
+def retagged(name, source, program, region=""):
+    """`source` through an awk program that adds what no scale read carries, once."""
+    if (D / name).exists():
+        return
+    source, made = (shlex.quote(str(p)) for p in (D / source, D / (name + ".tmp")))
+    subprocess.run(
+        f"samtools view -h {source} {region} | LC_ALL=C awk '{program}' | samtools view -b -@4 -o {made} -",
+        shell=True, check=True)
+    os.rename(D / (name + ".tmp"), D / name)
+
+
+# An eight-base UMI made of the read name's last coordinate, so mates share it: on the coordinate
+# BAM for UmiAwareMarkDuplicatesWithMateCigar; and on the queryname one, beside an OQ, for
+# SamToFastqWithTags and RevertOriginalBaseQualitiesAndAddMateCigar.
+umi = """BEGIN { FS = OFS = "\\t" } /^@/ { print; next }
+{ n = split($1, name, ":"); y = name[n]; rx = ""
+  for (i = 0; i < 8; i++) { rx = rx substr("ACGT", y % 4 + 1, 1); y = int(y / 4) }
+  print $0, "RX:Z:" rx MORE }"""
+retagged("umi.bam", "bench.bam", umi.replace("MORE", ""))
+retagged("tags.bam", "qname.bam", umi.replace("MORE", ', "QX:Z:FFFFFFFF", "OQ:Z:" $11'))
+# Flow reads and SNV qualities: eight megabases of the same reads, called flow-based by their read
+# groups, with the qualities they have as every per-base tag.
+retagged("flow.bam", "bench.bam", """BEGIN { FS = OFS = "\\t" }
+/^@RG/ { gsub(/\\tPL:[^\\t]*/, ""); print $0, "PL:ULTIMA", "FO:TGCA", "mc:12"; next } /^@/ { print; next }
+$10 !~ /N/ { tp = "tp:B:c"; for (i = length($10); i > 0; i--) tp = tp ",0"
+  print $0, tp, "t0:Z:" $11, "qa:Z:" $11, "qc:Z:" $11, "qg:Z:" $11, "qt:Z:" $11 }""", "chr20:1000000-9000000")
+
 # The genotyping-array chip (200,000 loci) from the corpus's own writers, in the speed image.
 arrays = D / "nonbam" / "arrays"
 if not (arrays / "arr_s1.vcf").exists():
