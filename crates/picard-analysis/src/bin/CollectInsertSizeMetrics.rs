@@ -10,9 +10,10 @@
 //! * the metrics file is written only when some orientation cleared `MINIMUM_PCT`; otherwise the
 //!   tool warns and writes nothing, and the chart is not drawn.
 //!
-//! The chart itself is R's, and not ported: the port writes the metrics and no PDF. What it does
-//! reproduce is R's failure when every histogram was trimmed away, which ends the run at one after
-//! the metrics are written; the reference's log lines carry a timestamp the port's do not.
+//! The chart is drawn by R, as Picard draws it, and skipped with a warning where there is no R
+//! (`r_charts`). R's failure when every histogram was trimmed away is reproduced without running
+//! R, so it ends the run at one after the metrics are written whether R is there or not; the
+//! reference's log lines carry a timestamp the port's do not.
 //! `METRIC_ACCUMULATION_LEVEL` adds levels to its `ALL_READS` default: each level's units are the
 //! header's read groups, in header order, and a read whose group lacks the field goes to an
 //! `unknown` unit made when the first such read arrives.
@@ -27,10 +28,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = picard_analysis::args::process().into_iter().collect();
     let input = arg(&args, "INPUT=").ok_or("INPUT= is required")?;
     let output = arg(&args, "OUTPUT=").ok_or("OUTPUT= is required")?;
+    let chart = arg(&args, "HISTOGRAM_FILE=")
+        .or_else(|| arg(&args, "Histogram_FILE="))
+        .or_else(|| arg(&args, "H="));
     // Optional since Picard 3.5.0, which refuses it only where there is no R.
     picard_analysis::metrics_cli::refuse_chart_without_r(
         "CollectInsertSizeMetrics",
-        arg(&args, "HISTOGRAM_FILE=").is_some() || arg(&args, "H=").is_some(),
+        chart.is_some(),
     );
     let flag = |key: &str, default: bool| {
         arg(&args, key)
@@ -133,6 +137,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         &headers,
         optional_int("HISTOGRAM_WIDTH=").or_else(|| optional_int("W=")),
         optional_int("MIN_HISTOGRAM_WIDTH=").or_else(|| optional_int("MW=")),
+        chart.as_deref().map(|chart| (chart, input.as_str())),
     )? {
         eprint!("{failure}");
         std::process::exit(1);

@@ -5,8 +5,8 @@
 #   docker run --rm -v "$PWD":/data -w /data picard-rs picard MarkDuplicates --INPUT in.bam --OUTPUT md.bam --METRICS_FILE m.txt
 #
 # Every tool is a binary on PATH under its Picard name, and `picard <Tool>` dispatches to them as
-# bioconda's `picard` wrapper does. bash is there because Cromwell runs a task's script with it;
-# R is not, so the tools' optional PDF charts are not written.
+# bioconda's `picard` wrapper does. bash is there because Cromwell runs a task's script with it,
+# and R with ggplot2 and cowplot because the tools draw their PDF charts with them (docs/plots.md).
 
 # Pinned toolchain: 1.99 and 1.100 miscompile release builds.
 FROM rust:1.98.0-bookworm AS build
@@ -25,7 +25,9 @@ RUN cargo build --profile dist --locked \
 FROM debian:bookworm-slim
 RUN apt-get update -qq \
  && apt-get install -y -qq --no-install-recommends bash ca-certificates procps \
- && rm -rf /var/lib/apt/lists/*
+      r-base-core r-cran-ggplot2 r-cran-cowplot \
+ && rm -rf /var/lib/apt/lists/* \
+ && Rscript -e 'library(ggplot2); library(cowplot)'
 COPY --from=build /out/ /usr/local/bin/
 COPY LICENSE NOTICE THIRD-PARTY-NOTICES /usr/share/doc/picard-rs/
 RUN SortSam --version

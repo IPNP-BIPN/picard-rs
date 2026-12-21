@@ -13,8 +13,9 @@
 //!   filter, so secondary, supplementary and duplicate records all start a read;
 //! * the per-contig GC array the collectors share, recomputed whenever the contig changes.
 //!
-//! The chart is R's and is not drawn. The reference ignores R's exit status, so a chart that fails
-//! (an empty summary) does not fail the run, and the port's run does not either.
+//! The chart is drawn by R, as Picard draws it, and skipped with a warning where there is no R
+//! (`r_charts`). The reference ignores R's exit status, so a chart that fails (an empty summary)
+//! does not fail the run, and the port's run does not either.
 
 use htsjdk_bam::fasta::read_fasta_file;
 use picard_analysis::gc_bias_collector::{GcBiasCollector, Level, Options};
@@ -111,5 +112,19 @@ fn main() {
         if let Err(e) = std::fs::write(path, file.write()) {
             fail(&format!("{e}"));
         }
+    }
+    if let Some(chart) = args.get("CHART_OUTPUT") {
+        use picard_analysis::r_charts as r;
+        // Picard ignores the script's return code.
+        let _ = r::run(
+            TOOL,
+            r::Script::GcBias,
+            &[
+                r::absolute(&output),
+                r::absolute(&summary_output),
+                r::chart_path(chart),
+                window.to_string(),
+            ],
+        );
     }
 }

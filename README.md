@@ -46,6 +46,22 @@ cargo build --release --locked
 export PATH="$PWD/target/release:$PATH"
 ```
 
+### R, optional, for the charts
+
+The PDF charts (`CHART_OUTPUT`, `HISTOGRAM_FILE`, the RRBS QC plot and the ones
+`CollectMultipleMetrics` names) are drawn by R, as Picard draws them, with ggplot2 and cowplot
+and no other package. When one of them is missing, the first chart installs it into your R
+library (`R_LIBS_USER`) from a dated Posit Package Manager snapshot, so every machine gets the
+same versions; set `PICARD_RS_NO_R_INSTALL=1` to turn that off (offline or locked-down hosts).
+Without R, or when the install fails, the tool writes its metrics, prints a warning that names
+what is missing, and skips the chart.
+
+```bash
+Rscript -e 'install.packages(c("ggplot2", "cowplot"))'
+```
+
+The Docker image (`packaging/Dockerfile`) has both, so it never installs. See [docs/plots.md](docs/plots.md).
+
 ## Running a tool
 
 Every Picard tool is its own binary, named exactly as in Picard: `MarkDuplicates`, `SortSam`,
@@ -109,6 +125,9 @@ none of them surprises you:
 - **Illumina run folders are read in the per-tile layout only** (`.bcl` or `.bcl.gz` per cycle and
   tile). A NovaSeq run, with `.cbcl` files, or a multi-tile (`.bci`) run is not read: the tools stop
   with "No available tiles were found".
+- **A chart that R cannot draw is skipped, not refused.** Picard 3.5.0 refuses a chart argument
+  when R is missing; the port writes the metrics and warns. The charts are ggplot2 rewrites of
+  Picard's scripts: same series, axes and pages, not the same pixels.
 - **Headers**: metrics files carry placeholder command-line and date lines, and no tool adds its
   own `@PG` record (see [Getting the same bytes as Picard](#getting-the-same-bytes-as-picard)).
 - An unknown or misspelled argument is refused with Picard's own message, usage and exit status.

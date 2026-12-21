@@ -19,7 +19,8 @@
 //!   `setup` fails first;
 //! * the metrics files carry this tool's command line, not the program's: `setDefaultHeaders`.
 //!
-//! The charts are R's and are not drawn. `EXTRA_ARGUMENT` hands a program arguments of its own.
+//! Each program draws its chart through R as its own tool does, skipped with a warning where there
+//! is no R (`r_charts`). `EXTRA_ARGUMENT` hands a program arguments of its own.
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -615,10 +616,20 @@ fn main() {
     // `setDefaultHeaders(getDefaultHeaders())`: this tool's command line and start head every
     // file, in place of the ones the program would have written for itself.
     let headers = picard_analysis::command_line::default_headers(TOOL);
-    for (k, ((_, binary, _, outputs), slot)) in runs.iter().zip(slots).enumerate() {
+    let subtitle = picard_analysis::r_charts::plot_subtitle(&header);
+    for (k, ((program, binary, program_args, outputs), slot)) in runs.iter().zip(slots).enumerate()
+    {
+        // The chart `makeInstance` named, which the program draws once its file is written.
+        let chart = program_args.iter().find_map(|a| {
+            ["CHART_OUTPUT=", "HISTOGRAM_FILE=", "Histogram_FILE="]
+                .iter()
+                .find_map(|key| a.strip_prefix(key))
+        });
         let failure = match slot {
             Slot::Here(state) => state
-                .and_then(|collector| collector.write(outputs, &headers))
+                .and_then(|collector| {
+                    collector.write(outputs, &headers, *program, chart, (&input, &subtitle))
+                })
                 .err()
                 .map(|text| (text, 1)),
             Slot::Process(child, drain) => {
@@ -754,27 +765,57 @@ impl Collector {
         Ok(())
     }
 
-    /// Writes the program's metrics file under `headers`, or says what the program fails with.
-    fn write(self, outputs: &[String], headers: &[String]) -> Result<(), String> {
+    /// Writes the program's metrics file under `headers` and draws its chart, or says what the
+    /// program fails with.
+    fn write(
+        self,
+        outputs: &[String],
+        headers: &[String],
+        program: Program,
+        chart: Option<&str>,
+        (input, subtitle): (&str, &str),
+    ) -> Result<(), String> {
+        use picard_analysis::r_charts as r;
         let io = |e: std::io::Error| format!("Error: {e:?}\n");
+        let thrown = |e: String| format!("Exception in thread \"main\" {e}\n");
         let output = &outputs[0];
+        let tool = program.name();
+        // The script and what decides whether there is anything to draw, for the programs whose
+        // chart takes the single-pass arguments.
+        let mut single_pass: Option<(r::Script, bool)> = None;
         let file = match self {
             Collector::AlignmentSummary(c) => c
                 .metrics_file(headers)
                 .map_err(|e| format!("Error: {e:?}\n"))?,
             Collector::InsertSize(c, _) => {
-                return match c.write(output, headers, None, None).map_err(io)? {
+                return match c
+                    .write(
+                        output,
+                        headers,
+                        None,
+                        None,
+                        chart.map(|chart| (chart, input)),
+                    )
+                    .map_err(io)?
+                {
                     Some(failure) => Err(failure),
                     None => Ok(()),
                 }
             }
-            Collector::QualityScoreDistribution(c) => c.metrics_file(headers),
+            Collector::QualityScoreDistribution(c) => {
+                let file = c.metrics_file(headers);
+                let any = file.histograms.iter().any(|h| !h.is_empty());
+                single_pass = Some((r::Script::QualityScoreDistribution, any));
+                file
+            }
             Collector::MeanQualityByCycle(c) => {
                 let mut file = MetricsFile::new();
                 for header in headers {
                     file.add_header(header);
                 }
                 file.histograms = c.finish();
+                let any = file.histograms.iter().any(|h| !h.is_empty());
+                single_pass = Some((r::Script::MeanQualityByCycle, any));
                 file
             }
             Collector::BaseDistributionByCycle(c) => {
@@ -782,15 +823,32 @@ impl Collector {
                 for header in headers {
                     file.add_header(header);
                 }
-                for metric in c.finish() {
-                    file.add_metric(&metric);
+                let metrics = c.finish();
+                for metric in &metrics {
+                    file.add_metric(metric);
                 }
+                // This one warns whether a chart was asked for or not.
+                if metrics.is_empty() {
+                    r::nothing_to_plot(tool);
+                }
+                single_pass = Some((r::Script::BaseDistributionByCycle, !metrics.is_empty()));
                 file
             }
             Collector::GcBias(c) => {
                 let (details, summary) = c.files(headers);
                 std::fs::write(output, details.write()).map_err(io)?;
-                return std::fs::write(&outputs[1], summary.write()).map_err(io);
+                std::fs::write(&outputs[1], summary.write()).map_err(io)?;
+                if let Some(chart) = chart {
+                    // Picard ignores the script's return code; `makeInstance` gives a window of 100.
+                    let args = [
+                        r::absolute(output),
+                        r::absolute(&outputs[1]),
+                        r::chart_path(chart),
+                        "100".to_string(),
+                    ];
+                    let _ = r::run(tool, r::Script::GcBias, &args);
+                }
+                return Ok(());
             }
             Collector::QualityYield(mut c) => {
                 c.finish();
@@ -802,7 +860,37 @@ impl Collector {
                 file
             }
         };
-        std::fs::write(output, file.write()).map_err(io)
+        std::fs::write(output, file.write()).map_err(io)?;
+        let Some(chart) = chart else {
+            return Ok(());
+        };
+        match single_pass {
+            Some((script, true)) => {
+                r::run(tool, script, &r::chart_args(output, chart, input, subtitle)).map_err(thrown)
+            }
+            Some((_, false)) => {
+                // CollectBaseDistributionByCycle has warned already.
+                if program != Program::CollectBaseDistributionByCycle {
+                    r::nothing_to_plot(tool);
+                }
+                Ok(())
+            }
+            // CollectAlignmentSummaryMetrics; CollectQualityYieldMetrics has no chart.
+            None if file.histograms.iter().all(|h| h.is_empty()) => {
+                eprintln!("WARN\t{tool}\tNo Read length histograms to plot.");
+                Ok(())
+            }
+            None => r::run(
+                tool,
+                r::Script::ReadLengthDistribution,
+                &[
+                    r::absolute(output),
+                    r::chart_path(chart),
+                    r::input_name(input),
+                ],
+            )
+            .map_err(thrown),
+        }
     }
 }
 
