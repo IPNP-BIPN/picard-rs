@@ -106,7 +106,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Picard streams, and so does this: the input is checked whole first, so that a damaged
     // file is refused as reading it whole refused it, and its records are then decoded as the
     // collectors take them.
-    let (header, records) = picard_analysis::bam_stream::Input::open(&input)?.into_parts();
+    let (header, records) = picard_analysis::bam_stream::Input::open(&input)?
+        .keeping_tags(&[b"RG", b"XN", b"MC", b"MQ", b"SA"])
+        .into_parts();
     picard_analysis::metrics_cli::check_reference_dictionary(&input, &header, reference.as_deref());
     t = phase("check_input", t);
 
@@ -125,8 +127,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Ok(n) if n > 0 => n,
         _ => usize::MAX,
     };
-    for rec in records.take(limit) {
-        let rec = &rec;
+    let mut records = records.lend();
+    for _ in 0..limit {
+        let Some(rec) = records.next_record() else {
+            break;
+        };
         // The record's own contig. The benchmark corpus has one and the covering array's fixture
         // has two, and handing every record the first contig's bases makes every mismatch on the
         // second one imaginary.

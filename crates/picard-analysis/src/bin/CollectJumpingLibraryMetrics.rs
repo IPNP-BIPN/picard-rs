@@ -106,13 +106,16 @@ fn read_file(
     tally: &mut Tally,
     arguments: &Arguments,
 ) -> Result<FileReads, Box<dyn std::error::Error>> {
-    let (header, records) = picard_analysis::bam_stream::Input::open(input)?.into_parts();
+    let (header, records) = picard_analysis::bam_stream::Input::open(input)?
+        .keeping_tags(&[b"MC", b"MQ"])
+        .into_parts();
     tally.start_file();
     let mut unpaired = None;
     // Whether a first end before the current record is unmapped at both ends with no reference,
     // which is where the counting pass stops.
     let mut main_stopped = false;
-    for rec in records {
+    let mut records = records.lend();
+    while let Some(rec) = records.next_record() {
         if rec.flags & READ_PAIRED == 0 {
             unpaired.get_or_insert((tally.sampling_reaches(), !main_stopped));
             continue;
@@ -138,11 +141,7 @@ fn read_file(
             mate_unmapped: rec.flags & MATE_UNMAPPED != 0,
         };
         main_stopped |= pair.unmapped && pair.mate_unmapped && pair.reference_index < 0;
-        tally.add(
-            &pair,
-            jumping_library::mate_is_to_the_right(&rec),
-            arguments,
-        );
+        tally.add(&pair, jumping_library::mate_is_to_the_right(rec), arguments);
     }
     let (outward, main) = unpaired.unwrap_or((false, false));
     Ok(FileReads {

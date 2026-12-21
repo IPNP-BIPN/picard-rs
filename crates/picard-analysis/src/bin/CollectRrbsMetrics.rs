@@ -371,7 +371,7 @@ fn main() {
     }
     let summary_out = format!("{prefix}rrbs_summary_metrics");
     let details_out = format!("{prefix}rrbs_detail_metrics");
-    let (header, records) = open_input(&input).into_parts();
+    let (header, records) = open_input(&input).keeping_tags(&[b"RG"]).into_parts();
     if !assume_sorted && header.attributes.get("SO") != Some("coordinate") {
         thrown(&format!(
             "picard.PicardException: The input file {} does not appear to be coordinate sorted",
@@ -440,8 +440,8 @@ fn main() {
 
     let mut walker = ReferenceWalker::default();
     let mut bases_of = contigs.spots();
-    for record in records {
-        let record = &record;
+    let mut records = records.lend();
+    while let Some(record) = records.next_record() {
         if record.flags & UNMAPPED != 0 {
             continue;
         }

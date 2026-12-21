@@ -83,7 +83,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .unwrap_or(0);
 
     let (header, records) = picard_analysis::bam_stream::Input::open(&input)?
-        .keeping_tags(&[b"MC"])
+        .keeping_tags(&[b"MC", b"RG"])
         .into_parts();
     picard_analysis::metrics_cli::check_reference_dictionary(
         &input,
@@ -106,8 +106,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut distributors = Distributors::new(&levels, &header, options);
     let mut current: Option<i32> = None;
     let mut count = 0i64;
-    for record in records {
-        let record = &record;
+    let mut records = records.lend();
+    while let Some(record) = records.next_record() {
         if with_reference && record.reference_index != -1 {
             match walk_reference(current, record.reference_index) {
                 Ok(next) => current = Some(next),

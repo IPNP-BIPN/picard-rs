@@ -7,8 +7,6 @@
 //! `picard.sam.DuplicationMetrics` and
 //! `picard.sam.markduplicates.util.AbstractMarkDuplicatesCommandLineProgram` in Picard 3.4.0.
 
-use std::collections::BTreeMap;
-
 use crate::jumping_library::estimate_library_size;
 
 /// `LibraryIdGenerator.getLibraryName`, where the read group names no library.
@@ -16,8 +14,8 @@ pub const UNKNOWN_LIBRARY: &str = "Unknown Library";
 
 /// One record, reduced to what the two tallies read.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Record {
-    pub library: String,
+pub struct Record<'a> {
+    pub library: &'a str,
     pub duplicate: bool,
     pub secondary_or_supplementary: bool,
     pub unmapped: bool,
@@ -146,44 +144,32 @@ impl htsjdk_metrics::file::MetricBean for DuplicationMetrics {
 /// The rows come from `LibraryIdGenerator`, which is built from the HEADER, so every library a
 /// read group names gets a row whether a read ever used it or not. A file with no reads at all
 /// still writes a row of zeros.
-pub fn collect(
+pub fn collect<'a>(
     header_libraries: &[String],
-    records: impl IntoIterator<Item = impl std::borrow::Borrow<Record>>,
+    records: impl IntoIterator<Item = impl std::borrow::Borrow<Record<'a>>>,
 ) -> Vec<DuplicationMetrics> {
-    let mut by_library: BTreeMap<String, DuplicationMetrics> = BTreeMap::new();
-    let mut order: Vec<String> = Vec::new();
+    let new = |library: &str| DuplicationMetrics {
+        library: library.to_string(),
+        ..Default::default()
+    };
+    let mut rows: Vec<DuplicationMetrics> = Vec::new();
     for library in header_libraries {
-        if by_library
-            .insert(
-                library.clone(),
-                DuplicationMetrics {
-                    library: library.clone(),
-                    ..Default::default()
-                },
-            )
-            .is_none()
-        {
-            order.push(library.clone());
+        if !rows.iter().any(|row| row.library == *library) {
+            rows.push(new(library));
         }
     }
     for record in records {
         let record = record.borrow();
-        let metrics = by_library.entry(record.library.clone()).or_insert_with(|| {
-            order.push(record.library.clone());
-            DuplicationMetrics {
-                library: record.library.clone(),
-                ..Default::default()
-            }
+        let at = rows.iter().position(|row| row.library == record.library);
+        let at = at.unwrap_or_else(|| {
+            rows.push(new(record.library));
+            rows.len() - 1
         });
-        metrics.add_read(record);
+        rows[at].add_read(record);
         if record.duplicate {
-            metrics.add_duplicate(record);
+            rows[at].add_duplicate(record);
         }
     }
-    let mut rows: Vec<DuplicationMetrics> = order
-        .into_iter()
-        .map(|library| by_library[&library].clone())
-        .collect();
     for row in &mut rows {
         row.halve_the_pairs();
     }

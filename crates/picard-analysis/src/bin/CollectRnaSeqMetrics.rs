@@ -127,7 +127,9 @@ fn main() {
     }
 
     // makeItSo.
-    let (header, records) = open_input(&input).into_parts();
+    let (header, records) = open_input(&input)
+        .keeping_tags(&[b"MC", b"RG"])
+        .into_parts();
     picard_analysis::metrics_cli::check_reference_dictionary(&input, &header, reference.as_deref());
     let mut walker = reference.as_ref().map(|_| ReferenceWalker::default());
     check_coordinate_sorted(&input, &header, assume_sorted);
@@ -250,8 +252,8 @@ fn main() {
     }
 
     let mut count = 0i64;
-    for record in records {
-        let record = &record;
+    let mut records = records.lend();
+    while let Some(record) = records.next_record() {
         if let Some(walker) = walker.as_mut() {
             if record.reference_index != -1 {
                 walker.get(record.reference_index);

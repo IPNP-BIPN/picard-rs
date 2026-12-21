@@ -9,7 +9,7 @@
 //! library only the reads name.
 
 use htsjdk_bam::record::BamRecord;
-use htsjdk_bam::tag::{Tag, TagValue};
+use htsjdk_bam::tag::Tag;
 use picard_analysis::args::arg;
 use picard_analysis::collect_duplicate_metrics::{collect, metrics_text, Record, UNKNOWN_LIBRARY};
 use picard_analysis::single_pass_rejections::{
@@ -40,7 +40,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let (header, records) = picard_analysis::bam_stream::Input::open(&input)?
-        .keeping_tags(&[])
+        .keeping_tags(&[b"RG"])
         .into_parts();
     picard_analysis::metrics_cli::check_reference_dictionary(
         &input,
@@ -54,10 +54,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map(|v| v.parse())
         .transpose()?
         .unwrap_or(0);
-    let records = records.take(match usize::try_from(stop_after) {
+    let stop_after = match usize::try_from(stop_after) {
         Ok(n) if n > 0 => n,
         _ => usize::MAX,
-    });
+    };
 
     let refuse = |rejection: Rejection| -> ! {
         eprintln!(
@@ -98,39 +98,40 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         })
         .collect();
 
-    let library_of = |record: &BamRecord| -> String {
-        match record.tags.find(Tag::new(b"RG")).as_deref() {
-            Some(TagValue::Str(id)) => header
+    let library_of = |record: &BamRecord| -> &str {
+        let of = |id: &str| {
+            header
                 .read_groups
                 .iter()
                 .find(|group| group.id == *id)
                 .and_then(|group| group.attributes.get("LB"))
-                .unwrap_or(UNKNOWN_LIBRARY)
-                .to_string(),
-            _ => UNKNOWN_LIBRARY.to_string(),
-        }
+        };
+        let library = record.tags.with_str(Tag::new(b"RG"), |id| id.and_then(of));
+        library.unwrap_or(UNKNOWN_LIBRARY)
     };
 
     // Each record is walked and tallied as it is read: the walk's refusal ends the run before
     // anything is written, and the tally cannot fail, so the order of the two does not show.
-    let tallied = records.map(|record| {
+    let mut records = records.lend();
+    let tallied = std::iter::from_fn(|| {
+        let record = records.next_record()?;
         if with_reference && record.reference_index != -1 {
             match walk_reference(current, record.reference_index) {
                 Ok(index) => current = Some(index),
                 Err(rejection) => refuse(rejection),
             }
         }
-        Record {
-            library: library_of(&record),
+        Some(Record {
+            library: library_of(record),
             duplicate: record.flags & DUPLICATE != 0,
             secondary_or_supplementary: record.flags & (SECONDARY | SUPPLEMENTARY) != 0,
             unmapped: record.flags & READ_UNMAPPED != 0,
             paired: record.flags & READ_PAIRED != 0,
             mate_unmapped: record.flags & MATE_UNMAPPED != 0,
-        }
+        })
     });
 
-    let rows = collect(&header_libraries, tallied);
+    let rows = collect(&header_libraries, tallied.take(stop_after));
     std::fs::write(&metrics_file, metrics_text(&rows))?;
     Ok(())
 }

@@ -171,6 +171,11 @@ impl Validator {
         self.record_number += 1;
     }
 
+    /// Whether the header has the read group `id`, which is all an `RG` is checked for.
+    pub(crate) fn has_read_group(&self, id: &[u8]) -> bool {
+        self.read_groups.iter().any(|rg| rg.as_bytes() == id)
+    }
+
     /// Whether [`Self::check`] passes `rec` in silence: nothing thrown and nothing printed.
     pub fn passes(&self, rec: &BamRecord) -> bool {
         if [rec.reference_index, rec.mate_reference_index]

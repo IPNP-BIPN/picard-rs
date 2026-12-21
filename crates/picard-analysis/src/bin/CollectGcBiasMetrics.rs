@@ -70,7 +70,7 @@ fn main() {
         }
     }
 
-    let (header, records) = open_input(&input).into_parts();
+    let (header, records) = open_input(&input).keeping_tags(&[b"RG"]).into_parts();
     picard_analysis::metrics_cli::check_reference_dictionary(&input, &header, Some(&reference));
     let contigs = Reference::open(&reference).unwrap_or_else(|e| fail(&format!("{e:?}")));
     check_coordinate_sorted(&input, &header, assume_sorted);
@@ -92,8 +92,8 @@ fn main() {
     // As far off a read as its window starts, and that window's length.
     let margin = window.max(0) as usize + 1;
     let mut count = 0i64;
-    for record in records {
-        let record = &record;
+    let mut records = records.lend();
+    while let Some(record) = records.next_record() {
         if record.reference_index != -1 {
             walker.get(record.reference_index);
         }

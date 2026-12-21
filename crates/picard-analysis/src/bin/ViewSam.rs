@@ -96,8 +96,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     // HEADER_ONLY stops after the header, once every record has been read as before.
     // On this thread: a line takes less than waking a worker for it costs.
-    for record in records {
-        match line(&record) {
+    let mut records = records.lend();
+    while let Some(record) = records.next_record() {
+        match line(record) {
             Ok(Some(text)) if !options.header_only => stdout.write_all(text.as_bytes())?,
             Ok(_) => {}
             Err(e) => {

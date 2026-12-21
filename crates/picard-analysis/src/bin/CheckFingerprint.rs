@@ -205,7 +205,8 @@ fn main() {
 
     // `doWork` asserts the INPUT's dictionary against the GENOTYPES', then against the map's, each
     // with `checkPrefixOnly`: over the shorter one, and not at all when either has none.
-    let mut sam = reads.then(|| picard_analysis::metrics_cli::open_input(&input).keeping_tags(&[]));
+    let mut sam =
+        reads.then(|| picard_analysis::metrics_cli::open_input(&input).keeping_tags(&[b"RG"]));
     let input_dictionary = match &sam {
         Some(opened) => Some(sam_dictionary(&opened.header)),
         None => vcf_dictionary(&input),

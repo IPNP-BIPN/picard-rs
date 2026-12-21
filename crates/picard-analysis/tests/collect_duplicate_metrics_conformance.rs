@@ -56,15 +56,15 @@ fn libraries(case: &str) -> Vec<String> {
 }
 
 /// The library a read group belongs to, which the dump fixes the same way.
-fn library_of(case: &str, group: &str) -> String {
+fn library_of(case: &str, group: &str) -> &'static str {
     match (case, group) {
-        ("no-library", _) => UNKNOWN_LIBRARY.to_string(),
-        (_, "rg2") => "lib2".to_string(),
-        _ => "lib1".to_string(),
+        ("no-library", _) => UNKNOWN_LIBRARY,
+        (_, "rg2") => "lib2",
+        _ => "lib1",
     }
 }
 
-fn records(text: &str, case: &str) -> Vec<Record> {
+fn records(text: &str, case: &str) -> Vec<Record<'static>> {
     field(text, "sam", case)
         .unwrap_or_else(|| panic!("{case} has an input"))
         .lines()
