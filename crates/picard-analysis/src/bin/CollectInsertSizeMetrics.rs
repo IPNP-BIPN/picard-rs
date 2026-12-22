@@ -108,7 +108,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut distributors = Distributors::new(&levels, &header, options);
     let mut current: Option<i32> = None;
     let mut count = 0i64;
-    let mut records = records.lend();
+    let mut records = records.without_sequences().lend();
     while let Some(record) = records.next_record() {
         if with_reference && record.reference_index != -1 {
             match walk_reference(current, record.reference_index) {

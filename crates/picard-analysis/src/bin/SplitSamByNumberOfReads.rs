@@ -89,7 +89,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if !cram_input && options.total_reads_in_input >= 0 {
         // Picard counts the records in a pass of its own, unless it is told how many there are.
         let (counted, records) = if options.total_reads_in_input == 0 {
-            let (mut records, mut counted) = (records.keeping_tags(&[]).lend(), 0);
+            let (mut records, mut counted) =
+                (records.keeping_tags(&[]).without_sequences().lend(), 0);
             while records.next_record().is_some() {
                 counted += 1;
             }
@@ -103,7 +104,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let mut out = Output::create(&shard_path(0), &header, false)?;
         let mut written = 1;
         let to_bam = out.takes_encoded();
-        let mut records = records.keeping_tags(&[]).lend_encoded(to_bam);
+        let mut records = records
+            .keeping_tags(&[])
+            .without_sequences()
+            .lend_encoded(to_bam);
         while let Some(mut read) = records.next_encoded() {
             if shards.starts_new(read.record) {
                 out.finish(false, create_index)?;

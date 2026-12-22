@@ -82,7 +82,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // kept record leaves what the sets are cut on and its barcode, sorted outside memory as
     // `DuplicateSetIterator` sorts the records.
     let mut kept = LineSpool::from_args(true, &args)?;
-    let mut records = records.lend();
+    let mut records = records.without_sequences().lend();
     while let Some(as_read) = records.next_encoded() {
         let record = &*as_read.record;
         let mut read = Read {

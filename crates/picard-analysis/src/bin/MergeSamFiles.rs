@@ -286,7 +286,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let records = again.keeping_tags(&[b"RG", b"PG", b"HI"]).into_parts().1;
             Ok(Merging {
                 header,
-                records: records.lend_encoded(to_bam),
+                records: records.without_sequences().lend_encoded(to_bam),
                 intervals: intervals.as_deref(),
                 remap,
                 edits: Vec::new(),

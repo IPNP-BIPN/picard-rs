@@ -6,7 +6,7 @@ use std::ffi::CStr;
 use htsjdk_bam::header::SamHeader;
 use htsjdk_bam::record::BamRecord;
 
-use crate::bam_stream::AsRead;
+use crate::bam_stream::{unpack_bases, AsRead};
 
 /// The fixed fields' size, with the length before them.
 const FIXED: usize = 36;
@@ -17,9 +17,9 @@ pub fn push_line(out: &mut Vec<u8>, header: &SamHeader, read: &mut AsRead) -> bo
     let start = out.len();
     let mut whole = None;
     if let Some(bytes) = read.bytes {
-        if push_fields(out, header, read.record).is_some()
-            && push_tags(out, tags_of(bytes)).is_some()
-        {
+        let (packed, quals, tags) = after_cigar(bytes);
+        push_fields(out, header, read.record);
+        if push_sequence(out, packed, quals).is_some() && push_tags(out, tags).is_some() {
             out.push(b'\n');
             return true;
         }
@@ -35,15 +35,18 @@ pub fn push_line(out: &mut Vec<u8>, header: &SamHeader, read: &mut AsRead) -> bo
     true
 }
 
-/// Where the tags start in a record's bytes.
-fn tags_of(bytes: &[u8]) -> &[u8] {
+/// The packed bases, the qualities and the tags in a record's bytes.
+fn after_cigar(bytes: &[u8]) -> (&[u8], &[u8], &[u8]) {
     let cigar = usize::from(u16::from_le_bytes([bytes[16], bytes[17]]));
     let read = u32::from_le_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]) as usize;
-    &bytes[FIXED + usize::from(bytes[12]) + 4 * cigar + read.div_ceil(2) + read..]
+    let rest = &bytes[FIXED + usize::from(bytes[12]) + 4 * cigar..];
+    let (packed, rest) = rest.split_at(read.div_ceil(2));
+    let (quals, tags) = rest.split_at(read);
+    (packed, quals, tags)
 }
 
-/// All before the tags. `None` for a quality that does not print, which takes the string.
-fn push_fields(out: &mut Vec<u8>, header: &SamHeader, record: &BamRecord) -> Option<()> {
+/// All before the bases, with the tab after it.
+fn push_fields(out: &mut Vec<u8>, header: &SamHeader, record: &BamRecord) {
     let name_of = |index: i32| {
         let index = usize::try_from(index).ok();
         let sequence = index.and_then(|index| header.sequences.get(index));
@@ -80,18 +83,28 @@ fn push_fields(out: &mut Vec<u8>, header: &SamHeader, record: &BamRecord) -> Opt
     out.push(b'\t');
     push_int(out, i64::from(record.inferred_insert_size));
     out.push(b'\t');
-    if record.read_bases.is_empty() {
-        out.push(b'*');
+}
+
+/// The bases and the qualities, from the bytes: the record may have been lent without them. `None`
+/// for a quality that does not print, which takes the string.
+fn push_sequence(out: &mut Vec<u8>, packed: &[u8], quals: &[u8]) -> Option<()> {
+    if quals.is_empty() {
+        out.extend_from_slice(b"*\t*");
+        return Some(());
     }
-    out.extend_from_slice(&record.read_bases);
+    let start = out.len();
+    out.resize(start + 2 * packed.len(), 0);
+    unpack_bases(packed, &mut out[start..]);
+    out.truncate(start + quals.len());
     out.push(b'\t');
-    if record.base_qualities.is_empty() {
+    // All 0xFF is how a BAM spells no qualities.
+    if !quals.iter().any(|&quality| quality != 0xFF) {
         out.push(b'*');
-    }
-    if !record.base_qualities.iter().all(|&quality| quality < 95) {
+    } else if quals.iter().all(|&quality| quality < 95) {
+        out.extend(quals.iter().map(|&quality| quality + 33));
+    } else {
         return None;
     }
-    out.extend(record.base_qualities.iter().map(|&quality| quality + 33));
     Some(())
 }
 
@@ -244,9 +257,12 @@ mod tests {
 
             let mut whole = BamRecord::decode(&raw).unwrap().unwrap().0;
             let line = crate::bam_stream::sam_line(&header, &whole).unwrap() + "\n";
+            // What a record may be lent without.
             whole.tags = Default::default();
+            whole.read_bases.clear();
+            whole.base_qualities.clear();
             let mut ours = b"before".to_vec();
-            from_bytes += usize::from(push_tags(&mut Vec::new(), tags_of(&raw)).is_some());
+            from_bytes += usize::from(push_tags(&mut Vec::new(), after_cigar(&raw).2).is_some());
             assert!(push_line(
                 &mut ours,
                 &header,

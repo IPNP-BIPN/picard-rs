@@ -462,7 +462,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         true => records,
         false => records.keeping_tags(&[b"PG", b"DT"]),
     };
-    let mut records = records.lend_encoded(writer.takes_encoded());
+    let mut records = records
+        .without_sequences()
+        .lend_encoded(writer.takes_encoded());
     let mut edits: Vec<TagEdit> = Vec::new();
     while let Some(mut read) = records.next_encoded() {
         summarize(&read, false, &mut marked);

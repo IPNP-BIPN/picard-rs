@@ -81,6 +81,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut by_name = sorting(sort_sam::SortOrder::Queryname)?;
     let mut records = records
         .keeping_tags(&[b"HI"])
+        .without_sequences()
         .lend_encoded(by_name.takes_encoded());
     let mut grouped = None;
     if needs_grouping(&header, &options) {

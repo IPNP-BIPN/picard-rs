@@ -62,7 +62,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // A failure leaves the empty file opened above.
     let mut out = Output::create(&output, &header, true)?;
-    let mut records = records.keeping_tags(&[]).lend_encoded(out.takes_encoded());
+    let mut records = records
+        .keeping_tags(&[])
+        .without_sequences()
+        .lend_encoded(out.takes_encoded());
     while let Some(mut read) = records.next_encoded() {
         out.write_as_read(&mut read)?;
     }

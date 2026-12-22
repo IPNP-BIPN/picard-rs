@@ -114,7 +114,7 @@ fn read_file(
     // Whether a first end before the current record is unmapped at both ends with no reference,
     // which is where the counting pass stops.
     let mut main_stopped = false;
-    let mut records = records.lend();
+    let mut records = records.without_sequences().lend();
     while let Some(rec) = records.next_record() {
         if rec.flags & READ_PAIRED == 0 {
             unpaired.get_or_insert((tally.sampling_reaches(), !main_stopped));

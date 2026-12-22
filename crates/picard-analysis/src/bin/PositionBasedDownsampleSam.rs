@@ -92,7 +92,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (header, records) = opened.into_parts();
     // The first of the tool's two passes, which keeps only each tile's extent. Every record is
     // still read, as before, so one past STOP_AFTER fails the run as it did.
-    let mut records = records.keeping_tags(&[]).lend();
+    let mut records = records.keeping_tags(&[]).without_sequences().lend();
     let located = std::iter::from_fn(|| Some(locate(&records.next_record()?.read_name)));
     let tiles = tile_extents(
         located
@@ -129,7 +129,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .1;
     let mut out = Output::create(&output, &header, false)?;
     let selector = CircleSelector::new(fraction);
-    let mut records = records.keeping_tags(&[]).lend_encoded(out.takes_encoded());
+    let mut records = records
+        .keeping_tags(&[])
+        .without_sequences()
+        .lend_encoded(out.takes_encoded());
     let mut index = 0;
     while let Some(mut read) = records.next_encoded() {
         index += 1;

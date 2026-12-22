@@ -271,7 +271,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // is empty, no `@PG` is added, and the lookup is `null` for every record: its `PG` is removed.
     let no_program = (program_group.record_id.is_some()).then_some((Tag::new(b"PG"), None));
     let records = open(Some(streamed))?.1.keeping_tags(&[]);
-    let mut records = records.lend_encoded(out.takes_encoded());
+    let mut records = records
+        .without_sequences()
+        .lend_encoded(out.takes_encoded());
     let mut index = 0;
     while let Some(mut read) = records.next_encoded() {
         let group = read.group_place(&header.read_groups);

@@ -84,6 +84,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut in_order = true;
     let mut records = records
         .keeping_tags(&[b"HI"])
+        .without_sequences()
         .lend_encoded(out.takes_encoded());
     while let Some(mut read) = records.next_encoded() {
         let mut whole = reorder(&mut read, &new_index);
@@ -114,6 +115,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         };
         let mut records = (again.into_parts().1)
             .keeping_tags(&[b"HI"])
+            .without_sequences()
             .lend_encoded(sorting.takes_encoded());
         while let Some(mut read) = records.next_encoded() {
             match reorder(&mut read, &new_index) {

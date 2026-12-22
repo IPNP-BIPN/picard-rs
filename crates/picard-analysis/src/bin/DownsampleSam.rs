@@ -70,7 +70,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (keep, records) = if strategy == Strategy::ConstantMemory {
         (None, records)
     } else {
-        let (mut records, mut names) = (records.keeping_tags(&[]).lend(), Vec::new());
+        let (mut records, mut names) = (
+            records.keeping_tags(&[]).without_sequences().lend(),
+            Vec::new(),
+        );
         while let Some(record) = records.next_record() {
             names.push(record.read_name.clone());
         }
@@ -94,7 +97,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .as_ref()
         .map(|_| QualityYieldMetricsCollector::new(Options::default()));
     let mut index = 0;
-    let mut records = records.keeping_tags(&[]).lend_encoded(out.takes_encoded());
+    let mut records = records
+        .keeping_tags(&[])
+        .without_sequences()
+        .lend_encoded(out.takes_encoded());
     while let Some(mut read) = records.next_encoded() {
         let kept = match &keep {
             Some(keep) => keep[index],

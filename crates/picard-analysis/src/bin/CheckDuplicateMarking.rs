@@ -62,7 +62,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let sorted = header.attributes.get("SO") == Some("queryname");
     let mut walk = Walk::default();
     let mut names = Names::new(picard_analysis::sort_sam::sorting_args(&args)?.1);
-    let mut records = records.lend();
+    let mut records = records.without_sequences().lend();
     while let Some(record) = records.next_record() {
         let flags = record.flags;
         let duplicate = flags & DUPLICATE_FLAG != 0;

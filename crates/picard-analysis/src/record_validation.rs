@@ -13,7 +13,7 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
-use htsjdk_bam::cigar::{Cigar, Op};
+use htsjdk_bam::cigar::{Cigar, CigarElement, Op};
 use htsjdk_bam::header::SamHeader;
 use htsjdk_bam::reader::{BamReader, ReadError};
 use htsjdk_bam::record::BamRecord;
@@ -197,6 +197,26 @@ impl Validator {
             && !(rec.read_bases.is_empty()
                 && !CIGAR_NEVER_DECODED.load(Ordering::Relaxed)
                 && !self.validate_cigar(rec).is_empty())
+    }
+
+    /// [`Self::passes`] of a mapped read of a pair in one run of matches, as most are, found at
+    /// less cost: `false` says nothing. The read is of `read_len` bases, which `rec` need not hold,
+    /// and has a read group of the header, or none.
+    pub(crate) fn plainly_passes(&self, rec: &BamRecord, read_len: usize) -> bool {
+        let [CigarElement { length, op: Op::M }] = rec.cigar.elements[..] else {
+            return false;
+        };
+        let on = |index: i32, start: i32, length: u32| {
+            let end = i64::from(start) + i64::from(length) - 1;
+            (self.sequence(index)).is_some_and(|(_, last)| start > 0 && end <= i64::from(*last))
+        };
+        length > 0
+            && length as usize == read_len
+            && rec.flags & (0x1 | 0x4) == 0x1
+            && rec.flags & 0xC0 != 0
+            && rec.inferred_insert_size != i32::MIN
+            && on(rec.reference_index, rec.alignment_start, length)
+            && on(rec.mate_reference_index, rec.mate_alignment_start, 1)
     }
 
     /// `SAMUtils.processValidationErrors`.
@@ -642,7 +662,6 @@ pub fn reader(data: &[u8]) -> Result<Validated<'_>, ReadError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use htsjdk_bam::cigar::CigarElement;
     use htsjdk_bam::header::SequenceRecord;
 
     fn args(list: &[&str]) -> Vec<String> {
@@ -688,6 +707,42 @@ mod tests {
         assert_eq!(validator.check(&rec), Err(
             "htsjdk.samtools.SAMFormatException: SAM validation error: ERROR::INVALID_FLAG_MATE_UNMAPPED:Record 1, Read name read3, Mapped mate should have mate reference name".into()
         ));
+    }
+
+    #[test]
+    fn what_passes_plainly_passes() {
+        let mut header = SamHeader::new();
+        header.sequences.push(SequenceRecord::new("chr1", 100));
+        let validator = Validator::new(&header, &[]);
+        let mut plain = 0;
+        for i in 0..20_000usize {
+            let pick = |by: usize, of: usize| i / by % of;
+            let lengths = [4, 4, 0, 5];
+            let mut rec = BamRecord {
+                read_name: "read".into(),
+                flags: [0x41, 0x81, 0x45, 0x49, 0x1, 0x0, 0x40][pick(1, 7)],
+                reference_index: [0, 0, -1][pick(7, 3)],
+                alignment_start: [1, 97, 98, 0, 101][pick(3, 5)],
+                mate_reference_index: [0, 0, -1][pick(5, 3)],
+                mate_alignment_start: [100, 1, 101, 0][pick(11, 4)],
+                inferred_insert_size: [0, 0, 0, i32::MIN][pick(13, 4)],
+                read_bases: b"ACGT".to_vec(),
+                ..Default::default()
+            };
+            let length = lengths[pick(17, 4)];
+            rec.cigar = Cigar::new(vec![CigarElement { length, op: Op::M }]);
+            if pick(19, 5) == 0 {
+                rec.cigar.elements.push(CigarElement {
+                    length: 0,
+                    op: Op::S,
+                });
+            }
+            if validator.plainly_passes(&rec, 4) {
+                assert!(validator.passes(&rec), "{rec:?}");
+                plain += 1;
+            }
+        }
+        assert!(plain > 100, "{plain}");
     }
 
     #[test]

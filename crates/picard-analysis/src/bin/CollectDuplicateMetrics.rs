@@ -98,7 +98,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Each record is walked and tallied as it is read: the walk's refusal ends the run before
     // anything is written, and the tally cannot fail, so the order of the two does not show.
-    let mut records = records.lend();
+    let mut records = records.without_sequences().lend();
     let tallied = std::iter::from_fn(|| {
         let read = records.next_encoded()?;
         let group = read.group_place(&header.read_groups);

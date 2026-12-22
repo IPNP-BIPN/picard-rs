@@ -327,6 +327,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let to_bam = out.takes_encoded() && !write_reads_files;
     // What the filters and the sort read of a record's tags.
     let records = match filter.as_str() {
+        // A script may ask for any of it.
         "includeJavascript" => records,
         "includeTagValues" | "excludeTagValues" => {
             match tag
@@ -341,6 +342,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         _ => records.keeping_tags(&[b"HI"]),
+    };
+    let records = match filter.as_str() {
+        "includeJavascript" => records,
+        _ => records.without_sequences(),
     };
     let mut records = records.lend_encoded(to_bam);
     let mut last_written: Option<BamRecord> = None;
@@ -375,6 +380,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut next = None;
     while next.take().unwrap_or_else(|| records.advance()) {
         records.current().keep(&mut held);
+        if javascript_filter.is_some() {
+            held.read_sequence();
+        }
         let record = &held.record;
         let keep = match filter.as_str() {
             "includeReadList" | "excludeReadList" => {

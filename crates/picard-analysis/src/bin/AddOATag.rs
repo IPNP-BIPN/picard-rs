@@ -66,6 +66,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let names: Vec<String> = header.sequences.iter().map(|s| s.name.clone()).collect();
     let mut records = records
         .keeping_tags(&[b"NM", b"OA"])
+        .without_sequences()
         .lend_encoded(out.takes_encoded());
     while let Some(mut read) = records.next_encoded() {
         let record = &*read.record;

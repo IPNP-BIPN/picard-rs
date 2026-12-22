@@ -87,7 +87,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // HEADER_ONLY stops after the header, once every record has been read as before.
     // On this thread: a line takes less than waking a worker for it costs.
     let mut line = Vec::new();
-    let mut records = records.keeping_tags(&[]).lend_encoded(true);
+    let mut records = records
+        .keeping_tags(&[])
+        .without_sequences()
+        .lend_encoded(true);
     while let Some(mut read) = records.next_encoded() {
         if !keep(read.record, &options) {
             continue;

@@ -144,7 +144,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             // Stable, so records equal under the comparator keep input order (decision 0021).
             let mut sorting = Sorting::new(order, &output, &header, sorting_args(&args)?);
             let keep = records.keeping_tags(&[b"HI"]);
-            let mut records = keep.lend_encoded(sorting.takes_encoded());
+            let mut records = keep
+                .without_sequences()
+                .lend_encoded(sorting.takes_encoded());
             while let Some(mut read) = records.next_encoded() {
                 sorting.add_edited(&mut read, &stamp)?;
             }
@@ -178,7 +180,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         None => {
             // Written as it is read.
             let mut out = Output::create(&output, &header, false)?;
-            let mut records = records.keeping_tags(&[]).lend_encoded(out.takes_encoded());
+            let mut records = records
+                .keeping_tags(&[])
+                .without_sequences()
+                .lend_encoded(out.takes_encoded());
             while let Some(mut read) = records.next_encoded() {
                 out.write_edited(&mut read, &stamp)?;
             }
