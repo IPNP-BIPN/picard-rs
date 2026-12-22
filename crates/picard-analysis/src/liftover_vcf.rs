@@ -73,19 +73,7 @@ impl LineSpool {
         lines: impl Iterator<Item = std::io::Result<L>>,
     ) -> std::io::Result<std::fs::File> {
         use std::io::{Seek, Write};
-        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let path = self
-            .tmp_dir
-            .join(format!("liftovervcf.{}.{n}.tmp", std::process::id()));
-        let file = std::fs::File::options()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .open(&path)?;
-        // shortcut: unlinking an open file keeps it readable on Unix only; Windows is not a target.
-        std::fs::remove_file(&path)?;
-        let mut out = std::io::BufWriter::new(file);
+        let mut out = std::io::BufWriter::new(unlinked_file(&self.tmp_dir)?);
         for line in lines {
             let line = line?;
             let (contig, start, line) = line.borrow();
@@ -110,6 +98,21 @@ impl LineSpool {
         }
         SpoolLines::merge(self.runs)
     }
+}
+
+/// A file in `tmp_dir` that is gone once it is closed.
+pub fn unlinked_file(tmp_dir: &std::path::Path) -> std::io::Result<std::fs::File> {
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let path = tmp_dir.join(format!("picard-rs.{}.{n}.tmp", std::process::id()));
+    let file = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(&path)?;
+    // shortcut: unlinking an open file keeps it readable on Unix only; Windows is not a target.
+    std::fs::remove_file(&path)?;
+    Ok(file)
 }
 
 /// How many runs are open at once. Merging the runs so far into one gives the same order, since
