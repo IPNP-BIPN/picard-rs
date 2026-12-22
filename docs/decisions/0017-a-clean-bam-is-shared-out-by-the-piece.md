@@ -15,10 +15,10 @@ count them, held something of every read.
 ## What changed
 
 * **A thread keeps what it reads** (`bam_pieces.rs`). It takes the next 192 KiB of the file, whole
-  blocks of it, inflates them, learns from the thread that has the blocks before where the first
-  record begins, and decodes the records for the tool's work on the same thread. A tool that only
-  counts has one accumulator for each thread, added up at the end; one whose records matter in
-  their order has a short turn for each piece.
+  blocks of it, or as many as inflate to 2 MiB if that is less, inflates them, learns from the thread
+  that has the blocks before where the first record begins, and decodes the records for the tool's
+  work on the same thread. A tool that only counts has one accumulator for each thread, added up at
+  the end; one whose records matter in their order has a short turn for each piece.
 * **It writes what it made of it** (`rewrite.rs`). The bytes left of a block, the place of the next
   block in the file and the index go from piece to piece, so the blocks are cut where one writer
   cuts them, and the file and its index are those of one writer, byte for byte.

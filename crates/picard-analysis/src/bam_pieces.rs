@@ -25,6 +25,10 @@ use crate::bam_stream::{
 /// that taking them in turn is a hundredth of the work on them.
 const PIECE: usize = 192 * 1024;
 
+/// How many inflated bytes end a piece before that, as where a million reads are of one amplicon:
+/// each thread holds what its piece inflates to, and as much of what is made of it.
+const INFLATED: usize = 2 << 20;
+
 /// What no piece ends in the middle of.
 #[derive(Clone, Copy, Default, PartialEq)]
 pub(crate) enum Whole {
@@ -102,9 +106,9 @@ impl<T> Relay<T> {
 /// The compressed file, from which the threads take pieces of whole blocks.
 struct Blocks {
     file: File,
-    /// The beginning of the block the last piece ended in.
+    /// What has been read after the last piece.
     begun: Vec<u8>,
-    /// Where that one is in the file.
+    /// Where that is in the file.
     at: u64,
     pieces: u64,
 }
@@ -115,14 +119,16 @@ impl Blocks {
     fn take(&mut self, piece: &mut Vec<u8>) -> io::Result<Option<(u64, u64)>> {
         piece.clear();
         piece.append(&mut self.begun);
-        let read = (&mut self.file).take(PIECE as u64).read_to_end(piece)?;
-        let mut whole = 0;
+        let more = PIECE - piece.len();
+        let read = (&mut self.file).take(more as u64).read_to_end(piece)?;
+        let (mut whole, mut inflated) = (0, 0);
         while let Some(head) = piece.get(whole..whole + HEADER) {
             let length = block_length(head).ok_or(io::ErrorKind::InvalidData)?;
-            if piece.len() - whole < length {
+            if piece.len() - whole < length || inflated >= INFLATED {
                 break;
             }
             whole += length;
+            inflated += declared(&piece[whole - length..whole]);
         }
         // A piece is longer than any block, so only the file's end leaves none.
         if whole == 0 {
@@ -645,7 +651,33 @@ fn cut(
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use super::*;
     use crate::stream_output::Output;
+    use std::io::Write;
+
+    /// What deflates well is cut into short pieces too, one after the other the whole file.
+    #[test]
+    fn no_piece_inflates_to_much() {
+        let path = std::env::temp_dir().join(format!("pieces.{}.gz", std::process::id()));
+        let mut out = htsjdk_bgzf::BgzfWriter::new(Vec::new());
+        out.write_all(&vec![7; 20 << 20]).unwrap();
+        let whole = out.into_inner().unwrap();
+        std::fs::write(&path, &whole).unwrap();
+        let mut file = Blocks {
+            file: File::open(&path).unwrap(),
+            begun: Vec::new(),
+            at: 0,
+            pieces: 0,
+        };
+        let (mut piece, mut taken) = (Vec::new(), Vec::new());
+        while let Some((_, at)) = file.take(&mut piece).unwrap() {
+            assert_eq!(at, taken.len() as u64);
+            assert!(blocks(&piece).map(declared).sum::<usize>() < INFLATED + MAX_BLOCK);
+            taken.append(&mut piece);
+        }
+        std::fs::remove_file(&path).unwrap();
+        assert!(taken == whole);
+    }
 
     /// Writes a BAM of the lines that `line` makes of each number, bases and qualities, the last two
     /// being such that there are several pieces of them. Its text is `head` and these.
