@@ -96,7 +96,7 @@ impl JavaRandom {
     }
 }
 
-const SAMPLING_MAX: i32 = 600;
+const SAMPLING_MAX: usize = 600;
 const MAX_CONSIDERED_DEPTH_HET_SENS: usize = 1000;
 const RANDOM_SEED: i64 = 51;
 
@@ -116,26 +116,47 @@ fn java_max(nums: &[f64]) -> f64 {
 struct RouletteWheel {
     probabilities: Vec<f64>,
     n: usize,
-    count: i32,
-    rng: JavaRandom,
-    /// By the first bits of the number a bin is picked with, whether it may be one that is ever
-    /// accepted: most qualities have no base, and an attempt on one ends there.
-    may_accept: Vec<bool>,
+    /// The attempts since the last bin was drawn.
+    count: usize,
+    /// The seed of the generator before [`ATTEMPTS`] attempts, which of them may be accepted, and
+    /// how many of them are over.
+    seed: i64,
+    found: u64,
+    over: usize,
+    /// By the first bits of the number a bin is picked with, what the first bits of the number that
+    /// decides are below where the bin may be accepted: most qualities have few bases or none, and
+    /// an attempt on one ends there.
+    may_accept: Vec<i16>,
 }
 
-/// How many bits of a number [`RouletteWheel::may_accept`] is by.
+/// How many first bits of a number are looked at.
 const PICK_BITS: u32 = 12;
 
-/// Four steps of [`JavaRandom`]'s generator, which an attempt takes, as one.
-const FOUR_STEPS: (i64, i64) = {
-    let (mut multiplier, mut addend, mut step) = (1i64, 0i64, 0);
-    while step < 4 {
-        multiplier = multiplier.wrapping_mul(MULTIPLIER);
-        addend = addend.wrapping_mul(MULTIPLIER).wrapping_add(ADDEND);
+/// How many attempts are looked at together.
+const ATTEMPTS: usize = 64;
+
+/// What takes the seed of a [`JavaRandom`] so many steps on, a multiplier and an addend. An attempt
+/// is four steps, so that what a later one picks needs not wait for the ones before it.
+const STEPS: [(i64, i64); 4 * ATTEMPTS + 1] = {
+    let mut steps = [(1i64, 0i64); 4 * ATTEMPTS + 1];
+    let mut step = 1;
+    while step < steps.len() {
+        let (multiplier, addend) = steps[step - 1];
+        steps[step] = (
+            multiplier.wrapping_mul(MULTIPLIER),
+            addend.wrapping_mul(MULTIPLIER).wrapping_add(ADDEND),
+        );
         step += 1;
     }
-    (multiplier, addend)
+    steps
 };
+
+/// The seed so many steps after another.
+#[inline(always)]
+fn after(seed: i64, steps: usize) -> i64 {
+    let (multiplier, addend) = STEPS[steps];
+    seed.wrapping_mul(multiplier).wrapping_add(addend) & MASK
+}
 
 impl RouletteWheel {
     /// Refuses an all-zero distribution. An all-NaN one (a histogram with no observations,
@@ -147,40 +168,76 @@ impl RouletteWheel {
         }
         let probabilities: Vec<f64> = weights.iter().map(|w| w / w_max).collect();
         let bin = |bits: usize| {
-            let number = bits as f64 / f64::from(1u32 << PICK_BITS);
+            let number = bits as f64 / f64::from(1 << PICK_BITS);
             (weights.len() as f64 * number) as usize
+        };
+        let below = |n: usize| match probabilities[n] {
+            some if some > 0.0 => (some * f64::from(1 << PICK_BITS)) as i16 + 1,
+            _ => 0,
         };
         let may_accept = (0..1 << PICK_BITS)
             // To the bin the next bits begin with, as these may end in it.
             .map(|bits| bin(bits)..=bin(bits + 1).min(weights.len() - 1))
-            .map(|mut bins| bins.any(|n| probabilities[n] > 0.0))
+            .map(|bins| bins.map(below).max().unwrap_or(0))
             .collect();
-        Ok(RouletteWheel {
+        let mut wheel = RouletteWheel {
             probabilities,
             n: weights.len(),
             count: 0,
-            rng: JavaRandom::new(RANDOM_SEED),
+            seed: JavaRandom::new(RANDOM_SEED).seed,
+            found: 0,
+            over: 0,
             may_accept,
-        })
+        };
+        wheel.found = wheel.look();
+        Ok(wheel)
+    }
+
+    /// Which of the next [`ATTEMPTS`] may be accepted, the first in the lowest bit.
+    fn look(&self) -> u64 {
+        let may_accept = self.may_accept.first_chunk::<{ 1 << PICK_BITS }>();
+        let may_accept = may_accept.expect("one of each");
+        // Four attempts side by side, each going on to the fourth after it.
+        let mut picks: [i64; 4] = std::array::from_fn(|n| after(self.seed, 4 * n + 1));
+        let mut found = 0;
+        for _ in 0..ATTEMPTS / 4 {
+            let mut four = 0;
+            for (n, pick) in picks.iter_mut().enumerate() {
+                let below = may_accept[(*pick >> (48 - PICK_BITS)) as usize];
+                let decides = after(*pick, 2) >> (48 - PICK_BITS);
+                four |= u64::from(decides < i64::from(below)) << n;
+                *pick = after(*pick, 16);
+            }
+            found = found >> 4 | four << (ATTEMPTS - 4);
+        }
+        found
     }
 
     fn draw(&mut self) -> i32 {
         loop {
-            let seed = self.rng.seed;
-            let first = seed.wrapping_mul(MULTIPLIER).wrapping_add(ADDEND) & MASK;
-            if !self.may_accept[(first >> (48 - PICK_BITS)) as usize] {
-                let (multiplier, addend) = FOUR_STEPS;
-                self.rng.seed = seed.wrapping_mul(multiplier).wrapping_add(addend) & MASK;
-                self.count += 1;
-                if self.count >= SAMPLING_MAX {
-                    self.count = 0;
-                    return 0;
-                }
+            let next = (self.found.trailing_zeros() as usize).min(ATTEMPTS);
+            let failed = next - self.over;
+            if self.count + failed >= SAMPLING_MAX {
+                self.over += SAMPLING_MAX - self.count;
+                self.count = 0;
+                return 0;
+            }
+            self.count += failed;
+            if next == ATTEMPTS {
+                self.seed = after(self.seed, 4 * ATTEMPTS);
+                self.found = self.look();
+                self.over = 0;
                 continue;
             }
-            let n = (self.n as f64 * self.rng.next_double()) as i32;
+            self.found &= self.found - 1;
+            self.over = next + 1;
             self.count += 1;
-            if self.rng.next_double() < self.probabilities[n as usize] {
+            let mut rng = JavaRandom {
+                seed: after(self.seed, 4 * next),
+                next_next_gaussian: None,
+            };
+            let n = (self.n as f64 * rng.next_double()) as i32;
+            if rng.next_double() < self.probabilities[n as usize] {
                 self.count = 0;
                 return n;
             } else if self.count >= SAMPLING_MAX {
@@ -190,18 +247,40 @@ impl RouletteWheel {
         }
     }
 
-    fn sample_cumulative_sums(&mut self, max_summands: usize, sample_size: i32) -> Vec<Vec<i32>> {
-        let mut result: Vec<Vec<i32>> = (0..max_summands)
-            .map(|_| Vec::with_capacity(sample_size.max(0) as usize))
+    /// `sampleCumulativeSums` and `proportionsAboveThresholds`: for each number of summands below
+    /// that of the thresholds, which ascend, the part of so many sums of draws that is not below
+    /// each threshold.
+    ///
+    /// A sum is counted by how many of the thresholds it reaches, not kept to be sorted.
+    fn proportions_above_thresholds(
+        &mut self,
+        thresholds: &[f64],
+        sample_size: i32,
+    ) -> Vec<Vec<f64>> {
+        let reached: Vec<u32> = (0..=thresholds.len() * (self.n - 1))
+            .map(|sum| thresholds.partition_point(|&t| t <= sum as f64) as u32)
             .collect();
+        let of_one = thresholds.len() + 1;
+        let mut counts = vec![0u32; thresholds.len() * of_one];
         for _ in 0..sample_size {
-            let mut cumulative: i32 = 0;
-            for row in result.iter_mut() {
-                row.push(cumulative);
-                cumulative = cumulative.wrapping_add(self.draw());
+            let mut sum = 0;
+            for counts in counts.chunks_exact_mut(of_one) {
+                counts[reached[sum] as usize] += 1;
+                sum += self.draw() as usize;
             }
         }
-        result
+        let proportions = |counts: &[u32]| {
+            let mut row = vec![0.0; thresholds.len()];
+            let mut above = 0;
+            for (row, &reach) in row.iter_mut().zip(&counts[1..]).rev() {
+                above += reach;
+                if above > 0 {
+                    *row = f64::from(above) / f64::from(sample_size);
+                }
+            }
+            row
+        };
+        counts.chunks_exact(of_one).map(proportions).collect()
     }
 }
 
@@ -209,26 +288,6 @@ impl RouletteWheel {
 pub fn normalize(values: &[f64]) -> Vec<f64> {
     let sum: f64 = values.iter().sum();
     values.iter().map(|v| v / sum).collect()
-}
-
-fn proportions_above_thresholds(lists: &mut [Vec<i32>], thresholds: &[f64]) -> Vec<Vec<f64>> {
-    let mut result = Vec::with_capacity(lists.len());
-    for list in lists.iter_mut() {
-        let mut row = vec![0.0; thresholds.len()];
-        list.sort_unstable();
-        let mut n = 0;
-        let mut j = 0;
-        while n < thresholds.len() && j < list.len() {
-            if thresholds[n] > list[j] as f64 {
-                j += 1;
-            } else {
-                row[n] = (list.len() - j) as f64 / list.len() as f64;
-                n += 1;
-            }
-        }
-        result.push(row);
-    }
-    result
 }
 
 fn het_alt_depth_distribution(n_max: usize) -> Vec<Vec<f64>> {
@@ -259,12 +318,11 @@ pub fn het_snp_sensitivity(
         .len()
         .min(MAX_CONSIDERED_DEPTH_HET_SENS + 1);
     let mut sampler = RouletteWheel::new(quality_distribution)?;
-    let mut quality_sums = sampler.sample_cumulative_sums(n_max, sample_size);
     let log_10 = jmath::math::log10(2.0);
     let thresholds: Vec<f64> = (0..n_max)
         .map(|n| 10.0 * (n as f64 * log_10 + log_odds_threshold))
         .collect();
-    let probability = proportions_above_thresholds(&mut quality_sums, &thresholds);
+    let probability = sampler.proportions_above_thresholds(&thresholds, sample_size);
     let alt = het_alt_depth_distribution(n_max);
     let mut result = 0.0;
     for n in 0..n_max {
@@ -338,6 +396,30 @@ mod tests {
                 count = 0;
                 assert_eq!(wheel.draw(), expected);
             }
+        }
+    }
+
+    #[test]
+    fn sums_are_counted_by_the_thresholds_they_reach() {
+        let mut weights = vec![0.0; 31];
+        (weights[2], weights[11], weights[30]) = (0.01, 0.2, 0.7);
+        let thresholds: Vec<f64> = (0..40).map(|n| 10.0 * (n as f64 * 0.3 + 3.0)).collect();
+        let mut wheel = RouletteWheel::new(&weights).unwrap();
+        let proportions = wheel.proportions_above_thresholds(&thresholds, 50);
+        let mut wheel = RouletteWheel::new(&weights).unwrap();
+        let mut expected = vec![vec![0.0; 40]; 40];
+        for _ in 0..50 {
+            let mut sum = 0;
+            for expected in &mut expected {
+                for (expected, &threshold) in expected.iter_mut().zip(&thresholds) {
+                    *expected += f64::from(u8::from(f64::from(sum) >= threshold));
+                }
+                sum += wheel.draw();
+            }
+        }
+        for (proportions, expected) in proportions.iter().zip(expected) {
+            let expected: Vec<f64> = expected.iter().map(|above| above / 50.0).collect();
+            assert_eq!(*proportions, expected);
         }
     }
 
