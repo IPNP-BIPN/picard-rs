@@ -12,13 +12,16 @@
 //! supplementary records, or cleared on both. `IGNORE_MISSING_MATES` decides whether a template
 //! with one end is passed through or refused.
 
+use std::sync::Mutex;
+
 use htsjdk_bam::record::BamRecord;
 use htsjdk_bam::text_parse::ValidationStringency;
 use picard_analysis::args::arg;
-use picard_analysis::bam_stream::{Input, Kept};
+use picard_analysis::bam_stream::{AsRead, Input, Kept};
 use picard_analysis::fix_mate_information::{
     fix_templates, needs_grouping, output_order, FixMateError, Options, SortOrder,
 };
+use picard_analysis::rewrite::Put;
 use picard_analysis::sort_sam::{self, sorting_args, Sorting};
 use picard_analysis::stream_output::Output;
 use picard_analysis::templates::fix_each;
@@ -78,34 +81,39 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             sorting_args(&args)?,
         ))
     };
-    let mut by_name = sorting(sort_sam::SortOrder::Queryname)?;
-    let mut records = records
-        .keeping_tags(&[b"HI"])
-        .without_sequences()
-        .lend_encoded(by_name.takes_encoded());
-    let mut grouped = None;
-    if needs_grouping(&header, &options) {
-        while let Some(mut read) = records.next_encoded() {
-            by_name.add_edited(&mut read, &[])?;
-        }
-        grouped = Some(by_name.into_sorted()?);
-    }
-    let next = |kept: &mut Kept| match &mut grouped {
-        Some(sorted) => sorted.next_over(kept),
-        None => Ok(records
-            .next_encoded()
-            .map(|mut read| read.keep(kept))
-            .is_some()),
+    let by_name = sorting(sort_sam::SortOrder::Queryname)?;
+    let records = records.keeping_tags(&[b"HI"]).without_sequences();
+    let (grouped, mut records) = if needs_grouping(&header, &options) {
+        let add = |_: &mut (), read: &mut AsRead, sorting: &mut dyn Put| sorting.put_as_read(read);
+        (Some(by_name.pour(records, (), add)?.0), None)
+    } else {
+        (None, Some(records.lend_encoded(by_name.takes_encoded())))
     };
-    // Each run of records sharing a name is a template, fixed as a whole.
-    let fix = |template: &mut [BamRecord]| {
-        fix_templates(
-            template,
-            options.add_mate_cigar,
-            options.ignore_missing_mates,
-        )
-        .unwrap_or_else(|e| refuse(e));
-        Ok::<(), Box<dyn std::error::Error>>(())
+    let mut next = |kept: &mut Kept| -> std::io::Result<bool> {
+        let read = records.as_mut().and_then(|records| records.next_encoded());
+        Ok(read.map(|mut read| read.keep(kept)).is_some())
+    };
+    // Each run of records sharing a name is a template, fixed as a whole. One that is refused ends
+    // the run, once the records have been gone through in turn up to it.
+    let refused = Mutex::new(None);
+    let fix = |next: &mut dyn FnMut(&mut Kept) -> std::io::Result<bool>, out: &mut dyn Put| {
+        let fix = |template: &mut [BamRecord]| {
+            fix_templates(
+                template,
+                options.add_mate_cigar,
+                options.ignore_missing_mates,
+            )
+            .map_err(|e| {
+                *refused.lock().expect("nothing panics with it") = Some(e);
+                Box::<dyn std::error::Error>::from("the templates end there")
+            })
+        };
+        fix_each(next, fix, |read, edits| out.put_edited(read, edits))
+    };
+    let check = || {
+        if let Some(e) = refused.lock().expect("nothing panics with it").take() {
+            refuse(e);
+        }
     };
     header.set_sort_order(output_order.name());
     match output_order {
@@ -114,18 +122,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         SortOrder::Queryname => {
             let mut out = Output::create(&output, &header, false)?;
             created.set(true);
-            fix_each(next, fix, |read, edits| out.write_edited(read, edits))?;
+            let fixed = match grouped {
+                Some(sorted) => sorted.edit_into(&mut out, fix),
+                None => fix(&mut next, &mut out),
+            };
+            check();
+            fixed?;
             out.finish_create_index()?;
-            return Ok(());
         }
         // Any other order is sorted by the writer, after every record is fixed, so a refusal
         // leaves no output.
         SortOrder::Coordinate => {
             let mut by_place = sorting(sort_sam::SortOrder::Coordinate)?;
-            fix_each(next, fix, |read, edits| {
-                Ok(by_place.add_edited(read, edits)?)
-            })?;
-            let sorted = by_place.into_sorted()?;
+            let sorted = match grouped {
+                Some(sorted) => sorted.edit_into_order(by_place, fix),
+                None => fix(&mut next, &mut by_place).and_then(|()| Ok(by_place.into_sorted()?)),
+            };
+            check();
+            let sorted = sorted?;
             let mut out = Output::create(&output, &header, false)?;
             sorted.write_to(&mut out)?;
             out.finish_create_index()?;

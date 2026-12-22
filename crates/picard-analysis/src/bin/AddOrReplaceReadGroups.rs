@@ -142,15 +142,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .sort_order()
                 .expect("coordinate and queryname both sort");
             // Stable, so records equal under the comparator keep input order (decision 0021).
-            let mut sorting = Sorting::new(order, &output, &header, sorting_args(&args)?);
-            let keep = records.keeping_tags(&[b"HI"]);
-            let mut records = keep
-                .without_sequences()
-                .lend_encoded(sorting.takes_encoded());
-            while let Some(mut read) = records.next_encoded() {
-                sorting.add_edited(&mut read, &stamp)?;
-            }
-            let sorted = sorting.into_sorted()?;
+            let sorting = Sorting::new(order, &output, &header, sorting_args(&args)?);
+            let records = records.keeping_tags(&[b"HI"]).without_sequences();
+            let (sorted, _) = sorting.pour(records, (), |_, read, sorting| {
+                sorting.put_edited(read, &stamp)
+            })?;
             let mut out = Output::create(&output, &header, false)?;
             sorted.write_to(&mut out)?;
             out
@@ -180,13 +176,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         None => {
             // Written as it is read.
             let mut out = Output::create(&output, &header, false)?;
-            let mut records = records
-                .keeping_tags(&[])
-                .without_sequences()
-                .lend_encoded(out.takes_encoded());
-            while let Some(mut read) = records.next_encoded() {
-                out.write_edited(&mut read, &stamp)?;
-            }
+            let records = records.keeping_tags(&[]).without_sequences();
+            out.pour(records, true, (), |_, read, out| {
+                out.put_edited(read, &stamp)
+            })?;
             out
         }
     };

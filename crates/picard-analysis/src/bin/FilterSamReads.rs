@@ -16,10 +16,11 @@ use htsjdk_bam::header::SamHeader;
 use htsjdk_bam::query_name;
 use htsjdk_bam::record::BamRecord;
 use picard_analysis::args::arg;
-use picard_analysis::bam_stream::Kept;
+use picard_analysis::bam_stream::{AsRead, Kept};
 use picard_analysis::filter_sam_reads::{
     aligned_pairwise_step, read_name_set, AlignedFilter, Step,
 };
+use picard_analysis::rewrite::Put;
 use picard_analysis::sort_sam::{sorting_args, SortOrder, Sorting};
 use picard_analysis::stream_output::Output;
 
@@ -347,6 +348,59 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "includeJavascript" => records,
         _ => records.without_sequences(),
     };
+    // What a filter that looks at each record on its own says of one.
+    let keeps = |record: &BamRecord| match filter.as_str() {
+        "includeReadList" | "excludeReadList" => {
+            let listed = names
+                .as_ref()
+                .is_some_and(|names| names.contains(record.read_name.as_str()));
+            Ok(listed == (filter == "includeReadList"))
+        }
+        // `TagFilter`: a read is kept when whether its tag's value is one of TAG_VALUE agrees with
+        // the filter's direction. The values are strings, so only a string tag can equal one.
+        "includeTagValues" | "excludeTagValues" => {
+            let tag = tag.as_deref().unwrap_or_default();
+            let listed = <&[u8; 2]>::try_from(tag.as_bytes())
+                .ok()
+                .is_some_and(|name| {
+                    matches!(record.tags.find(htsjdk_bam::tag::Tag::new(name)).as_deref(),
+                    Some(htsjdk_bam::tag::TagValue::Str(value)) if tag_values.contains(value))
+                });
+            Ok(listed == (filter == "includeTagValues"))
+        }
+        _ => paired_intervals
+            .as_ref()
+            .expect("parsed above")
+            .keeps(&input_header, record),
+    };
+    let alone = !matches!(
+        filter.as_str(),
+        "includeAligned" | "excludeAligned" | "includeJavascript"
+    );
+    // Such a filter goes over the records on every core, if there is nothing to throw at any.
+    let records = if alone && to_bam && !unsupported {
+        let pass = |_: &mut (), read: &mut AsRead, out: &mut dyn Put| match keeps(read.record)? {
+            true => out.put_as_read(read),
+            false => Ok(()),
+        };
+        let shared = match &sorting {
+            Some(sorting) => match sorting.pour_shared(records, (), pass) {
+                Ok(sorted) => {
+                    sorted?.0.write_to(&mut out)?;
+                    Ok(())
+                }
+                Err(records) => Err(records),
+            },
+            None if straight => out.pour_shared(records, (), pass)?.map(drop),
+            None => Err(records),
+        };
+        match shared {
+            Ok(()) => return out.finish_create_index(),
+            Err(records) => records,
+        }
+    } else {
+        records
+    };
     let mut records = records.lend_encoded(to_bam);
     let mut last_written: Option<BamRecord> = None;
     let mut write = |kept: &mut Kept| -> Result<(), Box<dyn std::error::Error>> {
@@ -385,12 +439,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         let record = &held.record;
         let keep = match filter.as_str() {
-            "includeReadList" | "excludeReadList" => {
-                let listed = names
-                    .as_ref()
-                    .is_some_and(|names| names.contains(record.read_name.as_str()));
-                Ok(listed == (filter == "includeReadList"))
-            }
             "includeAligned" | "excludeAligned" => {
                 let which = if filter == "includeAligned" {
                     AlignedFilter::IncludeAligned
@@ -419,28 +467,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }),
                 }
             }
-            // `TagFilter`, record by record: a read is kept when whether its tag's value is one
-            // of TAG_VALUE agrees with the filter's direction. The values are strings, so only a
-            // string tag can equal one.
-            "includeTagValues" | "excludeTagValues" => {
-                let tag = tag.as_deref().unwrap_or_default();
-                let listed = <&[u8; 2]>::try_from(tag.as_bytes())
-                    .ok()
-                    .is_some_and(|name| {
-                        matches!(record.tags.find(htsjdk_bam::tag::Tag::new(name)).as_deref(),
-                        Some(htsjdk_bam::tag::TagValue::Str(value)) if tag_values.contains(value))
-                    });
-                Ok(listed == (filter == "includeTagValues"))
-            }
             "includeJavascript" => javascript_filter
                 .as_mut()
                 .expect("built above")
                 .accept_read(record, &input_header)
                 .map_err(|_| String::new()),
-            _ => paired_intervals
-                .as_ref()
-                .expect("parsed above")
-                .keeps(&input_header, record),
+            _ => keeps(record),
         };
         match keep {
             Ok(true) => {
@@ -484,14 +516,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 ReadsFile::create(reads_temporary.clone()).unwrap_or_else(|e| fail(&e.to_string())),
             );
         }
-        for record in sorting.into_sorted()? {
-            let record = record?;
-            out.write(&record)?;
-            if let Some(reads) = &mut reads {
+        let sorted = sorting.into_sorted()?;
+        if let Some(reads) = &mut reads {
+            for record in sorted {
+                let record = record?;
+                out.write(&record)?;
                 reads
                     .write(&header, &record)
                     .unwrap_or_else(|e| fail(&e.to_string()));
             }
+        } else {
+            sorted.write_to(&mut out)?;
         }
     }
     // `cram_output::write`: a CRAM takes `CREATE_INDEX` from the command line, a BAM no index.

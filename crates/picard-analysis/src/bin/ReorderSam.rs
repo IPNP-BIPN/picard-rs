@@ -15,11 +15,14 @@
 //! not carry a dictionary, so the `.dict` beside it is what is opened. Passing `ref.fasta` and
 //! reading `ref.dict` is not a shortcut here, it is the reference's own rule.
 
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+
 use htsjdk_bam::record::BamRecord;
 use htsjdk_bam::text_parse::ValidationStringency;
 use picard_analysis::args::{arg, flag};
 use picard_analysis::bam_stream::{AsRead, Input};
 use picard_analysis::reorder_sam::{reorder_header, reorder_record, stays, Options};
+use picard_analysis::rewrite::Put;
 use picard_analysis::sort_sam::{sorting_args, Sorting};
 use picard_analysis::stream_output::Output;
 
@@ -55,6 +58,14 @@ fn reorder(read: &mut AsRead, new_index: &[i32]) -> Option<BamRecord> {
     whole
 }
 
+/// Records that one thread had in turn: the first, the last, and the number of the one after.
+#[derive(Clone)]
+struct Stretch {
+    next: u64,
+    first: BamRecord,
+    last: BamRecord,
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     picard_analysis::argument_check::check("ReorderSam");
     picard_analysis::output::install();
@@ -80,50 +91,66 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut out = Output::create(&output, &out_header, false)?;
     // The presorted=false writer re-sorts by the header's sort order, stably, so records already
     // in that order are written as they come. One that is not starts the output again, sorted.
-    let mut previous: Option<BamRecord> = None;
-    let mut in_order = true;
-    let mut records = records
-        .keeping_tags(&[b"HI"])
-        .without_sequences()
-        .lend_encoded(out.takes_encoded());
-    while let Some(mut read) = records.next_encoded() {
-        let mut whole = reorder(&mut read, &new_index);
-        let record = whole.as_mut().unwrap_or(read.record);
-        if let (Some(order), Some(previous)) = (sort, &previous) {
-            if order.comparator()(previous, record) == std::cmp::Ordering::Greater {
-                in_order = false;
-                break;
+    let turned = AtomicBool::new(false);
+    let after = |before: &BamRecord, record: &BamRecord| {
+        sort.is_some_and(|order| order.comparator()(before, record) == std::cmp::Ordering::Greater)
+    };
+    let in_order = |stretches: &mut Vec<Stretch>, read: &mut AsRead, out: &mut dyn Put| {
+        let whole = reorder(read, &new_index);
+        let record = whole.as_ref().unwrap_or(read.record);
+        let last = stretches.last_mut().filter(|last| last.next == read.number);
+        if turned.load(Relaxed) || last.as_ref().is_some_and(|last| after(&last.last, record)) {
+            turned.store(true, Relaxed);
+            return Err("not in order".into());
+        }
+        match &whole {
+            Some(whole) => out.put(whole)?,
+            None => out.put_as_read(read)?,
+        }
+        let mut record = whole.unwrap_or_else(|| std::mem::take(read.record));
+        match last {
+            Some(last) => {
+                std::mem::swap(&mut last.last, &mut record);
+                last.next += 1;
+                *read.record = record;
             }
+            None => stretches.push(Stretch {
+                next: read.number + 1,
+                first: record.clone(),
+                last: record,
+            }),
         }
-        if let Some(whole) = whole {
-            out.write(&whole)?;
-            previous = Some(whole);
-        } else {
-            out.write_as_read(&mut read)?;
-            std::mem::swap(read.record, previous.get_or_insert_default());
-        }
+        Ok(())
+    };
+    let records = records.keeping_tags(&[b"HI"]).without_sequences();
+    let poured = out.pour(records, true, Vec::new(), in_order);
+    if !turned.load(Relaxed) {
+        let mut stretches = poured?.concat();
+        stretches.sort_unstable_by_key(|stretch| stretch.next);
+        let turns = stretches
+            .windows(2)
+            .any(|two| after(&two[0].last, &two[1].first));
+        turned.store(turns, Relaxed);
     }
-    drop(records);
-    if !in_order {
+    if turned.load(Relaxed) {
         drop(out);
         let order = sort.expect("only a sorting writer finds records out of order");
-        let mut sorting = Sorting::new(order, &output, &out_header, sorting_args(&args)?);
+        let sorting = Sorting::new(order, &output, &out_header, sorting_args(&args)?);
         let again = if streamed {
             Input::reopen(&input, true)?
         } else {
             Input::open_with(&input, ValidationStringency::Lenient)?
         };
-        let mut records = (again.into_parts().1)
-            .keeping_tags(&[b"HI"])
-            .without_sequences()
-            .lend_encoded(sorting.takes_encoded());
-        while let Some(mut read) = records.next_encoded() {
-            match reorder(&mut read, &new_index) {
-                Some(whole) => sorting.add(whole)?,
-                None => sorting.add_edited(&mut read, &[])?,
-            }
-        }
-        let sorted = sorting.into_sorted()?;
+        let records = again.into_parts().1.keeping_tags(&[b"HI"]);
+        let (sorted, _) =
+            sorting.pour(
+                records.without_sequences(),
+                (),
+                |_, read, sorting| match reorder(read, &new_index) {
+                    Some(whole) => sorting.put(&whole),
+                    None => sorting.put_as_read(read),
+                },
+            )?;
         out = Output::create(&output, &out_header, false)?;
         sorted.write_to(&mut out)?;
     }

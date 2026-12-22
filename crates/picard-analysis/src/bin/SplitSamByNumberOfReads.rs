@@ -14,6 +14,7 @@ use std::io::Read;
 use htsjdk_bam::record::BamRecord;
 use htsjdk_bam::sam_file::write_sam;
 use picard_analysis::args::arg;
+use picard_analysis::bam_stream::AsRead;
 use picard_analysis::split_sam_by_number_of_reads::{
     split_records, split_sam_by_number_of_reads, Shards, SplitOptions,
 };
@@ -89,11 +90,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if !cram_input && options.total_reads_in_input >= 0 {
         // Picard counts the records in a pass of its own, unless it is told how many there are.
         let (counted, records) = if options.total_reads_in_input == 0 {
-            let (mut records, mut counted) =
-                (records.keeping_tags(&[]).without_sequences().lend(), 0);
-            while records.next_record().is_some() {
-                counted += 1;
-            }
+            let count = |counted: &mut i64, _: &mut AsRead| {
+                *counted += 1;
+                true
+            };
+            let records = records.keeping_tags(&[]).without_sequences();
+            let counted = match records.fold(false, || 0, count) {
+                Ok(counted) => counted.into_iter().sum(),
+                Err(records) => {
+                    let (mut records, mut counted) = (records.lend(), 0);
+                    while records.next_record().is_some() {
+                        counted += 1;
+                    }
+                    counted
+                }
+            };
             let again = picard_analysis::bam_stream::Input::reopen(&input, streamed)?;
             (counted, again.into_parts().1)
         } else {
