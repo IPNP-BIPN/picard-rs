@@ -135,7 +135,7 @@ impl Tree {
 /// One entry of a bucket: its spread hash, the number it was linked under, which its tree knows it
 /// by, and what it carries.
 pub(crate) struct Entry<T> {
-    hash: u32,
+    pub(crate) hash: u32,
     number: usize,
     pub(crate) item: T,
 }

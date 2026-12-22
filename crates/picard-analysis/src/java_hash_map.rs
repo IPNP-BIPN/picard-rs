@@ -89,16 +89,20 @@ impl<V> JavaHashMap<V> {
     }
 
     /// Where a key is: its bucket and its place in it, or `None`, which is also the answer of a
-    /// map that has no table yet.
-    fn find(&self, key: &str) -> Option<(usize, usize)> {
+    /// map that has no table yet. The caller has hashed the key, once for the search and the
+    /// insertion.
+    fn find(&self, hash: u32, key: &str) -> Option<(usize, usize)> {
         if self.table.buckets.is_empty() {
             return None;
         }
-        let index = self.table.index(spread(string_hash_code(key)));
+        let index = self.table.index(hash);
         // `position` is the index of the first matching entry, or `None`; the `?` returns `None`
-        // from `find` when the key is not in its bucket.
+        // from `find` when the key is not in its bucket. Most entries of a bucket are told apart
+        // by their hashes, so a name is read only where it is most likely the one asked for.
         let entries = &self.table.buckets[index].entries;
-        let at = entries.iter().position(|e| e.item.0 == key)?;
+        let at = entries
+            .iter()
+            .position(|e| e.hash == hash && e.item.0 == key)?;
         Some((index, at))
     }
 
@@ -109,14 +113,14 @@ impl<V> JavaHashMap<V> {
     /// at the thirteenth entry. A replaced value keeps its entry's place in the bucket. Used where
     /// the reference calls `put`, `ValidateSamFile`'s map of reads waiting for a mate among them.
     pub fn put(&mut self, key: &str, value: V) {
+        // The table is told the hash rather than the key: it serves sets of anything.
+        let hash = spread(string_hash_code(key));
         // `if let Some(..) = ...` runs the block only when the search found an entry; `item.1` is
         // the pair's second field, the value.
-        if let Some((index, at)) = self.find(key) {
+        if let Some((index, at)) = self.find(hash, key) {
             self.table.buckets[index].entries[at].item.1 = value;
             return;
         }
-        // The table is told the hash rather than the key: it serves sets of anything.
-        let hash = spread(string_hash_code(key));
         self.table.link(hash, (key.to_string(), value), Link::Put);
     }
 
@@ -131,13 +135,13 @@ impl<V> JavaHashMap<V> {
     /// AccumulateVariantCallingMetrics and the UMI and library maps of
     /// UmiAwareMarkDuplicatesWithMateCigar.
     pub fn insert_front_if_absent(&mut self, key: &str, value: V) {
-        if self.find(key).is_some() {
+        let hash = spread(string_hash_code(key));
+        if self.find(hash, key).is_some() {
             if self.table.too_full() {
                 self.table.grow();
             }
             return;
         }
-        let hash = spread(string_hash_code(key));
         self.table
             .link(hash, (key.to_string(), value), Link::Compute);
     }
@@ -147,14 +151,14 @@ impl<V> JavaHashMap<V> {
     /// The entry is unlinked from its bucket and the others keep their order, as Java's unlinking
     /// of a chain node does. `None` when the key is absent, Java's `null`.
     pub fn remove(&mut self, key: &str) -> Option<V> {
-        let (index, at) = self.find(key)?;
+        let (index, at) = self.find(spread(string_hash_code(key)), key)?;
         self.table.size -= 1;
         // `.1` is the pair's second field, the value; its key is dropped here.
         Some(self.table.buckets[index].remove(at).1)
     }
 
     pub fn contains_key(&self, key: &str) -> bool {
-        self.find(key).is_some()
+        self.find(spread(string_hash_code(key)), key).is_some()
     }
 
     /// The map's entries in ITERATION order: buckets by index, each bucket in insertion order
