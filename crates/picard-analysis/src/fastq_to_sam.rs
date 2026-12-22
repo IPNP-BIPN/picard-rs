@@ -587,10 +587,16 @@ pub fn fastq_records<'a>(
                 read.read_name.unwrap_or_default()
             ));
         }
+        // `SAMRecord.setReadString` keeps them as `SAMUtils.normalizeBases` makes them.
+        let mut read_bases = read.read_string.unwrap_or_default().into_bytes();
+        for base in &mut read_bases {
+            let upper = base.to_ascii_uppercase();
+            *base = if upper == b'.' { b'N' } else { upper };
+        }
         Ok(BamRecord {
             read_name: name,
             flags,
-            read_bases: read.read_string.unwrap_or_default().into_bytes(),
+            read_bases,
             base_qualities: qualities,
             tags: tags.clone(),
             ..Default::default()
@@ -654,6 +660,35 @@ pub fn fastq_records<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Picard 3.5.0 writes the read of `@a/1\nacgtnRYK.\n+\nIIIIIIIII\n` as `ACGTNRYKN`.
+    #[test]
+    fn the_bases_are_those_picard_keeps() {
+        let text = "@a/1\nacgtnRYK.\n+\nIIIIIIIII\n";
+        let fastq = FastqSource::Text(text.to_string());
+        let options = FullOptions {
+            read_group_name: "A".into(),
+            sample_name: "s".into(),
+            sort_order: "queryname".into(),
+            library_name: None,
+            platform: None,
+            platform_unit: None,
+            sequencing_center: None,
+            predicted_insert_size: None,
+            description: None,
+            run_date: None,
+            platform_model: None,
+            program_group: None,
+            comments: Vec::new(),
+            min_q: 0,
+            max_q: 93,
+            quality_format: "Standard".into(),
+            allow_and_ignore_empty_lines: false,
+        };
+        let mut records = fastq_records(&fastq, None, &options).unwrap();
+        let record = records.next().unwrap().unwrap();
+        assert_eq!(record.read_bases, b"ACGTNRYKN");
+    }
 
     /// A FASTQ read from its file four lines at a time gives the records, and the refusal, the
     /// text held whole gives.
