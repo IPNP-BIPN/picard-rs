@@ -30,7 +30,7 @@
 //! writer sorts them; a symbolic site is left out; and `MISSING_SITES_HOM_REF` turns an unread truth
 //! genotype into a hom-ref rather than a no-call, the second place that flag changes an answer.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::io::Write;
 
 use htsjdk_metrics::file::{MetricBean, MetricsFile, Value as MetricValue};
@@ -48,8 +48,7 @@ use picard_analysis::genotype_concordance::{
     HOM_VAR_TRUTH_STATES, NO_CALL_STRING, OUTPUT_VCF_CALL_SAMPLE_NAME, OUTPUT_VCF_FILE_EXTENSION,
     OUTPUT_VCF_TRUTH_SAMPLE_NAME, TRUTH_DECLARATION_ORDER, VAR_CALL_STATES, VAR_TRUTH_STATES,
 };
-use picard_analysis::java_hash_map::string_hash_code;
-use picard_analysis::java_hash_table::order_of_puts;
+use picard_analysis::header_line_set::in_hash_set_order;
 use picard_analysis::metrics_cli::{refuse_validation, thrown};
 use picard_analysis::stream_output::check_file_is_readable;
 use picard_analysis::vcf_io::{die, VcfReader};
@@ -442,46 +441,6 @@ fn dictionary(header: &htsjdk_vcf::header::VcfHeader) -> Vec<(String, i64)> {
         .collect()
 }
 
-/// `VCFContigHeaderLine.hashCode`.
-fn contig_hash_code(index: i32, fields: &[(String, String)]) -> i32 {
-    let name = fields.iter().find(|(key, _)| key == "ID");
-    let generic_fields = fields.iter().fold(0i32, |sum, (key, value)| {
-        sum.wrapping_add(string_hash_code(key) ^ string_hash_code(value))
-    });
-    // The line's own value is empty, and its hash code zero.
-    [
-        0,
-        name.map_or(0, |(_, name)| string_hash_code(name)),
-        generic_fields,
-        index,
-    ]
-    .into_iter()
-    .fold(string_hash_code("contig"), |hash, part| {
-        hash.wrapping_mul(31).wrapping_add(part)
-    })
-}
-
-/// The lines in the order a `HashSet<VCFHeaderLine>` gives them back. It shows where the two files
-/// give different contigs at one index: the `TreeSet` the header is written from keeps the one it
-/// is given first. A contig hashes its text alone; the other lines hash an enum's identity too,
-/// another number in each JVM, so theirs only has to be spread as well.
-fn in_hash_set_order(lines: Vec<HeaderLine>) -> Vec<HeaderLine> {
-    let version = HeaderLine::Unstructured {
-        key: "fileformat".to_string(),
-        value: "VCFv4.2".to_string(),
-    };
-    let mut seen = HashSet::new();
-    let hashed = std::iter::once(version).chain(lines).filter_map(|line| {
-        let text = line.render();
-        let (hash_code, index) = match &line {
-            HeaderLine::Contig { index, fields } => (contig_hash_code(*index, fields), *index),
-            _ => (string_hash_code(&text), -1),
-        };
-        seen.insert((index, text)).then_some((hash_code, line))
-    });
-    order_of_puts(hashed, 16)
-}
-
 /// The `OUTPUT_VCF` writer: `VariantContextWriterBuilder` with `ALLOW_MISSING_FIELDS_IN_HEADER`
 /// and `INDEX_ON_THE_FLY` over a `.vcf.gz`, so a BGZF file and a tabix index beside it.
 struct OutputVcf {
@@ -518,7 +477,7 @@ impl OutputVcf {
             CONTINGENCY_STATE_DESCRIPTION,
         ));
         let header = VcfHeader {
-            lines: in_hash_set_order(lines),
+            lines: in_hash_set_order(lines, 0),
             samples: vec![
                 OUTPUT_VCF_CALL_SAMPLE_NAME.to_string(),
                 OUTPUT_VCF_TRUTH_SAMPLE_NAME.to_string(),

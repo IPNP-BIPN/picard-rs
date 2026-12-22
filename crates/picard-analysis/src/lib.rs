@@ -113,6 +113,7 @@ pub mod gc_bias_collector;
 pub mod genotype_concordance;
 pub mod gtc_to_vcf;
 pub mod haplotype_map;
+pub mod header_line_set;
 pub mod illumina_arrays;
 pub mod illumina_dir;
 pub mod illumina_files;
