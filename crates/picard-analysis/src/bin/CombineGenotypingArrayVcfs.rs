@@ -15,7 +15,7 @@ use htsjdk_vcf::header::{HeaderLine, VcfHeader};
 use htsjdk_vcf::merge::{smart_merge_headers, Source};
 use htsjdk_vcf::variant::{Value, VariantContext};
 use picard_analysis::combine_genotyping_array_vcfs::{
-    check_attributes, check_step, sample_list, Refusal, Site,
+    attribute_must_agree, check_attributes, check_step, sample_list, Refusal, Site, DEPTH_KEY,
 };
 use picard_analysis::fingerprint::reference_path;
 use picard_analysis::metrics_cli::{thrown, Args};
@@ -94,19 +94,46 @@ fn refuse(r: &Refusal) -> String {
     format!("{}: {}", r.class(), r.message())
 }
 
+/// Whether `other` is plainly at the site of `first` with the same attributes, which the checks of
+/// the two [`Site`]s then have nothing to say against.
+fn agrees(first: &VariantContext, other: &VariantContext) -> bool {
+    /// Whether two values are one text; `false` where only their texts can tell.
+    fn same(a: &Value, b: &Value) -> bool {
+        match (a, b) {
+            (Value::List(a), Value::List(b)) => {
+                a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same(a, b))
+            }
+            (Value::Double(_), _) => false,
+            _ => a == b,
+        }
+    }
+    let attributes = |(first, other): (&(String, Value), &(String, Value))| {
+        first.0 == other.0
+            && (same(&first.1, &other.1) || !attribute_must_agree(&first.0))
+            && first.0 != DEPTH_KEY
+    };
+    first.start == other.start
+        && first.contig == other.contig
+        && first.id == other.id
+        && first.alleles == other.alleles
+        && first.attributes.len() == other.attributes.len()
+        && (first.attributes.iter().zip(&other.attributes)).all(attributes)
+}
+
 /// `merge`.
-fn merge(step: &[&VariantContext]) -> Result<VariantContext, String> {
-    let first = step[0];
-    let first_site = site(first);
-    let mut out = first.clone();
-    out.genotypes = Vec::new().into();
+fn merge(step: Vec<Record>) -> Result<VariantContext, String> {
+    let mut step: Vec<VariantContext> = step.into_iter().map(|record| record.variant).collect();
+    let mut genotypes = Vec::new();
     let mut filters: Vec<String> = Vec::new();
     let mut applied = false;
     let mut log10 = None;
-    for vc in step {
-        let other = site(vc);
-        check_step(&first_site, &other).map_err(|r| refuse(&r))?;
-        out.genotypes.extend(vc.genotypes.iter().cloned());
+    for at in 0..step.len() {
+        let sites = (!agrees(&step[0], &step[at])).then(|| (site(&step[0]), site(&step[at])));
+        if let Some((first, other)) = &sites {
+            check_step(first, other).map_err(|r| refuse(&r))?;
+        }
+        genotypes.extend(std::mem::take(&mut step[at].genotypes));
+        let vc = &step[at];
         if log10.is_none() && vc.has_log10_p_error() {
             log10 = Some(vc.log10_p_error);
         }
@@ -118,9 +145,13 @@ fn merge(step: &[&VariantContext]) -> Result<VariantContext, String> {
                 }
             }
         }
-        check_attributes(&first_site, &other).map_err(|r| refuse(&r))?;
+        if let Some((first, other)) = &sites {
+            check_attributes(first, other).map_err(|r| refuse(&r))?;
+        }
     }
-    out.log10_p_error = log10.unwrap_or(first.log10_p_error);
+    let mut out = step.swap_remove(0);
+    out.genotypes = genotypes.into();
+    out.log10_p_error = log10.unwrap_or(out.log10_p_error);
     filters.sort();
     out.filters = if applied { Some(filters) } else { None };
     let counts = calculate_chromosome_counts(&out, false, &[]);
@@ -234,8 +265,7 @@ fn main() {
             }
             break;
         }
-        let present: Vec<&VariantContext> = current.iter().flatten().map(|r| &r.variant).collect();
-        match merge(&present) {
+        match merge(current.into_iter().flatten().collect()) {
             Ok(vc) => {
                 let record = Record {
                     variant: vc,
