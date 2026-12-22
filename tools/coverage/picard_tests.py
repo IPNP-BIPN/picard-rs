@@ -33,7 +33,7 @@ fdlibm on every other platform and the port's on all of them (htsjdk-rs decision
 matches then is counted, and counted again as `fdlibm`. All five are declared in
 `run_array.NORMALISATIONS`, and `normalised` lists the rules a row or a tool went through.
 
-    # the captured blobs, by content digest (a release asset; see the workflow's job)
+    # the captured blobs, by content digest (two release assets; see the workflow's job)
     python3 tools/coverage/picard_tests.py run --picard picard-src --inputs picard-inputs \
         --port-dir target/release --shard 0/16
     python3 tools/coverage/picard_tests.py merge shard-*.json      # -> picard_tests/measured.json
