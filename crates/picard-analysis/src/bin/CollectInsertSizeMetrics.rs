@@ -20,7 +20,8 @@
 
 use picard_analysis::args::arg;
 use picard_analysis::insert_size::{Distributors, Options};
-use picard_analysis::single_pass_rejections::{check_sort_order, walk_reference, SortOrder};
+use picard_analysis::single_pass_driver::tally;
+use picard_analysis::single_pass_rejections::check_header;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     picard_analysis::argument_check::check("CollectInsertSizeMetrics");
@@ -84,7 +85,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // A run that is not split by read group has no use for a read's own.
     let split = levels.iter().any(|level| level != "ALL_READS");
-    let (header, records) = picard_analysis::bam_stream::Input::open(&input)?
+    let (header, records) = picard_analysis::bam_stream::Input::open_to_fold(&input)?
         .keeping_tags(if split { &[b"MC", b"RG"] } else { &[b"MC"] })
         .into_parts();
     picard_analysis::metrics_cli::check_reference_dictionary(
@@ -93,45 +94,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         arg(&args, "REFERENCE_SEQUENCE=").as_deref(),
     );
 
-    let found = match header.attributes.get("SO") {
-        Some("coordinate") => SortOrder::Coordinate,
-        Some("queryname") => SortOrder::Queryname,
-        Some("duplicate") => SortOrder::Duplicate,
-        Some("unsorted") => SortOrder::Unsorted,
-        _ => SortOrder::Unknown,
-    };
-    if let Err(rejection) = check_sort_order(&input, found, flag("ASSUME_SORTED=", true)) {
-        eprintln!("Exception in thread \"main\" {}", rejection.thrown());
-        std::process::exit(1);
-    }
+    check_header(&input, &header, flag("ASSUME_SORTED=", true));
     let with_reference = arg(&args, "REFERENCE_SEQUENCE=").is_some() || arg(&args, "R=").is_some();
-    let mut distributors = Distributors::new(&levels, &header, options);
-    let mut current: Option<i32> = None;
-    let mut count = 0i64;
-    let mut records = records.without_sequences().lend();
-    while let Some(record) = records.next_record() {
-        if with_reference && record.reference_index != -1 {
-            match walk_reference(current, record.reference_index) {
-                Ok(next) => current = Some(next),
-                Err(rejection) => {
-                    eprintln!("Exception in thread \"main\" {}", rejection.thrown());
-                    std::process::exit(1);
-                }
-            }
-        }
-        if let Err(thrown) = distributors.accept(&header, record) {
-            eprintln!("Exception in thread \"main\" {thrown}");
-            std::process::exit(1);
-        }
-        count += 1;
-        if stop_after > 0 && count >= stop_after {
-            break;
-        }
-        // `usesNoRefReads()` is false: the unmapped reads at the end are not walked.
-        if record.reference_index == -1 {
-            break;
-        }
-    }
+    let new = Distributors::new(&levels, &header, options);
+    let records = records.without_sequences();
+    let distributors = tally(&header, records, with_reference, stop_after, new);
 
     let headers = picard_analysis::command_line::default_headers("CollectInsertSizeMetrics");
     if let Some(failure) = distributors.write(

@@ -25,9 +25,13 @@
 //! any first-end data**, not the read length. On uniform input the two coincide; on a file of
 //! mixed lengths they do not.
 
+use htsjdk_bam::header::SamHeader;
 use htsjdk_bam::record::BamRecord;
 use htsjdk_bam::tag::{Tag, TagValue};
 use htsjdk_metrics::file::{Histogram as OutHistogram, MetricBean, Value};
+
+use crate::bam_stream::AsRead;
+use crate::single_pass_driver::Tally;
 
 const READ_PAIRED: u16 = 0x1;
 const READ_UNMAPPED: u16 = 0x4;
@@ -103,7 +107,7 @@ fn fastq_to_phred(s: &str) -> Vec<u8> {
 /// exist for a flow-space method on the same class. Not porting them is a deliberate omission
 /// rather than an oversight, and it is recorded here so a later reader does not have to
 /// rediscover that the field is unused.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 struct QualityByCycle {
     use_original_qualities: bool,
     first: QualitySums,
@@ -111,7 +115,7 @@ struct QualityByCycle {
 }
 
 /// One end's qualities summed by cycle.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 struct QualitySums {
     /// How many reads there are of each length.
     lengths: Vec<i64>,
@@ -145,6 +149,26 @@ impl QualitySums {
             *total += i64::from(std::mem::take(few));
         }
         self.reads = 0;
+    }
+}
+
+/// Adds `more` to `sums`, which are of as many cycles at least afterwards.
+fn add_sums(sums: &mut Vec<i64>, more: &[i64]) {
+    if sums.len() < more.len() {
+        sums.resize(more.len(), 0);
+    }
+    sums.iter_mut()
+        .zip(more)
+        .for_each(|(sum, more)| *sum += more);
+}
+
+impl QualitySums {
+    fn merge(&mut self, mut other: QualitySums) {
+        self.settle();
+        other.settle();
+        add_sums(&mut self.lengths, &other.lengths);
+        add_sums(&mut self.totals, &other.totals);
+        self.few.resize(self.lengths.len(), 0);
     }
 }
 
@@ -227,7 +251,7 @@ impl QualityByCycle {
 }
 
 /// `MeanQualityByCycle`.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct MeanQualityByCycle {
     pub pf_reads_only: bool,
     pub aligned_reads_only: bool,
@@ -242,6 +266,20 @@ impl Default for MeanQualityByCycle {
             aligned_reads_only: false,
             q: QualityByCycle::new(false),
             oq: QualityByCycle::new(true),
+        }
+    }
+}
+
+impl Tally for MeanQualityByCycle {
+    fn accept(&mut self, _: &SamHeader, read: &AsRead) -> Result<(), String> {
+        self.accept(read.record);
+        Ok(())
+    }
+
+    fn merge(&mut self, other: Self) {
+        for (all, part) in [(&mut self.q, other.q), (&mut self.oq, other.oq)] {
+            all.first.merge(part.first);
+            all.second.merge(part.second);
         }
     }
 }
@@ -307,7 +345,7 @@ impl MetricBean for BaseDistributionByCycleMetrics {
 }
 
 /// `CollectBaseDistributionByCycle`.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct CollectBaseDistributionByCycle {
     pub pf_reads_only: bool,
     pub aligned_reads_only: bool,
@@ -316,7 +354,7 @@ pub struct CollectBaseDistributionByCycle {
 }
 
 /// One end's bases counted by cycle.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 struct BaseCounts {
     /// How many reads there are of each length.
     lengths: Vec<i64>,
@@ -399,6 +437,32 @@ impl BaseCounts {
             last = i;
         }
         last
+    }
+}
+
+impl BaseCounts {
+    fn merge(&mut self, mut other: BaseCounts) {
+        self.settle();
+        other.settle();
+        add_sums(&mut self.lengths, &other.lengths);
+        for (totals, more) in self.totals.iter_mut().zip(&other.totals) {
+            add_sums(totals, more);
+        }
+        for few in &mut self.few {
+            few.resize(self.lengths.len(), 0);
+        }
+    }
+}
+
+impl Tally for CollectBaseDistributionByCycle {
+    fn accept(&mut self, _: &SamHeader, read: &AsRead) -> Result<(), String> {
+        self.accept(read.record);
+        Ok(())
+    }
+
+    fn merge(&mut self, other: Self) {
+        self.first.merge(other.first);
+        self.second.merge(other.second);
     }
 }
 

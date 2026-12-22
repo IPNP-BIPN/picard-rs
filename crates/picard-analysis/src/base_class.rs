@@ -132,6 +132,7 @@ pub fn fastq_to_phred(text: &str) -> Vec<u8> {
 }
 
 /// Counts of each byte value below `N`, which the qualities of many reads are added to.
+#[derive(Clone)]
 pub struct ByteCounts<const N: usize> {
     /// In any of four lists: a byte is often the one beside it, and a count waits for the one before
     /// it in the same place.
@@ -185,6 +186,13 @@ impl<const N: usize> ByteCounts<N> {
     /// Adds to the count of one value.
     pub fn add_to(&mut self, value: u8, count: i64) {
         self.counts[0][usize::from(value)] += count;
+    }
+
+    /// Adds the counts of others.
+    pub fn merge(&mut self, other: &Self) {
+        for value in 0..N {
+            self.counts[0][value] += other.of(value);
+        }
     }
 
     pub fn of(&self, value: usize) -> i64 {

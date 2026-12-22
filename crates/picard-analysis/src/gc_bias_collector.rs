@@ -11,6 +11,8 @@
 //!
 //! Ported from `picard.analysis.GcBiasMetricsCollector` at tag 3.4.0.
 
+use std::sync::Arc;
+
 use htsjdk_bam::alignment_block::alignment_blocks;
 use htsjdk_bam::header::SamHeader;
 use htsjdk_bam::record::BamRecord;
@@ -55,6 +57,7 @@ impl Level {
 }
 
 /// `PerUnitGcBiasMetricsCollector`: one unit's counters, with and without duplicates.
+#[derive(Clone)]
 struct Unit {
     level: Level,
     /// The `gcData` key: the read group's platform unit, library, sample, or `All_Reads`.
@@ -64,6 +67,7 @@ struct Unit {
     logged: usize,
 }
 
+#[derive(Clone)]
 struct Distributor {
     level: Level,
     /// `LinkedHashMap<String, collector>`: insertion order is header order.
@@ -230,10 +234,12 @@ pub struct Options {
 }
 
 /// One run's collector: every level's units, and each contig's GC windows.
+#[derive(Clone)]
 pub struct GcBiasCollector {
     distributors: Vec<Distributor>,
     windows_by_gc: Vec<i32>,
-    gcs: Vec<WindowGcs>,
+    /// Of the reference, so the same in every copy.
+    gcs: Arc<Vec<WindowGcs>>,
     window: i32,
     bisulfite: bool,
     ignore_duplicates: bool,
@@ -304,7 +310,7 @@ impl GcBiasCollector {
         GcBiasCollector {
             distributors,
             windows_by_gc,
-            gcs,
+            gcs: Arc::new(gcs),
             window: options.window,
             bisulfite: options.bisulfite,
             ignore_duplicates,
@@ -382,6 +388,30 @@ impl GcBiasCollector {
             }
         }
         Ok(())
+    }
+
+    /// Whether the read counts for the same wherever it is: of those without bases, the first
+    /// hundred of each unit do not count.
+    pub fn in_any_order(record: &BamRecord) -> bool {
+        !record.read_bases.is_empty()
+    }
+
+    /// Adds what a copy, taken before the first record, collected of other records.
+    pub fn merge(&mut self, other: GcBiasCollector) {
+        for (distributor, more) in self.distributors.iter_mut().zip(other.distributors) {
+            for (key, unit) in more.units {
+                // The unit of no name may have been met by one of the two only.
+                match distributor.units.iter_mut().find(|(k, _)| *k == key) {
+                    Some((_, all)) => {
+                        all.all.merge(&unit.all);
+                        if let (Some(all), Some(more)) = (&mut all.unique, &unit.unique) {
+                            all.merge(more);
+                        }
+                    }
+                    None => distributor.units.push((key, unit)),
+                }
+            }
+        }
     }
 
     /// `finish`: every level's units, each with its ALL rows and then its UNIQUE ones, as the

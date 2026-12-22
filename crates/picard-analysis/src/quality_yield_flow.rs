@@ -169,6 +169,7 @@ use htsjdk_bam::record::BamRecord;
 use htsjdk_bam::tag::{Tag, TagValue};
 use htsjdk_metrics::file::{Histogram, MetricBean, Value};
 
+use crate::bam_stream::AsRead;
 use crate::base_class::ByteCounts;
 use crate::flow_based::{FlowArguments, FlowBasedRead, FlowReadGroupInfo, KnownQualities};
 use crate::series_stats::SeriesStats;
@@ -208,6 +209,7 @@ impl MetricBean for Metrics {
 }
 
 /// `QualityYieldMetricsCollectorFlow`, with the histogram state the tool keeps beside it.
+#[derive(Clone)]
 pub struct FlowCollector {
     include_secondary: bool,
     include_supplementary: bool,
@@ -219,6 +221,25 @@ pub struct FlowCollector {
     flow_quality_stats: Vec<SeriesStats>,
     /// `FlowBasedKeyCodec.readGroupInfo`, filled on first use of each read group.
     infos: HashMap<String, (FlowReadGroupInfo, KnownQualities)>,
+}
+
+impl crate::single_pass_driver::Tally for FlowCollector {
+    fn accept(&mut self, header: &SamHeader, read: &AsRead) -> Result<(), String> {
+        self.accept(header, read.record)
+    }
+
+    fn merge(&mut self, other: Self) {
+        let (all, more) = (&mut self.metrics, other.metrics);
+        all.total_reads += more.total_reads;
+        all.pf_reads += more.pf_reads;
+        all.pf_flows += more.pf_flows;
+        self.qualities.merge(&other.qualities);
+    }
+
+    /// Not where [`SeriesStats`] sums fractions, whose order shows in the last digit.
+    fn in_any_order(&self, _: &AsRead) -> bool {
+        !self.include_histogram
+    }
 }
 
 impl FlowCollector {

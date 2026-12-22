@@ -16,9 +16,11 @@
 //! base at that position, the corresponding tag's quality is one SNVQ observation. A non-`ACGT`
 //! base (an `N`) is unequal to all four, so it contributes four SNVQ observations.
 
+use crate::bam_stream::AsRead;
 use crate::base_class::ByteCounts;
 use std::borrow::Cow;
 
+use htsjdk_bam::header::SamHeader;
 use htsjdk_bam::record::BamRecord;
 use htsjdk_bam::tag::{Tag, TagValue};
 use htsjdk_metrics::file::{Histogram, MetricBean, Value};
@@ -172,7 +174,7 @@ fn tally(sums: &mut Tally, text: &[u8], first: u8, bases: &[u8], own: Option<u8>
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct SnvqCollector {
     /// Those of every read, and of the reads that pass the vendor filter.
     base_tallies: [Tally; 2],
@@ -197,7 +199,7 @@ pub struct SnvqCollector {
 
 /// The sums and the counts `SeriesStats.getMean` divides, at each position of a read: whole numbers
 /// as its doubles are.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct ByPosition {
     /// Of the last reads, as many as two bytes hold the sums of.
     few: Vec<(u16, u16)>,
@@ -230,6 +232,19 @@ impl ByPosition {
         self.reads = 0;
     }
 
+    fn merge(&mut self, mut other: ByPosition) {
+        self.add_up();
+        other.add_up();
+        if self.all.len() < other.all.len() {
+            self.few.resize(other.all.len(), (0, 0));
+            self.all.resize(other.all.len(), (0, 0));
+        }
+        for (all, more) in self.all.iter_mut().zip(other.all) {
+            all.0 += more.0;
+            all.1 += more.1;
+        }
+    }
+
     fn means(mut self) -> impl Iterator<Item = f64> {
         self.add_up();
         let mean = |(total, count)| total as f64 / count as f64;
@@ -239,6 +254,31 @@ impl ByPosition {
 
 /// What a base's own character is counted as, being none: more than any FASTQ character gives.
 const OWN_BASE: usize = 255;
+
+impl crate::single_pass_driver::Tally for SnvqCollector {
+    fn accept(&mut self, _: &SamHeader, read: &AsRead) -> Result<(), String> {
+        self.try_accept(read.record)
+    }
+
+    fn merge(&mut self, other: Self) {
+        let (all, more) = (&mut self.metrics, other.metrics);
+        all.total_reads += more.total_reads;
+        all.pf_reads += more.pf_reads;
+        all.total_bases += more.total_bases;
+        all.pf_bases += more.pf_bases;
+        let tallies = self.base_tallies.iter_mut().chain(&mut self.snvq_tallies);
+        let others = other.base_tallies.iter().chain(&other.snvq_tallies);
+        for (sum, more) in tallies.flatten().zip(others.flatten()) {
+            *sum += more;
+        }
+        self.base_counts.merge(&other.base_counts);
+        for (counts, more) in self.snvq_counts.iter_mut().zip(&other.snvq_counts) {
+            counts.merge(more);
+        }
+        self.quality_by_position.merge(other.quality_by_position);
+        self.snvq_by_position.merge(other.snvq_by_position);
+    }
+}
 
 impl SnvqCollector {
     pub fn new(include_secondary: bool, include_supplemental: bool) -> Self {

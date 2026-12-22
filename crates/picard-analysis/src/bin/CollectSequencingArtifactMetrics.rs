@@ -12,15 +12,17 @@
 //! * `finish`: four files from the counters, then the error summary folded from the pre-adapter
 //!   details that were printed.
 
+use picard_analysis::bam_stream::AsRead;
 use picard_analysis::collect_sequencing_artifact_metrics::{
     error_summaries, file_names, ArtifactCounter, Contexts, CounterMetrics,
 };
-use picard_analysis::fasta_records::Reference;
+use picard_analysis::fasta_records::{Reference, Spots};
 use picard_analysis::java_hash_map::JavaHashMap;
 use picard_analysis::metrics_cli::{
-    check_coordinate_sorted, open_input, original_qualities, read_interval_list, refuse_validation,
-    thrown, Args, DbSnpMask, IntervalMask, ReferenceWalker,
+    check_coordinate_sorted, open_input_to_fold, original_qualities, read_interval_list,
+    refuse_validation, thrown, Args, DbSnpMask, IntervalMask,
 };
+use picard_analysis::single_pass_driver::{share_out, Walk};
 
 use htsjdk_metrics::file::MetricsFile;
 
@@ -50,6 +52,16 @@ fn write(path: &str, file: &MetricsFile) {
             "htsjdk.samtools.SAMException: Could not write to file {path}: {e}"
         ));
     }
+}
+
+/// What is counted of some of the reads, and what they are looked at with.
+#[derive(Clone)]
+struct Part<'r> {
+    counters: Vec<(String, ArtifactCounter)>,
+    bases: Spots<'r>,
+    contexts: Contexts,
+    /// Which bases of a block count, reused.
+    taken: Vec<u8>,
 }
 
 fn main() {
@@ -127,7 +139,9 @@ fn main() {
     let context_size = context_size as usize;
 
     // makeItSo.
-    let (header, records) = open_input(&input).keeping_tags(&[b"OQ"]).into_parts();
+    let (header, records) = open_input_to_fold(&input)
+        .keeping_tags(&[b"OQ"])
+        .into_parts();
     picard_analysis::metrics_cli::check_reference_dictionary(&input, &header, Some(&reference));
     let contigs = Reference::open(&reference)
         .unwrap_or_else(|e| picard_analysis::metrics_cli::fail(&format!("{e:?}")));
@@ -212,19 +226,11 @@ fn main() {
         .collect();
     let unknown_counter = counter_of(UNKNOWN_LIBRARY);
 
-    let mut walker = ReferenceWalker::default();
-    let mut bases_of = contigs.spots();
-    let (mut contexts, mut taken) = (Contexts::default(), Vec::new());
     // The least quality as a byte, and whether any is that good.
     let least = minimum_quality.clamp(-128, 127) as i8;
     let good = u8::from(minimum_quality <= 127);
-    let mut count = 0i64;
-    let mut records = records.lend();
-    while let Some(read) = records.next_encoded() {
+    let accept = |part: &mut Part, read: &AsRead| {
         let record = &*read.record;
-        if record.reference_index != -1 {
-            walker.get(record.reference_index);
-        }
         if !filtered(
             record.flags,
             record.mapping_quality,
@@ -233,12 +239,13 @@ fn main() {
             let group = read.group_place(&header.read_groups);
             let Some(counter) = group.map_or(unknown_counter, |group| group_counters[group]) else {
                 let library = group.map_or(UNKNOWN_LIBRARY, |group| library_of(group));
-                thrown(&format!(
+                return Err(format!(
                     "picard.PicardException: Record contains library that is missing from header: {library}"
                 ));
             };
             let index = record.reference_index;
-            let reference_bases = bases_of
+            let reference_bases = part
+                .bases
                 .under(record, context_size)
                 .expect("a contig of the reference");
             let contig_name = &contigs.names()[index as usize];
@@ -248,7 +255,7 @@ fn main() {
                 None
             };
             let quals = original.as_deref().unwrap_or(&record.base_qualities);
-            let counter = &mut counters[counter].1;
+            let counter = &mut part.counters[counter].1;
             let negative = record.flags & REVERSE != 0;
             // An unpaired read counts as read ONE.
             let read_two = record.flags & (PAIRED | SECOND) == PAIRED | SECOND;
@@ -263,10 +270,13 @@ fn main() {
                 if start >= end {
                     continue;
                 }
-                let contexts = contexts.over(index, start..end, context_size, reference_bases);
+                let contexts = part
+                    .contexts
+                    .over(index, start..end, context_size, reference_bases);
                 let read = block.read_start as usize - 1 + (start - first);
                 let read = read..read + (end - start);
                 let quals = &quals[read.clone()];
+                let taken = &mut part.taken;
                 taken.clear();
                 taken.extend(quals.iter().map(|&q| good & u8::from(q as i8 >= least)));
                 if interval_mask.is_some() || db_snp.is_some() {
@@ -284,15 +294,29 @@ fn main() {
                     }
                 }
                 let called = &record.read_bases[read];
-                counter.count(contexts, called, &taken, negative, read_two);
+                counter.count(contexts, called, taken, negative, read_two);
             }
         }
-        count += 1;
-        if stop_after > 0 && count >= stop_after {
-            break;
-        }
-        if record.reference_index == -1 {
-            break;
+        Ok(())
+    };
+    // The first read on no reference is the last that counts, but an unmapped one counts nowhere.
+    let in_any_order = |_: &Part, read: &AsRead| {
+        read.record.reference_index != -1 || read.record.flags & UNMAPPED != 0
+    };
+    let walk = Walk {
+        with_reference: true,
+        stop_after,
+        uses_no_ref_reads: false,
+    };
+    let new = Part {
+        counters: counters.clone(),
+        bases: contigs.spots(),
+        contexts: Contexts::default(),
+        taken: Vec::new(),
+    };
+    for part in share_out(records, walk, new, in_any_order, accept) {
+        for ((_, counter), (_, more)) in counters.iter_mut().zip(&part.counters) {
+            counter.merge(more);
         }
     }
 

@@ -28,7 +28,10 @@
 //! And the no-call rule is on the **base**, not the quality: `INCLUDE_NO_CALLS` defaults to
 //! false, so the quality at an `N` position is discarded however good it is.
 
+use crate::bam_stream::AsRead;
 use crate::base_class::{is_no_call, ByteCounts};
+use crate::single_pass_driver::Tally;
+use htsjdk_bam::header::SamHeader;
 use htsjdk_bam::record::BamRecord;
 use htsjdk_bam::tag::{Tag, TagValue};
 use htsjdk_metrics::file::Histogram as OutHistogram;
@@ -52,10 +55,25 @@ pub struct Options {
 /// quality above 127 would index negatively and throw rather than wrap. BAM qualities are
 /// 0..93 and `OQ` characters are 33..126, so the range is never approached, but the size is
 /// htsjdk's and is kept.
+#[derive(Clone)]
 pub struct QualityScoreDistribution {
     options: Options,
     q_counts: ByteCounts<128>,
     oq_counts: [i64; 128],
+}
+
+impl Tally for QualityScoreDistribution {
+    fn accept(&mut self, _: &SamHeader, read: &AsRead) -> Result<(), String> {
+        self.accept(read.record);
+        Ok(())
+    }
+
+    fn merge(&mut self, other: Self) {
+        self.q_counts.merge(&other.q_counts);
+        for (count, more) in self.oq_counts.iter_mut().zip(other.oq_counts) {
+            *count += more;
+        }
+    }
 }
 
 impl QualityScoreDistribution {

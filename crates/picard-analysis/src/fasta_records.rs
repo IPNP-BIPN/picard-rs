@@ -189,6 +189,7 @@ impl Reference {
 }
 
 /// A few bases of a [`Reference`] at a time, holding the block of a contig they were last in.
+#[derive(Clone)]
 pub struct Spots<'r> {
     reference: &'r Reference,
     index: usize,
@@ -322,6 +323,7 @@ impl<'a> Stretch<'a> {
 }
 
 /// A [`Reference`] a contig at a time, as Picard's `ReferenceSequenceFileWalker` goes through it.
+#[derive(Clone)]
 pub struct Walk<'r> {
     reference: &'r Reference,
     held: Option<(usize, Vec<u8>)>,

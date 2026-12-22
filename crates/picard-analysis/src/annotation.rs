@@ -145,24 +145,28 @@ impl Transcript {
     /// which is inclusive, so the effect is that the last base of the block is dropped from
     /// coverage. Reproduced exactly; it is the kind of boundary a reimplementation silently
     /// "fixes".
-    pub fn add_coverage_counts(&self, genome_start: i32, genome_end: i32, coverage: &mut [i32]) {
+    ///
+    /// What is given is where the bases counted are in the transcript.
+    pub fn covered(
+        &self,
+        genome_start: i32,
+        genome_end: i32,
+    ) -> impl Iterator<Item = std::ops::Range<usize>> + '_ {
         // Where the exon starts in the transcript, and the first position not yet counted: one two
         // exons share is the first one's.
         let (mut offset, mut next) = (0, genome_start);
-        for exon in &self.exons {
-            if exon.start >= genome_end {
-                break;
-            }
+        let exons = self.exons.iter();
+        let reached = exons.take_while(move |exon| exon.start < genome_end);
+        reached.filter_map(move |exon| {
             let (from, to) = (exon.start.max(next), genome_end.min(exon.end + 1));
+            let place = |position: i32| (position - exon.start + offset) as usize;
+            let covered = (from < to).then(|| place(from)..place(to));
             if from < to {
-                let place = |position: i32| (position - exon.start + offset) as usize;
-                for count in &mut coverage[place(from)..place(to)] {
-                    *count += 1;
-                }
                 next = to;
             }
             offset += exon.end - exon.start + 1;
-        }
+            covered
+        })
     }
 }
 
@@ -272,7 +276,8 @@ mod tests {
         // Cover genome 100..=102 by passing end = 103 (exclusive), as htsjdk does with the
         // inclusive getEnd. Bases 100, 101, 102 count; 103 would be exon position 4 but is not
         // reached.
-        t.add_coverage_counts(100, 103, &mut coverage);
+        t.covered(100, 103)
+            .for_each(|bases| coverage[bases].iter_mut().for_each(|count| *count += 1));
         assert_eq!(&coverage[..4], &[1, 1, 1, 0]);
     }
 

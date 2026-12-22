@@ -8,6 +8,8 @@
 //! and `CollectAlignmentSummaryMetrics` can be measured against it.
 
 use crate::alignment_summary::Tally;
+use crate::bam_stream::AsRead;
+use htsjdk_bam::header::SamHeader;
 use htsjdk_bam::record::BamRecord;
 use htsjdk_metrics::file::{Histogram as OutHistogram, MetricBean, Value};
 use htsjdk_metrics::histogram::Histogram;
@@ -262,6 +264,7 @@ impl Default for Options {
 }
 
 /// `PerUnitInsertSizeMetricsCollector`: one unit's three histograms, named for the unit.
+#[derive(Clone)]
 pub struct InsertSizeMetricsCollector {
     options: Options,
     histograms: [Histogram; 3],
@@ -329,6 +332,18 @@ impl InsertSizeMetricsCollector {
         let insert_size = i64::from(rec.inferred_insert_size.unsigned_abs());
         let orientation = pair_orientation(rec) as usize;
         self.tallies[orientation].increment(&mut self.histograms[orientation], insert_size);
+    }
+
+    /// Adds what a copy, taken before the first record, collected of other records.
+    fn merge(&mut self, other: Self) {
+        for (tally, more) in self.tallies.iter_mut().zip(other.tallies) {
+            tally.merge(&more);
+        }
+        for (histogram, more) in self.histograms.iter_mut().zip(other.histograms) {
+            for (size, count) in more.bins() {
+                histogram.increment_by(size, count);
+            }
+        }
     }
 
     /// `PerUnitInsertSizeMetricsCollector.addMetricsToFile`.
@@ -471,17 +486,33 @@ fn width_to_trim_to(m: &InsertSizeMetrics, options: &Options) -> i32 {
 /// `MultiLevelCollector`'s distributors, in output order: all reads, then one collector per
 /// sample, library and platform unit the header names, in header order, plus an `unknown` one
 /// made the first time a read has no read group or the group lacks the field.
+#[derive(Clone)]
 pub struct Distributors {
     options: Options,
     levels: Vec<(&'static str, Vec<(String, InsertSizeMetricsCollector)>)>,
 }
 
+impl crate::single_pass_driver::Tally for Distributors {
+    fn accept(&mut self, header: &SamHeader, read: &AsRead) -> Result<(), String> {
+        self.accept(header, read.record)
+    }
+
+    fn merge(&mut self, other: Self) {
+        self.merge(other);
+    }
+
+    /// The first read on no reference is the last that counts, but an unmapped one is no insert.
+    fn in_any_order(&self, read: &AsRead) -> bool {
+        read.record.reference_index != -1 || read.record.flags & READ_UNMAPPED != 0
+    }
+
+    fn uses_no_ref_reads(&self) -> bool {
+        false
+    }
+}
+
 impl Distributors {
-    pub fn new(
-        levels: &[String],
-        header: &htsjdk_bam::header::SamHeader,
-        options: Options,
-    ) -> Self {
+    pub fn new(levels: &[String], header: &SamHeader, options: Options) -> Self {
         let mut out = Vec::new();
         for level in ["ALL_READS", "SAMPLE", "LIBRARY", "READ_GROUP"] {
             if !levels.iter().any(|l| l == level) {
@@ -516,11 +547,7 @@ impl Distributors {
         }
     }
 
-    pub fn accept(
-        &mut self,
-        header: &htsjdk_bam::header::SamHeader,
-        record: &BamRecord,
-    ) -> Result<(), String> {
+    pub fn accept(&mut self, header: &SamHeader, record: &BamRecord) -> Result<(), String> {
         for (level, collectors) in self.levels.iter_mut() {
             if *level == "ALL_READS" {
                 collectors[0].1.accept(record);
@@ -559,6 +586,19 @@ impl Distributors {
             collectors[position].1.accept(record);
         }
         Ok(())
+    }
+
+    /// Adds what others, made with the same arguments, collected of other records.
+    pub fn merge(&mut self, other: Distributors) {
+        for ((_, collectors), (_, more)) in self.levels.iter_mut().zip(other.levels) {
+            for (key, collector) in more {
+                // The unit of no name may have been met by one of the two only.
+                match collectors.iter_mut().find(|(k, _)| *k == key) {
+                    Some((_, all)) => all.merge(collector),
+                    None => collectors.push((key, collector)),
+                }
+            }
+        }
     }
 
     pub fn finish(self) -> Vec<(InsertSizeMetrics, OutHistogram)> {

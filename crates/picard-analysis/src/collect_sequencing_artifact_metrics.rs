@@ -49,7 +49,7 @@ fn code(base: u8) -> u8 {
 }
 
 /// The contexts along a contig, each found once for all the reads over it.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Contexts {
     contig: i32,
     /// The place of the first of `held` on the contig.
@@ -574,6 +574,7 @@ fn worse(q: f64, r: u8, a: u8, c: &str, than: (f64, u8, u8, &str)) -> bool {
 type DetailPair = (PreAdapterDetail, BaitBiasDetail);
 
 /// `ContextAccumulator`: the four counters for every called base of every context.
+#[derive(Clone)]
 pub struct ContextAccumulator {
     tandem: bool,
     map: BTreeMap<String, [Alignment; 4]>,
@@ -670,6 +671,7 @@ impl ContextAccumulator {
 }
 
 /// `ArtifactCounter`: one library's accumulators, and the four lists its `finish` builds.
+#[derive(Clone)]
 pub struct ArtifactCounter {
     sample_alias: String,
     library: String,
@@ -760,6 +762,16 @@ impl ArtifactCounter {
         );
         for &place in &self.places {
             counts[place as usize] += 1;
+        }
+    }
+
+    /// Adds what a copy, taken before the first record, counted of other records.
+    pub fn merge(&mut self, other: &ArtifactCounter) {
+        for (counts, more) in self.dense.iter_mut().zip(&other.dense) {
+            counts
+                .iter_mut()
+                .zip(more)
+                .for_each(|(sum, more)| *sum += more);
         }
     }
 

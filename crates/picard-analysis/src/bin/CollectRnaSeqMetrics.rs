@@ -24,6 +24,7 @@ use htsjdk_bam::header::ReadGroup;
 use htsjdk_bam::interval::{Interval, IntervalList};
 use htsjdk_bam::overlap::OverlapDetector;
 use htsjdk_metrics::file::MetricsFile;
+use picard_analysis::bam_stream::AsRead;
 use picard_analysis::metrics_cli::{
     absolute, check_coordinate_sorted, fail, open_input, thrown, Args, ReferenceWalker,
 };
@@ -129,7 +130,6 @@ fn main() {
     // makeItSo.
     let (header, records) = open_input(&input).keeping_tags(&[b"MC"]).into_parts();
     picard_analysis::metrics_cli::check_reference_dictionary(&input, &header, reference.as_deref());
-    let mut walker = reference.as_ref().map(|_| ReferenceWalker::default());
     check_coordinate_sorted(&input, &header, assume_sorted);
 
     // setup.
@@ -225,71 +225,107 @@ fn main() {
 
     // One distributor per level, its units in a `LinkedHashMap` keyed as the level keys them; a
     // read group without the attribute is the `null` key, which no record ever reaches.
-    let mut distributors: Vec<(Level, Units)> = Vec::new();
-    for level in [
-        Level::AllReads,
-        Level::Sample,
-        Level::Library,
-        Level::ReadGroup,
-    ] {
-        if !levels.contains(&level) {
-            continue;
-        }
-        let mut units: Units = Vec::new();
-        if level == Level::AllReads {
-            units.push((None, new_collector(None, None, None)));
-        } else {
-            for group in &header.read_groups {
-                let key = key_of(level, group);
-                if !units.iter().any(|(k, _)| *k == key) {
-                    units.push((key, unit_for(level, group)));
-                }
+    let distributors = || {
+        let every = [
+            Level::AllReads,
+            Level::Sample,
+            Level::Library,
+            Level::ReadGroup,
+        ];
+        let mut distributors: Vec<(Level, Units)> = Vec::new();
+        for level in every {
+            if !levels.contains(&level) {
+                continue;
             }
-        }
-        distributors.push((level, units));
-    }
-
-    let mut count = 0i64;
-    let mut records = records.lend();
-    while let Some(read) = records.next_encoded() {
-        let record = &*read.record;
-        if let Some(walker) = walker.as_mut() {
-            if record.reference_index != -1 {
-                walker.get(record.reference_index);
-            }
-        }
-        let group = read.group_place(&header.read_groups);
-        let group = group.map(|group| &header.read_groups[group]);
-        for (level, units) in distributors.iter_mut() {
-            let index = if *level == Level::AllReads {
-                0
+            let mut units: Units = Vec::new();
+            if level == Level::AllReads {
+                units.push((None, new_collector(None, None, None)));
             } else {
-                let key = group
-                    .and_then(|g| key_of(*level, g))
-                    .unwrap_or_else(|| UNKNOWN.to_string());
-                match units
-                    .iter()
-                    .position(|(k, _)| k.as_deref() == Some(key.as_str()))
-                {
-                    Some(i) => i,
-                    None => {
-                        if key != UNKNOWN {
-                            thrown(&format!(
-                                "picard.PicardException: Could not find collector for {key}"
-                            ));
-                        }
-                        units.push((Some(key), unknown_for(*level)));
-                        units.len() - 1
+                for group in &header.read_groups {
+                    let key = key_of(level, group);
+                    if !units.iter().any(|(k, _)| *k == key) {
+                        units.push((key, unit_for(level, group)));
                     }
                 }
-            };
-            units[index].1.accept(record);
+            }
+            distributors.push((level, units));
         }
-        count += 1;
-        if stop_after > 0 && count >= stop_after {
-            break;
+        distributors
+    };
+    // Hands a read to its unit of each level. `false` where there is none for it and the thread is
+    // one of several: that read is met again by the one thread that reads them all.
+    let accept =
+        |distributors: &mut Vec<(Level, Vec<(Option<String>, _)>)>, read: &AsRead, alone: bool| {
+            let group = read.group_place(&header.read_groups);
+            let group = group.map(|group| &header.read_groups[group]);
+            for (level, units) in distributors {
+                let index = if *level == Level::AllReads {
+                    0
+                } else {
+                    let key = group.and_then(|g| key_of(*level, g));
+                    let key = key.unwrap_or_else(|| UNKNOWN.to_string());
+                    match units
+                        .iter()
+                        .position(|(k, _)| k.as_deref() == Some(key.as_str()))
+                    {
+                        Some(i) => i,
+                        None if !alone => return false,
+                        None => {
+                            if key != UNKNOWN {
+                                thrown(&format!(
+                                    "picard.PicardException: Could not find collector for {key}"
+                                ));
+                            }
+                            units.push((Some(key), unknown_for(*level)));
+                            units.len() - 1
+                        }
+                    }
+                };
+                units[index].1.accept(read.record);
+            }
+            true
+        };
+
+    let all = distributors();
+    let parts = if stop_after > 0 {
+        Err(records)
+    } else {
+        let accept = |part: &mut _, read: &mut AsRead| accept(part, read, false);
+        records.fold(reference.is_some(), || all.clone(), accept)
+    };
+    let distributors = match parts {
+        Ok(parts) => {
+            let mut parts = parts.into_iter();
+            let mut all = parts.next().expect("one part at least");
+            for part in parts {
+                for ((_, units), (_, others)) in all.iter_mut().zip(&part) {
+                    for ((_, unit), (_, other)) in units.iter_mut().zip(others) {
+                        unit.merge(other);
+                    }
+                }
+            }
+            all
         }
-    }
+        Err(records) => {
+            let mut all = distributors();
+            let mut walker = reference.as_ref().map(|_| ReferenceWalker::default());
+            let mut count = 0i64;
+            let mut records = records.lend();
+            while let Some(read) = records.next_encoded() {
+                if let Some(walker) = walker.as_mut() {
+                    if read.record.reference_index != -1 {
+                        walker.get(read.record.reference_index);
+                    }
+                }
+                accept(&mut all, &read, true);
+                count += 1;
+                if stop_after > 0 && count >= stop_after {
+                    break;
+                }
+            }
+            all
+        }
+    };
 
     // finish, then addAllLevelsToFile.
     let mut file = MetricsFile::new();

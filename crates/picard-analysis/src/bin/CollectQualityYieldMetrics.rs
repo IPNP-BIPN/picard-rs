@@ -14,6 +14,7 @@
 use htsjdk_metrics::file::MetricsFile;
 use picard_analysis::args::arg;
 use picard_analysis::quality_yield::{Options, QualityYieldMetricsCollector};
+use picard_analysis::single_pass_driver::tally;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     picard_analysis::argument_check::check("CollectQualityYieldMetrics");
@@ -52,7 +53,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // `QualityYieldMetricsCollector` reads bases, qualities and flags, never the CIGAR.
     picard_analysis::record_validation::cigar_never_decoded();
-    let (header, records) = picard_analysis::bam_stream::Input::open(&input)?
+    let (header, records) = picard_analysis::bam_stream::Input::open_to_fold(&input)?
         .keeping_tags(&[b"OQ"])
         .into_parts();
     picard_analysis::metrics_cli::check_reference_dictionary(
@@ -67,16 +68,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map(|v| v.parse())
         .transpose()?
         .unwrap_or(0);
-    let mut collector = QualityYieldMetricsCollector::new(options);
-    let mut records = records.lend();
-    let mut count = 0i64;
-    while let Some(record) = records.next_record() {
-        collector.accept(record);
-        count += 1;
-        if stop_after > 0 && count >= stop_after {
-            break;
-        }
-    }
+    let new = QualityYieldMetricsCollector::new(options);
+    let mut collector = tally(&header, records, false, stop_after, new);
     collector.finish();
 
     let mut file = MetricsFile::new();

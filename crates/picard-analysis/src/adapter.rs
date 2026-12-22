@@ -71,6 +71,7 @@ fn reverse_complement(s: &[u8]) -> Vec<u8> {
     s.iter().rev().map(|&b| complement(b)).collect()
 }
 
+#[derive(Clone)]
 pub struct AdapterUtility {
     /// A bit per kmer, `words` of them for each place in it and each base a read may have there:
     /// whether the kmer's base equals that one.

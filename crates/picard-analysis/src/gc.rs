@@ -609,6 +609,31 @@ pub struct GcObject {
     pub errors_by_gc: Vec<i64>,
 }
 
+impl GcObject {
+    /// Adds the counters of other reads.
+    ///
+    /// Java has one `GcObject` that sees every read. Here each thread counts the reads it was given
+    /// in one of its own, and they are added together at the end. All five are whole numbers, so
+    /// the sums do not depend on which thread had which read; a sum of `double`s would.
+    ///
+    /// `zip` walks two arrays side by side, here bin by bin, and `*sum += more` adds in place.
+    pub fn merge(&mut self, other: &GcObject) {
+        self.total_clusters += other.total_clusters;
+        self.total_aligned_reads += other.total_aligned_reads;
+        // The two `long[]` go by the same few lines; the `int[]` needs its own, for its type.
+        let add = |sums: &mut [i64], more: &[i64]| {
+            sums.iter_mut()
+                .zip(more)
+                .for_each(|(sum, more)| *sum += more);
+        };
+        add(&mut self.bases_by_gc, &other.bases_by_gc);
+        add(&mut self.errors_by_gc, &other.errors_by_gc);
+        for (sum, more) in self.reads_by_gc.iter_mut().zip(&other.reads_by_gc) {
+            *sum += more;
+        }
+    }
+}
+
 impl Default for GcObject {
     fn default() -> Self {
         GcObject {

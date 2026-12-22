@@ -6,9 +6,13 @@
 //! This is the first member of the metrics-collector archetype, which covers 57 of the 311
 //! tools. It is ported at full price so the second and third can be measured against it.
 
+use htsjdk_bam::header::SamHeader;
 use htsjdk_bam::record::BamRecord;
 use htsjdk_bam::tag::{Tag, TagValue};
 use htsjdk_metrics::file::{MetricBean, Value};
+
+use crate::bam_stream::AsRead;
+use crate::single_pass_driver::Tally;
 
 /// `SAMFlag.NOT_PRIMARY_ALIGNMENT`.
 pub const SECONDARY_ALIGNMENT: u16 = 0x100;
@@ -111,6 +115,27 @@ fn fastq_to_phred(s: &str) -> Vec<u8> {
     s.chars()
         .map(|c| (c as u32 as u8).wrapping_sub(33))
         .collect()
+}
+
+impl Tally for QualityYieldMetricsCollector {
+    fn accept(&mut self, _: &SamHeader, read: &AsRead) -> Result<(), String> {
+        self.accept(read.record);
+        Ok(())
+    }
+
+    fn merge(&mut self, other: Self) {
+        let (all, more) = (&mut self.metrics, other.metrics);
+        all.total_reads += more.total_reads;
+        all.pf_reads += more.pf_reads;
+        all.total_bases += more.total_bases;
+        all.pf_bases += more.pf_bases;
+        all.q20_bases += more.q20_bases;
+        all.pf_q20_bases += more.pf_q20_bases;
+        all.q30_bases += more.q30_bases;
+        all.pf_q30_bases += more.pf_q30_bases;
+        all.q20_equivalent_yield += more.q20_equivalent_yield;
+        all.pf_q20_equivalent_yield += more.pf_q20_equivalent_yield;
+    }
 }
 
 impl QualityYieldMetricsCollector {

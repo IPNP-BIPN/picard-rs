@@ -32,6 +32,7 @@ use htsjdk_bam::header::SamHeader;
 use htsjdk_bam::record::BamRecord;
 use htsjdk_metrics::file::MetricsFile;
 use picard_analysis::alignment_summary::{LevelCollectors, Options as AlignmentSummaryOptions};
+use picard_analysis::bam_stream::AsRead;
 use picard_analysis::cycle::{CollectBaseDistributionByCycle, MeanQualityByCycle};
 use picard_analysis::fasta_records::{span, Piece, Reference, Stretch};
 use picard_analysis::gc_bias_collector::{
@@ -39,7 +40,8 @@ use picard_analysis::gc_bias_collector::{
 };
 use picard_analysis::insert_size::{Distributors, Options as InsertSizeOptions};
 use picard_analysis::metrics_cli::{
-    check_coordinate_sorted, fail, open_input, refuse_validation, thrown, Args, ReferenceWalker,
+    check_coordinate_sorted, fail, open_input_to_fold, refuse_validation, thrown, Args,
+    ReferenceWalker,
 };
 use picard_analysis::quality_score_distribution::{
     Options as QualityOptions, QualityScoreDistribution,
@@ -47,6 +49,7 @@ use picard_analysis::quality_score_distribution::{
 use picard_analysis::quality_yield::{
     Options as QualityYieldOptions, QualityYieldMetricsCollector,
 };
+use picard_analysis::single_pass_driver::Tally;
 
 const TOOL: &str = "CollectMultipleMetrics";
 
@@ -493,7 +496,7 @@ fn main() {
     // The tags the collectors here look at. A run that is not split by read group has no use for a
     // read's own.
     let split = levels.iter().any(|level| level != "ALL_READS");
-    let (header, records) = open_input(&input)
+    let (header, records) = open_input_to_fold(&input)
         .keeping_tags(if split {
             &[b"RG", b"XN", b"MC", b"MQ", b"SA", b"OQ"]
         } else {
@@ -560,102 +563,128 @@ fn main() {
         }
     }
     let any_use_no_ref_reads = programs.iter().any(|p| p.uses_no_ref_reads());
-    // Each collector takes the records on a thread of its own, in batches, so that the pass lasts
-    // as long as its slowest collector rather than as long as all of them.
-    std::thread::scope(|scope| {
-        let header = &header;
-        let mut senders = Vec::new();
-        // The records every collector is done with, for the next ones to be read over.
-        let (give_back, given_back) = channel::<Vec<BamRecord>>();
-        for state in states {
-            let (sender, batches) = sync_channel::<Batch>(4);
-            senders.push(sender);
-            let give_back = give_back.clone();
-            scope.spawn(move || {
-                for batch in batches {
-                    let bases = batch.1.as_ref().map(Piece::stretch);
-                    for record in &batch.0 {
-                        if let Some(Err(failure)) =
-                            state.as_mut().ok().map(|c| c.accept(header, record, bases))
-                        {
-                            *state = Err(failure);
-                        }
-                    }
-                    if let Some((records, _)) = Arc::into_inner(batch) {
-                        let _ = give_back.send(records);
-                    }
-                }
-            });
+    // The records are shared out among copies of all the collectors where that shows in none of them.
+    let fresh: Option<Vec<Collector>> = states.iter().map(|s| s.as_ref().ok().cloned()).collect();
+    let parts = match fresh.filter(|fresh| stop_after <= 0 && !fresh.is_empty()) {
+        Some(fresh) => {
+            let in_order = reference.is_some() || programs.iter().any(|p| !p.uses_no_ref_reads());
+            let new = || (fresh.clone(), contigs.map(Reference::spots));
+            records.fold(in_order, new, |(collectors, spots), read| {
+                let record = &*read.record;
+                let bases = (spots.as_mut()).and_then(|contigs| contigs.under(record, MARGIN));
+                let mut each = collectors.iter_mut();
+                each.all(|c| c.in_any_order(read) && c.accept(&header, record, bases).is_ok())
+            })
         }
-        let mut spots = contigs.map(Reference::spots);
-        let mut send = |batch: Vec<BamRecord>| {
-            let spans = batch.iter().map(span);
-            let all = spans.reduce(|a, b| a.start.min(b.start)..a.end.max(b.end));
-            let on = batch
-                .first()
-                .and_then(|r| usize::try_from(r.reference_index).ok());
-            let piece = match (&mut spots, on, all) {
-                (Some(spots), Some(on), Some(all)) if on < spots.contigs() => {
-                    Some(spots.around(on, all, MARGIN).into())
+        None => Err(records),
+    };
+    // Otherwise, each collector takes the records on a thread of its own, in batches, so that the
+    // pass lasts as long as its slowest collector rather than as long as all of them.
+    match parts {
+        Ok(parts) => {
+            for (collectors, _) in parts {
+                for (state, part) in states.iter_mut().zip(collectors) {
+                    state.as_mut().expect("a collector").merge(part);
                 }
-                _ => None,
-            };
-            let batch = Arc::new((batch, piece));
-            for sender in &senders {
-                let _ = sender.send(Arc::clone(&batch));
             }
-        };
-        let mut batch: Vec<BamRecord> = Vec::with_capacity(BATCH);
-        let mut walker = ReferenceWalker::default();
-        let mut count = 0i64;
-        let mut records = records.lend();
-        let mut spares: Vec<BamRecord> = Vec::new();
-        while records.advance() {
-            let record = records.head();
-            if reference.is_some() && record.reference_index != -1 {
-                // A refusal of the pass leaves no program's files, as if none had run.
-                if walker.rewinds(record.reference_index) {
-                    for child in children.iter_mut() {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                    }
-                    for ((_, _, _, outputs), existed) in runs.iter().zip(&existed) {
-                        for (path, existed) in outputs.iter().zip(existed) {
-                            if !existed {
-                                let _ = std::fs::remove_file(path);
+        }
+        Err(records) => {
+            std::thread::scope(|scope| {
+                let header = &header;
+                let mut senders = Vec::new();
+                // The records every collector is done with, for the next ones to be read over.
+                let (give_back, given_back) = channel::<Vec<BamRecord>>();
+                for state in states {
+                    let (sender, batches) = sync_channel::<Batch>(4);
+                    senders.push(sender);
+                    let give_back = give_back.clone();
+                    scope.spawn(move || {
+                        for batch in batches {
+                            let bases = batch.1.as_ref().map(Piece::stretch);
+                            for record in &batch.0 {
+                                if let Some(Err(failure)) =
+                                    state.as_mut().ok().map(|c| c.accept(header, record, bases))
+                                {
+                                    *state = Err(failure);
+                                }
+                            }
+                            if let Some((records, _)) = Arc::into_inner(batch) {
+                                let _ = give_back.send(records);
                             }
                         }
+                    });
+                }
+                let mut spots = contigs.map(Reference::spots);
+                let mut send = |batch: Vec<BamRecord>| {
+                    let spans = batch.iter().map(span);
+                    let all = spans.reduce(|a, b| a.start.min(b.start)..a.end.max(b.end));
+                    let on = batch
+                        .first()
+                        .and_then(|r| usize::try_from(r.reference_index).ok());
+                    let piece = match (&mut spots, on, all) {
+                        (Some(spots), Some(on), Some(all)) if on < spots.contigs() => {
+                            Some(spots.around(on, all, MARGIN).into())
+                        }
+                        _ => None,
+                    };
+                    let batch = Arc::new((batch, piece));
+                    for sender in &senders {
+                        let _ = sender.send(Arc::clone(&batch));
+                    }
+                };
+                let mut batch: Vec<BamRecord> = Vec::with_capacity(BATCH);
+                let mut walker = ReferenceWalker::default();
+                let mut count = 0i64;
+                let mut records = records.lend();
+                let mut spares: Vec<BamRecord> = Vec::new();
+                while records.advance() {
+                    let record = records.head();
+                    if reference.is_some() && record.reference_index != -1 {
+                        // A refusal of the pass leaves no program's files, as if none had run.
+                        if walker.rewinds(record.reference_index) {
+                            for child in children.iter_mut() {
+                                let _ = child.kill();
+                                let _ = child.wait();
+                            }
+                            for ((_, _, _, outputs), existed) in runs.iter().zip(&existed) {
+                                for (path, existed) in outputs.iter().zip(existed) {
+                                    if !existed {
+                                        let _ = std::fs::remove_file(path);
+                                    }
+                                }
+                            }
+                        }
+                        walker.get(record.reference_index);
+                    } else if reference.is_none() && senders.is_empty() {
+                        break;
+                    }
+                    if batch
+                        .last()
+                        .is_some_and(|last| last.reference_index != record.reference_index)
+                    {
+                        send(std::mem::take(&mut batch));
+                    }
+                    count += 1;
+                    let last = (stop_after > 0 && count >= stop_after)
+                        || (!any_use_no_ref_reads && record.reference_index == -1);
+                    if spares.is_empty() {
+                        spares = given_back.try_recv().unwrap_or_default();
+                    }
+                    let mut record = spares.pop().unwrap_or_default();
+                    std::mem::swap(&mut record, records.current().record);
+                    batch.push(record);
+                    if batch.len() == BATCH {
+                        send(std::mem::replace(&mut batch, Vec::with_capacity(BATCH)));
+                    }
+                    if last {
+                        break;
                     }
                 }
-                walker.get(record.reference_index);
-            } else if reference.is_none() && senders.is_empty() {
-                break;
-            }
-            if batch
-                .last()
-                .is_some_and(|last| last.reference_index != record.reference_index)
-            {
-                send(std::mem::take(&mut batch));
-            }
-            count += 1;
-            let last = (stop_after > 0 && count >= stop_after)
-                || (!any_use_no_ref_reads && record.reference_index == -1);
-            if spares.is_empty() {
-                spares = given_back.try_recv().unwrap_or_default();
-            }
-            let mut record = spares.pop().unwrap_or_default();
-            std::mem::swap(&mut record, records.current().record);
-            batch.push(record);
-            if batch.len() == BATCH {
-                send(std::mem::replace(&mut batch, Vec::with_capacity(BATCH)));
-            }
-            if last {
-                break;
-            }
+                send(batch);
+                drop(senders);
+            });
         }
-        send(batch);
-        drop(senders);
-    });
+    }
 
     // The results are taken in program order. A file a later program created is removed when an
     // earlier one fails, as if it had never run.
@@ -721,6 +750,7 @@ enum Slot {
 
 /// The collectors of the programs this tool runs itself, built as their port builds them from
 /// the arguments `makeInstance` hands it.
+#[derive(Clone)]
 enum Collector {
     AlignmentSummary(LevelCollectors),
     /// `true` once it has taken an unmapped record: `usesNoRefReads()` is false.
@@ -783,6 +813,38 @@ impl Collector {
                 unreachable!("run as its port's process")
             }
         })
+    }
+
+    /// [`Tally::in_any_order`].
+    fn in_any_order(&self, read: &AsRead) -> bool {
+        match self {
+            Collector::InsertSize(c, _) => c.in_any_order(read),
+            Collector::GcBias(_) => GcBiasCollector::in_any_order(read.record),
+            _ => true,
+        }
+    }
+
+    /// Adds what a copy of it, taken before the first record, collected of other records.
+    fn merge(&mut self, other: Collector) {
+        match (self, other) {
+            (Collector::AlignmentSummary(all), Collector::AlignmentSummary(part)) => {
+                all.merge(part)
+            }
+            (Collector::InsertSize(all, _), Collector::InsertSize(part, _)) => all.merge(part),
+            (
+                Collector::QualityScoreDistribution(all),
+                Collector::QualityScoreDistribution(part),
+            ) => all.merge(*part),
+            (Collector::MeanQualityByCycle(all), Collector::MeanQualityByCycle(part)) => {
+                all.merge(part)
+            }
+            (Collector::BaseDistributionByCycle(all), Collector::BaseDistributionByCycle(part)) => {
+                all.merge(part)
+            }
+            (Collector::GcBias(all), Collector::GcBias(part)) => all.merge(*part),
+            (Collector::QualityYield(all), Collector::QualityYield(part)) => all.merge(*part),
+            _ => unreachable!("a copy of another program's collector"),
+        }
     }
 
     /// Takes one record, or says what the program fails with.

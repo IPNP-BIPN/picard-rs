@@ -430,7 +430,7 @@ fn get_cycle(is_negative_strand: bool, read_length: usize, read_base_index: usiz
 /// Counts for a [`Histogram`] of small whole ids, added to it once at the end: a bin's value is the
 /// same sum of ones, and these go up for every read and every bad base, where the tree's lookup is
 /// the most expensive thing the collector does.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Tally(Vec<u64>);
 
 impl Tally {
@@ -449,6 +449,16 @@ impl Tally {
         }
     }
 
+    pub(crate) fn merge(&mut self, other: &Tally) {
+        if self.0.len() < other.0.len() {
+            self.0.resize(other.0.len(), 0);
+        }
+        self.0
+            .iter_mut()
+            .zip(&other.0)
+            .for_each(|(sum, more)| *sum += more);
+    }
+
     pub(crate) fn add_to(&mut self, histogram: &mut Histogram) {
         for (id, &count) in self.0.iter().enumerate() {
             if count > 0 {
@@ -460,6 +470,7 @@ impl Tally {
 }
 
 /// `IndividualAlignmentSummaryMetricsCollector`.
+#[derive(Clone)]
 pub struct IndividualCollector {
     metrics: AlignmentSummaryMetrics,
     num_positive_strand: i64,
@@ -824,10 +835,7 @@ impl IndividualCollector {
             for (id, count) in from.bins() {
                 histogram.increment_by(id, count);
             }
-            tally.0.resize(tally.0.len().max(tallied.0.len()), 0);
-            for (into, from) in tally.0.iter_mut().zip(&tallied.0) {
-                *into += from;
-            }
+            tally.merge(tallied);
         }
     }
 
@@ -950,6 +958,7 @@ fn integer(rec: &BamRecord, tag: &[u8; 2]) -> Option<i64> {
 }
 
 /// `GroupAlignmentSummaryMetricsPerUnitMetricCollector`: the four pairing categories.
+#[derive(Clone)]
 pub struct GroupCollector {
     pub unpaired: IndividualCollector,
     pub first_of_pair: IndividualCollector,
@@ -1001,6 +1010,12 @@ impl GroupCollector {
             self.unpaired
                 .accept(rec, reference, &self.opts, &self.adapters);
         }
+    }
+
+    fn merge(&mut self, other: GroupCollector) {
+        self.unpaired.add(&other.unpaired);
+        self.first_of_pair.add(&other.first_of_pair);
+        self.second_of_pair.add(&other.second_of_pair);
     }
 
     /// To be called once.
@@ -1085,6 +1100,7 @@ fn read_group_of(record: &BamRecord) -> Option<String> {
 ///
 /// The levels are APPENDED to the default rather than replacing it, the way Picard's parser
 /// treats a collection argument, so a row asking for LIBRARY asks for all reads as well.
+#[derive(Clone)]
 pub struct LevelCollectors {
     units: Vec<Unit>,
     collectors: Vec<GroupCollector>,
@@ -1217,6 +1233,13 @@ impl LevelCollectors {
             if mine {
                 collector.accept(rec, bases);
             }
+        }
+    }
+
+    /// Adds what others, made with the same arguments, collected of other records.
+    pub fn merge(&mut self, other: LevelCollectors) {
+        for (collector, more) in self.collectors.iter_mut().zip(other.collectors) {
+            collector.merge(more);
         }
     }
 
