@@ -55,8 +55,24 @@ impl LineSpool {
     }
 
     fn spill(&mut self) -> std::io::Result<()> {
-        use std::io::{Seek, Write};
         self.ram.sort_by_key(|(contig, start, _)| (*contig, *start));
+        let run = self.write_run(self.ram.iter().map(Ok::<_, std::io::Error>))?;
+        self.ram.clear();
+        self.runs.push(run);
+        if self.runs.len() == MAX_OPEN_RUNS {
+            let mut merged = SpoolLines::merge(std::mem::take(&mut self.runs))?;
+            let run = self.write_run(std::iter::from_fn(|| merged.next_spilled()))?;
+            self.runs.push(run);
+        }
+        Ok(())
+    }
+
+    /// Writes sorted lines to a file of their own, rewound for reading.
+    fn write_run<L: std::borrow::Borrow<Spilled>>(
+        &self,
+        lines: impl Iterator<Item = std::io::Result<L>>,
+    ) -> std::io::Result<std::fs::File> {
+        use std::io::{Seek, Write};
         static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let path = self
@@ -70,16 +86,17 @@ impl LineSpool {
         // shortcut: unlinking an open file keeps it readable on Unix only; Windows is not a target.
         std::fs::remove_file(&path)?;
         let mut out = std::io::BufWriter::new(file);
-        for (contig, start, line) in self.ram.drain(..) {
+        for line in lines {
+            let line = line?;
+            let (contig, start, line) = line.borrow();
             out.write_all(&contig.to_le_bytes())?;
             out.write_all(&start.to_le_bytes())?;
             out.write_all(&(line.len() as u32).to_le_bytes())?;
-            out.write_all(&line)?;
+            out.write_all(line)?;
         }
         let mut file = out.into_inner().map_err(|e| e.into_error())?;
         file.seek(std::io::SeekFrom::Start(0))?;
-        self.runs.push(file);
-        Ok(())
+        Ok(file)
     }
 
     /// `doneAdding` and `iterator`: the lines in order, from RAM when nothing spilled.
@@ -91,18 +108,13 @@ impl LineSpool {
         if !self.ram.is_empty() {
             self.spill()?;
         }
-        // shortcut: every run open at once, as htsjdk has them; a file-descriptor limit caps the
-        // input at about that many times MAX_RECORDS_IN_RAM.
-        let mut runs: Vec<_> = self.runs.into_iter().map(std::io::BufReader::new).collect();
-        let mut heap = std::collections::BinaryHeap::new();
-        for (index, run) in runs.iter_mut().enumerate() {
-            if let Some((contig, start, line)) = read_spilled(run)? {
-                heap.push(std::cmp::Reverse((contig, start, index, line)));
-            }
-        }
-        Ok(SpoolLines::Merge { runs, heap })
+        SpoolLines::merge(self.runs)
     }
 }
+
+/// How many runs are open at once. Merging the runs so far into one gives the same order, since
+/// they all come before the runs still to come.
+const MAX_OPEN_RUNS: usize = 256;
 
 type Spilled = (u32, i64, Box<[u8]>);
 
@@ -138,10 +150,29 @@ impl Iterator for SpoolLines {
     type Item = std::io::Result<Box<[u8]>>;
 
     fn next(&mut self) -> Option<Self::Item> {
+        Some(self.next_spilled()?.map(|(_, _, line)| line))
+    }
+}
+
+impl SpoolLines {
+    fn merge(runs: Vec<std::fs::File>) -> std::io::Result<SpoolLines> {
+        let mut runs: Vec<_> = runs.into_iter().map(std::io::BufReader::new).collect();
+        let mut heap = std::collections::BinaryHeap::new();
+        for (index, run) in runs.iter_mut().enumerate() {
+            if let Some((contig, start, line)) = read_spilled(run)? {
+                heap.push(std::cmp::Reverse((contig, start, index, line)));
+            }
+        }
+        Ok(SpoolLines::Merge { runs, heap })
+    }
+
+    /// The next line with its contig and start.
+    fn next_spilled(&mut self) -> Option<std::io::Result<Spilled>> {
         match self {
-            SpoolLines::Ram(lines) => lines.next().map(|(_, _, line)| Ok(line)),
+            SpoolLines::Ram(lines) => lines.next().map(Ok),
             SpoolLines::Merge { runs, heap } => {
-                let std::cmp::Reverse((_, _, index, line)) = heap.pop()?;
+                let std::cmp::Reverse((contig, start, index, line)) = heap.pop()?;
+                let least = (contig, start, line);
                 match read_spilled(&mut runs[index]) {
                     Ok(Some((contig, start, next))) => {
                         heap.push(std::cmp::Reverse((contig, start, index, next)))
@@ -149,7 +180,7 @@ impl Iterator for SpoolLines {
                     Ok(None) => {}
                     Err(e) => return Some(Err(e)),
                 }
-                Some(Ok(line))
+                Some(Ok(least))
             }
         }
     }
@@ -165,6 +196,23 @@ mod tests {
             .unwrap()
             .map(|l| String::from_utf8(l.unwrap().into()).unwrap())
             .collect()
+    }
+
+    #[test]
+    fn more_runs_than_may_be_open_sort_the_same() {
+        let mut spool = LineSpool::new(true, 1, std::env::temp_dir());
+        let key = |i: usize| (i % 3, i % 7);
+        for i in 0..600 {
+            let line = format!("{i}");
+            let (contig, start) = key(i);
+            spool
+                .add(contig as u32, start as i64, line.as_bytes())
+                .unwrap();
+        }
+        let mut expected: Vec<usize> = (0..600).collect();
+        expected.sort_by_key(|i| key(*i));
+        let expected: Vec<String> = expected.iter().map(usize::to_string).collect();
+        assert_eq!(drain(spool), expected);
     }
 
     #[test]

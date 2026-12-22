@@ -13,13 +13,11 @@ use htsjdk_bam::record::BamRecord;
 use htsjdk_bam::tag::{Tag, TagValue};
 use picard_analysis::args::arg;
 use picard_analysis::bam_stream::{Input, Records};
+use picard_analysis::duplicate_set::{mark_places, PlaceSpool};
 use picard_analysis::mark_duplicates::{
-    base_quality_score, Options, Record, ScoringStrategy, Span, TaggingPolicy,
+    base_quality_score, Options, Record, ScoringStrategy, Span, TaggingPolicy, Tally,
 };
-use picard_analysis::mate_cigar_duplicates::{
-    simple_mark_with_mate_cigar, SortOrder as MateSortOrder,
-};
-use picard_analysis::metrics_cli::string_tag;
+use picard_analysis::mate_cigar_duplicates::{mate_cigar_or_refusal, Refusal};
 use picard_analysis::stream_output::Output;
 
 const DUPLICATE_READ: u16 = 0x400;
@@ -107,6 +105,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         |streamed: Option<bool>| -> Result<(SamHeader, Records, bool), Box<dyn std::error::Error>> {
             if let [input] = inputs.as_slice() {
                 let opened = match streamed {
+                    None if options.barcode_tag.is_none() => {
+                        Input::open(input)?.keeping_tags(&[b"MC", b"RG"])
+                    }
                     None => Input::open(input)?,
                     Some(streamed) => Input::reopen(input, streamed)?,
                 };
@@ -133,11 +134,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .get("SO")
         .unwrap_or("unsorted")
         .to_string();
-    let order = match header_order.as_str() {
-        "coordinate" => MateSortOrder::Coordinate,
-        "queryname" => MateSortOrder::Queryname,
-        _ => MateSortOrder::Unsorted,
-    };
 
     // The read group's library, which is what a duplicate set is cut by, and the group's index in
     // the header, which is what `closeEnough` compares. One shared string per read group, so the
@@ -168,67 +164,94 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     };
 
-    let marked_records: Vec<Record> = records
-        .map(|record| {
-            let record = &record;
-            let (library, read_group) = library_of(record);
-            Record {
-                name: record.read_name.clone(),
-                flags: record.flags,
-                reference_index: record.reference_index,
-                alignment_start: record.alignment_start,
-                span: Span::of(&record.cigar),
-                read_length: record.read_bases.len() as u32,
-                base_quality_score: base_quality_score(&record.base_qualities),
-                mate_reference_index: record.mate_reference_index,
-                library,
-                read_group,
-                barcode: options.barcode_tag.as_ref().and_then(|tag| {
-                    match record
-                        .tags
-                        .get(Tag::new(tag.as_bytes().try_into().unwrap_or(b"RX")))
-                    {
-                        Some(TagValue::Str(value)) => Some(value.clone()),
-                        _ => None,
-                    }
-                }),
-                existing_dt: string_tag(record, b"DT"),
-                read_group_id: picard_analysis::mark_duplicates::read_group_id(record, &group_ids),
-                mate_span: match record.tags.find(Tag::new(b"MC")).as_deref() {
-                    Some(TagValue::Str(text)) => htsjdk_bam::text_parse::parse_cigar(text)
-                        .ok()
-                        .as_ref()
-                        .map(Span::of),
+    let to_record = |record: &BamRecord| -> Record {
+        let (library, read_group) = library_of(record);
+        Record {
+            name: record.read_name.clone(),
+            flags: record.flags,
+            reference_index: record.reference_index,
+            alignment_start: record.alignment_start,
+            span: Span::of(&record.cigar),
+            read_length: record.read_bases.len() as u32,
+            base_quality_score: base_quality_score(&record.base_qualities),
+            mate_reference_index: record.mate_reference_index,
+            library,
+            read_group,
+            barcode: options.barcode_tag.as_ref().and_then(|tag| {
+                match record
+                    .tags
+                    .get(Tag::new(tag.as_bytes().try_into().unwrap_or(b"RX")))
+                {
+                    Some(TagValue::Str(value)) => Some(value.clone()),
                     _ => None,
-                },
-                mate_alignment_start: record.mate_alignment_start,
-            }
-        })
-        .collect();
-
-    let contigs: Vec<String> = header.sequences.iter().map(|s| s.name.clone()).collect();
-    let marking = match simple_mark_with_mate_cigar(&marked_records, order, &options, &contigs) {
-        Ok(marking) => marking,
-        Err(refusal) => {
-            // The record it names is read again, by its index.
-            let refusal = refusal.naming_line(|i| {
-                let record = open(Some(streamed))
+                }
+            }),
+            existing_dt: None,
+            read_group_id: picard_analysis::mark_duplicates::read_group_id(record, &group_ids),
+            mate_span: match record.tags.find(Tag::new(b"MC")).as_deref() {
+                Some(TagValue::Str(text)) => htsjdk_bam::text_parse::parse_cigar(text)
                     .ok()
-                    .and_then(|(_, mut records, _)| records.nth(i))
-                    .expect("the record read the first time");
-                picard_analysis::view_sam::sam_string(&header, &record)
-            });
-            // `makeWriter` opened the output before the first record was read, and the throw
-            // leaves it as it is, empty.
-            let _ = std::fs::File::create(&output);
-            eprintln!(
-                "Exception in thread \"main\" {}: {}",
-                refusal.exception(),
-                refusal.message()
-            );
-            std::process::exit(1);
+                    .as_ref()
+                    .map(Span::of),
+                _ => None,
+            },
+            mate_alignment_start: record.mate_alignment_start,
         }
     };
+
+    let contigs: Vec<String> = header.sequences.iter().map(|s| s.name.clone()).collect();
+    let refuse = |refusal: Refusal| -> ! {
+        // The record it names is read again, by its index.
+        let refusal = refusal.naming_line(|i| {
+            let record = open(Some(streamed))
+                .ok()
+                .and_then(|(_, mut records, _)| records.nth(i))
+                .expect("the record read the first time");
+            picard_analysis::view_sam::sam_string(&header, &record)
+        });
+        // `makeWriter` opened the output before the first record was read, and the throw
+        // leaves it as it is, empty.
+        let _ = std::fs::File::create(&output);
+        eprintln!(
+            "Exception in thread \"main\" {}: {}",
+            refusal.exception(),
+            refusal.message()
+        );
+        std::process::exit(1);
+    };
+    if header_order != "coordinate" {
+        refuse(Refusal::NotCoordinateSorted);
+    }
+    // The marking is [`simple_mark_with_mate_cigar`]'s, a place at a time.
+    let all_libraries = libraries.iter().chain([&unknown_library]).cloned();
+    let mut spool = PlaceSpool::new(all_libraries.collect(), &args)?;
+    let mut refusal = None;
+    let mut count = 0;
+    let mut records = records.lend();
+    while let Some(record) = records.next_record() {
+        let marked = to_record(record);
+        // Of the refusals, the second record's comes before the first's, and that before the rest.
+        if let Err(refused) = mate_cigar_or_refusal(count, &marked, &contigs) {
+            if refusal.is_none() || count == 1 {
+                refusal = Some(refused);
+            }
+        }
+        spool.add(count, &marked, &[])?;
+        count += 1;
+    }
+    drop(records);
+    if let Some(refusal) = refusal {
+        refuse(refusal);
+    }
+    // A bit per record.
+    let mut duplicates = vec![0u64; count.div_ceil(64)];
+    let options = Options {
+        assume_mate_cigar: true,
+        ..options.clone()
+    };
+    let marking = mark_places(spool, &options, |index| {
+        duplicates[index / 64] |= 1 << (index % 64);
+    })?;
 
     let mut out_header = header.clone();
     // `COMMENT.forEach(outputHeader::addComment)`.
@@ -243,25 +266,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         picard_analysis::command_line::ProgramGroup::of("SimpleMarkDuplicatesWithMateCigar");
     // Opened before the first record, as `makeWriter` is, so a throw leaves it empty.
     let mut out = Output::create(&output, &out_header, true)?;
+    let mut tally = Tally::simple();
     for (index, mut written) in open(Some(streamed))?.1.enumerate() {
-        if !marking.written[index] {
+        let duplicate = duplicates[index / 64] >> (index % 64) & 1 != 0;
+        let counted = Record {
+            flags: written.flags,
+            library: library_of(&written).0,
+            ..Record::default()
+        };
+        // A `DT` the input carried stays as it is.
+        let (_, kept) = tally.add(&counted, &options, duplicate, false);
+        if !kept {
             continue;
         }
         written.flags &= !DUPLICATE_READ;
-        if marking.duplicate[index] {
+        if duplicate {
             written.flags |= DUPLICATE_READ;
-        }
-        let existing = string_tag(&written, b"DT");
-        if marking.duplicate_type[index] != existing {
-            written.tags.remove(Tag::new(b"DT"));
-        }
-        if let (Some(code), true) = (
-            &marking.duplicate_type[index],
-            marking.duplicate_type[index] != existing,
-        ) {
-            written
-                .tags
-                .insert(Tag::new(b"DT"), TagValue::Str(code.clone()));
         }
         // `record.setAttribute(PG, chainedPgIds.get(...))` whenever PROGRAM_RECORD_ID is set, and
         // `ADD_PG_TAG_TO_READS` is not read. Nothing here fills `pgIdsSeen` (that is
@@ -278,7 +298,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(path) = metrics_file {
         let text = picard_analysis::mark_duplicates::duplication_metrics_text(
             &picard_analysis::command_line::default_headers("SimpleMarkDuplicatesWithMateCigar"),
-            &marking.metrics,
+            &tally.finish(Some(&marking.optical_pairs)),
             &header
                 .read_groups
                 .iter()
