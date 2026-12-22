@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Replay Picard 3.5.0's own tests on both sides: the `tests` criterion of the Picard tools.
 
-`picard_tests/picard.json` is gatk-rs's extraction (`tools/coverage/picard_tests.py extract` on
-its branch), vendored as is: every tool run Picard's `src/test/java` makes, read statically where
-the sources can be followed and taken from a capture of Picard's own Gradle test run where a test
+`picard_tests/picard.json` is gatk-rs's extraction (`tools/coverage/picard_tests.py extract` of its
+commit 6a8139183, with the corrections of its branch validation/picard-tests-static-imports that
+the commit lacks): every tool run Picard's `src/test/java` makes, read statically where the sources
+can be followed and taken from a capture of Picard's own Gradle test run where a test
 builds its input in Java (`SamFileTester`, `SAMRecordSetBuilder`). gatk-rs replays the 17 Picard
 tools it carries under `gatk <Tool>`; this replays every tool picard-rs's manifest names, against
 `java -jar picard.jar <Tool>` in the oracle image and against the port, both in a container at
