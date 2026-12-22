@@ -478,6 +478,10 @@ impl LineEncoder {
     fn encode(&self, record: &Record, out: &mut String) -> Result<(), WriteError> {
         out.clear();
         match &record.lazy_genotypes {
+            // Still as read, the block is copied by the encoder itself.
+            Some(block) if record.variant.genotypes.unparsed() == Some(block) => {
+                self.sites.encode_into(&record.variant, out)?
+            }
             Some(block) => {
                 let mut site = record.variant.clone();
                 site.genotypes.clear();
@@ -510,7 +514,7 @@ impl LineEncoder {
             variant: decoded.variant,
             lazy_genotypes: decoded.genotype_block,
             fully_decoded: false,
-            raw_sites: None,
+            raw: None,
         }
     }
 }
@@ -575,7 +579,7 @@ fn write_all(
         Held::Lines(spool) => {
             let encoder = LineEncoder::new(header, MissingFields::default());
             let info_types = htsjdk_vcf::record_parse::InfoTypes::new(header);
-            let raw_types = picard_analysis::vcf_io::RawTypes::new(header);
+            let raw_types = picard_analysis::vcf_io::RawTypes::new(header, header, false);
             let lines = spool
                 .into_lines()
                 .unwrap_or_else(|e| die(&format!("htsjdk.samtools.util.RuntimeIOException: {e}")));
@@ -587,7 +591,10 @@ fn write_all(
                 // grammar proves the encoder would write it so.
                 let raw = std::str::from_utf8(&line)
                     .ok()
-                    .and_then(|text| picard_analysis::vcf_io::raw_record(text, header, &raw_types));
+                    .zip(raw_types.as_ref())
+                    .and_then(|(text, types)| {
+                        picard_analysis::vcf_io::raw_record(text, header, types)
+                    });
                 let record = raw.unwrap_or_else(|| encoder.decode(&info_types, &line, version));
                 writer.add(&record).unwrap_or_else(|e| fail(e));
             }
@@ -919,7 +926,7 @@ fn main() {
                         variant: swap_ref_alt(&vc, &tags_to_reverse, &tags_to_drop),
                         lazy_genotypes: None,
                         fully_decoded: false,
-                        raw_sites: None,
+                        raw: None,
                     },
                     &mut line,
                 );
@@ -963,7 +970,7 @@ fn main() {
                     variant: vc,
                     lazy_genotypes,
                     fully_decoded: false,
-                    raw_sites: None,
+                    raw: None,
                 },
                 &mut line,
             );

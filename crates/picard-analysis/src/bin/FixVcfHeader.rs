@@ -151,6 +151,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     _ => false,
                 })
             };
+            // A line whose every id the header has adds none, and is not decoded.
+            vcf.raw_positions(Some(&existing));
             // Every record is read, scanned or not, so that a bad one fails here as it fails the
             // whole-file read; the writing is a second pass over the file.
             for record in vcf.by_ref().take(scanned) {
@@ -195,7 +197,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if let Err(exception) = vcf.check() {
                 die(&exception);
             }
-            vcf = VcfReader::open(&input).unwrap_or_else(|exception| die(&exception));
+            // The genotypes have all been parsed once: nothing in them is left to refuse.
+            vcf = VcfReader::open_deferred(&input).unwrap_or_else(|exception| die(&exception));
             existing.lines.iter().cloned().for_each(&mut add);
             PRIMARY_KEYS
                 .iter()
@@ -218,6 +221,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
              Tribble indices on the fly",
         );
     };
+    // Only the header changes: a text output copies each line as read.
+    if !is_bcf(&output) {
+        vcf.raw_lines(&out_header);
+    }
     vcf.copy_to(&output, &out_header, Some(&dictionary), Ok);
     Ok(())
 }

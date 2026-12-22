@@ -69,9 +69,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         None
     };
-    // Only the header changes: a text output copies each site as read.
+    // Only the header changes: a text output copies each line as read.
     if !picard_analysis::vcf_io::is_bcf(&output) {
-        vcf.raw_sites();
+        vcf.raw_lines(&header);
     }
     vcf.copy_to(&output, &header, index_dictionary, Ok);
     Ok(())

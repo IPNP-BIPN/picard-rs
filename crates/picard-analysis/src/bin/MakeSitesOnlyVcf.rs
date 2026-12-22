@@ -61,7 +61,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     // Sites only, no sample kept and text out: no INFO is read and no site column changes.
     if samples.is_empty() && !picard_analysis::vcf_io::is_bcf(&output) {
-        vcf.raw_sites();
+        vcf.raw_lines(&header);
     }
     vcf.copy_to(&output, &header, index_dictionary, |mut record| {
         // `ctx.getGenotypes().subsetToSamples(samples)`: an empty set is `NO_GENOTYPES`, and
