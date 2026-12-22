@@ -24,6 +24,8 @@ use htsjdk_bam::sam_file::{read_sam_with, write_sam};
 use htsjdk_bam::text_parse::{ParseError, ValidationStringency};
 use rayon::prelude::*;
 
+use crate::java_hash_map::{order_of_puts, string_hash_code};
+
 /// `RANDOM_SEED`'s default.
 pub const DEFAULT_SEED: i32 = 1;
 
@@ -84,7 +86,6 @@ pub const RANDOM_SEED_TAG: &str = "rs";
 /// `SAMProgramRecord.hashCode`: the id's hash, times 31, plus the attribute map's, which is the sum
 /// of `key.hashCode() ^ value.hashCode()` over its entries (`ID` is not one of them).
 pub fn program_record_hash(pg: &htsjdk_bam::header::ProgramRecord) -> i32 {
-    use crate::java_hash_map::string_hash_code;
     let attributes = pg.attributes.iter().fold(0i32, |sum, (key, value)| {
         sum.wrapping_add(string_hash_code(key) ^ string_hash_code(value))
     });
@@ -147,47 +148,6 @@ fn java_max(a: f64, b: f64) -> f64 {
     } else {
         a.max(b)
     }
-}
-
-/// `String.hashCode`, over UTF-16 code units.
-fn java_string_hash(s: &str) -> i32 {
-    s.encode_utf16()
-        .fold(0i32, |h, c| h.wrapping_mul(31).wrapping_add(c as i32))
-}
-
-/// The iteration order of a `new HashSet<String>()` the names were added to in this order:
-/// buckets by `(h ^ h >>> 16) & (n - 1)` at the table size the inserts grew it to, insertion order
-/// within a bucket (a resize splits a bucket without reordering it). A bucket that reaches the
-/// treeification threshold is reordered (or the table resized early, below 64), which this does
-/// not model and refuses rather than answer wrongly.
-fn hash_set_order(names: &[String]) -> Result<Vec<String>, String> {
-    let mut capacity = 16usize;
-    let mut buckets: Vec<Vec<(i32, usize)>> = vec![Vec::new(); capacity];
-    let spread = |h: i32| {
-        let h = h as u32;
-        (h ^ (h >> 16)) as usize
-    };
-    for (index, name) in names.iter().enumerate() {
-        let hash = java_string_hash(name);
-        let bucket = &mut buckets[spread(hash) & (capacity - 1)];
-        bucket.push((hash, index));
-        if bucket.len() > 8 {
-            return Err("a HashSet bucket reached the treeification threshold".to_string());
-        }
-        if index + 1 > capacity * 3 / 4 {
-            capacity *= 2;
-            let mut grown: Vec<Vec<(i32, usize)>> = vec![Vec::new(); capacity];
-            for entry in buckets.into_iter().flatten() {
-                grown[spread(entry.0) & (capacity - 1)].push(entry);
-            }
-            buckets = grown;
-        }
-    }
-    Ok(buckets
-        .into_iter()
-        .flatten()
-        .map(|(_, index)| names[index].clone())
-        .collect())
 }
 
 /// `ConstantMemoryDownsamplingIterator` as `ChainedDownsamplingIterator` drives it: a peeking
@@ -310,7 +270,8 @@ pub fn keep_flags(
         } else {
             raw.floor() as i32 as i64
         };
-        let mut shuffled = hash_set_order(&chunk)?;
+        // The chunk's `HashSet<String>`, as `new ArrayList<>(names)` lists it.
+        let mut shuffled = order_of_puts(chunk.iter().map(|n| (string_hash_code(n), n)), 16);
         for i in (1..shuffled.len()).rev() {
             let j = random.next_int(i as i32 + 1) as usize;
             shuffled.swap(i, j);
@@ -318,7 +279,7 @@ pub fn keep_flags(
         let discarded: std::collections::HashSet<&str> = shuffled
             .iter()
             .take((read - to_keep).max(0) as usize)
-            .map(String::as_str)
+            .map(|name| name.as_str())
             .collect();
         total_templates += read;
         kept_templates += read - discarded.len() as i64;

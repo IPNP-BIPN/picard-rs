@@ -30,23 +30,10 @@ use crate::java_hash_map::string_hash_code;
 /// `MathUtil.MAX_PROB_BELOW_ONE`.
 pub const MAX_PROB_BELOW_ONE: f64 = 0.9999999999999999;
 
-/// The order a default `java.util.HashMap` iterates entries put in this order under these hashes:
-/// by bucket of the final table (16 doubling past three quarters full), insertion order within a
-/// bucket, which `resize` preserves. Keys are assumed distinct; no treeification.
+/// The order a default `java.util.HashMap` iterates entries put in this order under these hashes.
+/// Keys are assumed distinct.
 pub fn java_hash_order<T>(items: Vec<(i32, T)>) -> Vec<T> {
-    let mut capacity = 16usize;
-    while items.len() > capacity * 3 / 4 {
-        capacity *= 2;
-    }
-    let mut keyed: Vec<(usize, T)> = items
-        .into_iter()
-        .map(|(hash, item)| {
-            let h = hash as u32;
-            (((h ^ (h >> 16)) as usize) & (capacity - 1), item)
-        })
-        .collect();
-    keyed.sort_by_key(|(bucket, _)| *bucket);
-    keyed.into_iter().map(|(_, item)| item).collect()
+    crate::java_hash_map::order_of_puts(items, 16)
 }
 
 /// `Objects.hashCode` of an optional string.

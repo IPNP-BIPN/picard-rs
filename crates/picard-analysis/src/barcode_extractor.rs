@@ -492,19 +492,7 @@ pub fn parse_input_file(
 
 /// `HashSet<>(n)` iteration order for keys with these hashes, in insertion order.
 pub fn hash_set_order<T>(items: Vec<(i32, T)>, initial: usize) -> Vec<T> {
-    let mut capacity = initial.max(1).next_power_of_two();
-    while items.len() > capacity * 3 / 4 {
-        capacity *= 2;
-    }
-    let mut keyed: Vec<(usize, T)> = items
-        .into_iter()
-        .map(|(hash, item)| {
-            let h = hash as u32;
-            (((h ^ (h >> 16)) as usize) & (capacity - 1), item)
-        })
-        .collect();
-    keyed.sort_by_key(|(bucket, _)| *bucket);
-    keyed.into_iter().map(|(_, item)| item).collect()
+    crate::java_hash_map::order_of_puts(items, initial.max(1).next_power_of_two())
 }
 
 /// `ExtractBarcodesProgram.finalizeMetrics`.

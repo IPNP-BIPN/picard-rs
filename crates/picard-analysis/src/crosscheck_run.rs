@@ -19,7 +19,7 @@ use crate::fingerprint::{
     java_hash_order, load_vcf_fingerprints, BlockTerms, Fingerprint, HaplotypeMap, IdDetails,
     MatchResults, Probs, SamOptions, SharedRandom,
 };
-use crate::java_hash_map::string_hash_code;
+use crate::java_hash_map::{order_of_computes, string_hash_code};
 use rayon::prelude::*;
 
 /// `CrosscheckMetric.DataType`.
@@ -91,22 +91,34 @@ pub struct Options {
 /// fresh table ends one doubling past that), then puts each entry: a key already present keeps
 /// its node and takes the new value, a new one joins the end of its bin, and the table doubles
 /// whenever the count reaches three quarters of it. A resize moves the nodes before a bin's last
-/// run to the FRONT of their new bin, in reverse. No treeification: bins stay under eight.
+/// run to the FRONT of their new bin, in reverse.
+///
+/// A bin that reaches nine nodes presizes a table of fewer than 64 bins for twice as many entries
+/// as it has bins, and is a tree in a wider one: a new node then goes to its FRONT, and a resize
+/// keeps the order of each half, still a tree above six nodes.
 pub fn concurrent_hash_order<T>(
     files: Vec<Vec<(i32, T)>>,
     initial_capacity: usize,
     same: impl Fn(&T, &T) -> bool,
 ) -> Vec<T> {
-    type Table<T> = Vec<Vec<(usize, T)>>;
+    /// A bin: whether it is a tree, and its nodes.
+    type Table<T> = Vec<(bool, Vec<(usize, T)>)>;
     let spread = |h: i32| ((h ^ ((h as u32) >> 16) as i32) & 0x7fff_ffff) as usize;
     fn transfer<T>(table: Table<T>) -> Table<T> {
         let n = table.len();
-        let mut next: Table<T> = (0..2 * n).map(|_| Vec::new()).collect();
-        for (i, mut nodes) in table.into_iter().enumerate() {
+        let mut next: Table<T> = (0..2 * n).map(|_| (false, Vec::new())).collect();
+        for (i, (tree, mut nodes)) in table.into_iter().enumerate() {
             if nodes.is_empty() {
                 continue;
             }
             let high_bit = |h: usize| h & n != 0;
+            if tree {
+                let (high, low): (Vec<_>, Vec<_>) =
+                    nodes.into_iter().partition(|node| high_bit(node.0));
+                next[i] = (low.len() > 6, low);
+                next[i + n] = (high.len() > 6, high);
+                continue;
+            }
             let mut last_run = 0;
             for k in 1..nodes.len() {
                 if high_bit(nodes[k].0) != high_bit(nodes[k - 1].0) {
@@ -126,47 +138,64 @@ pub fn concurrent_hash_order<T>(
                     low.insert(0, node);
                 }
             }
-            next[i] = low;
-            next[i + n] = high;
+            next[i] = (false, low);
+            next[i + n] = (false, high);
         }
         next
     }
-    let three_quarters = |n: usize| n - (n >> 2);
-    let mut size_ctl = ((1.0 + initial_capacity as f32 / 0.75) as usize).next_power_of_two();
+    /// The count at which a table of `n` bins doubles.
+    fn full(n: usize) -> usize {
+        n - (n >> 2)
+    }
+    /// `tryPresize`: doubles the table until it holds `size` entries and a half more.
+    fn presize<T>(table: &mut Table<T>, size: usize) {
+        let wanted = (size + (size >> 1) + 1).next_power_of_two();
+        while wanted > full(table.len()) {
+            *table = transfer(std::mem::take(table));
+        }
+    }
+    let initial = ((1.0 + initial_capacity as f32 / 0.75) as usize).next_power_of_two();
     let mut table: Table<T> = Vec::new();
     let mut count = 0usize;
     for file in files {
-        // `tryPresize(m.size())`.
-        let wanted = (file.len() + (file.len() >> 1) + 1).next_power_of_two();
-        loop {
-            if table.is_empty() {
-                let n = size_ctl.max(wanted);
-                table = (0..n).map(|_| Vec::new()).collect();
-                size_ctl = three_quarters(n);
-            } else if wanted <= size_ctl {
-                break;
-            } else {
-                table = transfer(table);
-                size_ctl = three_quarters(table.len());
-            }
+        if table.is_empty() {
+            let wanted = (file.len() + (file.len() >> 1) + 1).next_power_of_two();
+            table = (0..initial.max(wanted))
+                .map(|_| (false, Vec::new()))
+                .collect();
         }
+        presize(&mut table, file.len());
         for (hash, item) in file {
             let h = spread(hash);
             let n = table.len();
-            let bin = &mut table[h & (n - 1)];
+            let (tree, bin) = &mut table[h & (n - 1)];
             if let Some(node) = bin.iter_mut().find(|(_, t)| same(t, &item)) {
                 node.1 = item;
                 continue;
             }
-            bin.push((h, item));
+            if *tree {
+                bin.insert(0, (h, item));
+            } else {
+                bin.push((h, item));
+                if bin.len() > 8 {
+                    if n < 64 {
+                        presize(&mut table, 2 * n);
+                    } else {
+                        *tree = true;
+                    }
+                }
+            }
             count += 1;
-            while count >= size_ctl {
+            while count >= full(table.len()) {
                 table = transfer(table);
-                size_ctl = three_quarters(table.len());
             }
         }
     }
-    table.into_iter().flatten().map(|(_, item)| item).collect()
+    table
+        .into_iter()
+        .flat_map(|(_, bin)| bin)
+        .map(|(_, item)| item)
+        .collect()
 }
 
 /// `Fingerprint.getFingerprintIdDetailsStringFunction`.
@@ -203,14 +232,11 @@ pub fn merge_by(
             None => groups.push((key, vec![entry])),
         }
     }
-    // `groupingBy` fills its `HashMap` with `computeIfAbsent`, which puts a new key at the head
-    // of its bin: within a bin, the last group seen comes first.
-    let groups = java_hash_order(
+    // `groupingBy` fills its `HashMap` with `computeIfAbsent`.
+    let groups = order_of_computes(
         groups
             .into_iter()
-            .rev()
-            .map(|(k, l)| (string_hash_code(&k), (k, l)))
-            .collect(),
+            .map(|(k, l)| (string_hash_code(&k), (k, l))),
     );
     let mut merged: Vec<(IdDetails, Fingerprint)> = Vec::new();
     for (key, mut list) in groups {
@@ -1099,6 +1125,22 @@ mod tests {
         (11, 8),
     ];
     const JAVA_TWO: [u32; 12] = [0, 2, 4, 5, 6, 7, 8, 9, 10, 11, 1, 3];
+
+    // The names `q<number>` whose spread hash ends in the six bits of 5, the first sixty of them,
+    // put one by one into a `new ConcurrentHashMap<>(1)` of Java 17.0.19.
+    const JAVA_CROWDED: &str = "4514 4437 4316 4239 4118 3986 3942 3865 3821 3788 3744 3700 3667 3623 3546 3502 3469 3425 3348 3304 3227 2050 1280 1082 2094 2171 2292 2490 3029 3106 4459 4415 4338 4217 4019 3964 3920 3887 3843 3766 3722 3689 3645 3601 3568 3524 3447 3403 3326 3249 3205 2072 1181 1060 909 2193 2270 2391 3007 3128";
+
+    #[test]
+    fn a_crowded_concurrent_bin_iterates_as_java_17s_does() {
+        let files: Vec<Vec<(i32, String)>> = (0..)
+            .map(|number| (string_hash_code(&format!("q{number}")), number.to_string()))
+            .filter(|(hash, _)| (hash ^ ((*hash as u32) >> 16) as i32) & 63 == 5)
+            .take(60)
+            .map(|name| vec![name])
+            .collect();
+        let order = concurrent_hash_order(files, 1, |a, b| a == b);
+        assert_eq!(order.join(" "), JAVA_CROWDED);
+    }
 
     #[test]
     fn a_concurrent_map_iterates_as_java_17s_does() {
