@@ -242,8 +242,8 @@ fn main() {
                 .expect("library")
                 .1;
             let negative = record.flags & REVERSE != 0;
-            let paired = record.flags & PAIRED != 0;
-            let second = record.flags & SECOND != 0;
+            // An unpaired read counts as read ONE.
+            let read_two = record.flags & (PAIRED | SECOND) == PAIRED | SECOND;
             for block in
                 htsjdk_bam::alignment_block::alignment_blocks(&record.cigar, record.alignment_start)
             {
@@ -261,29 +261,21 @@ fn main() {
                 );
                 let read = block.read_start as usize - 1 + (start - first);
                 let read = read..read + (end - start);
-                let called = record.read_bases[read.clone()].iter().zip(&quals[read]);
-                for ((position, (base, &qual)), context) in (start + 1..).zip(called).zip(&contexts)
-                {
-                    let Some(context) = *context else {
-                        continue;
-                    };
-                    if i64::from(qual as i8) < minimum_quality {
-                        continue;
-                    }
-                    let position = position as i32;
-                    if let Some(mask) = &interval_mask {
-                        if !mask.get(index, position) {
-                            continue;
-                        }
-                    }
-                    if let Some(db) = &db_snp {
-                        if db.is_db_snp_site(contig_name, position) {
-                            continue;
-                        }
-                    }
-                    let base = base.to_ascii_uppercase();
-                    counter.count(context, base, negative, paired, second);
+                let quals = &quals[read.clone()];
+                let good = |at: usize| i64::from(quals[at] as i8) >= minimum_quality;
+                let called = &record.read_bases[read];
+                if interval_mask.is_none() && db_snp.is_none() {
+                    counter.count(&contexts, called, good, negative, read_two);
+                    continue;
                 }
+                let takes = |at: usize| {
+                    let position = (start + 1 + at) as i32;
+                    good(at)
+                        && (interval_mask.as_ref()).is_none_or(|mask| mask.get(index, position))
+                        && !(db_snp.as_ref())
+                            .is_some_and(|db| db.is_db_snp_site(contig_name, position))
+                };
+                counter.count(&contexts, called, takes, negative, read_two);
             }
         }
         count += 1;
