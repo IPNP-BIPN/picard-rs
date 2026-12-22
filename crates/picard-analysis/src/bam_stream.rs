@@ -26,6 +26,7 @@ use htsjdk_bam::record::BamRecord;
 use htsjdk_bam::sam_file::read_sam_with;
 use htsjdk_bam::tag::Tag;
 use htsjdk_bam::text_parse::{ParseError, ValidationStringency};
+use htsjdk_bam::writer::BAM_MAGIC;
 use htsjdk_bgzf::BgzfError;
 use std::cell::RefCell;
 use std::convert::Infallible;
@@ -1967,9 +1968,32 @@ impl<R: BufRead> RecordStream<R> {
         Ok(())
     }
 
+    /// Reads what a BAM's header takes, going by the lengths in it. A dictionary may have a million
+    /// contigs: [`BamReader::new`] is not to begin it again at every block.
+    fn fill_header(&mut self) -> io::Result<()> {
+        self.fill(8)?;
+        let number = |held: &[u8], at: usize| {
+            let number = held.get(at..at + 4)?;
+            usize::try_from(i32::from_le_bytes(number.try_into().unwrap())).ok()
+        };
+        let text = number(&self.buf, 4).filter(|_| self.buf.starts_with(&BAM_MAGIC));
+        let Some(text) = text else { return Ok(()) };
+        let mut end = 8 + text;
+        self.fill(end + 4)?;
+        for _ in 0..number(&self.buf, end).unwrap_or(0) {
+            end += 4;
+            self.fill(end + 4)?;
+            let name = number(&self.buf, end).filter(|&length| length > 0);
+            let Some(name) = name else { break };
+            end += 4 + name;
+        }
+        self.fill(end + 4)
+    }
+
     /// [`BamReader::new`]. A `Truncated` answer is only final once the whole stream is held,
     /// which is when it reports the length the whole-file read would have.
     pub fn header(&mut self) -> Result<SamHeader, Failure> {
+        self.fill_header()?;
         loop {
             match BamReader::new(&self.buf) {
                 Ok(reader) => {
@@ -2526,6 +2550,46 @@ mod tests {
         std::fs::write(&path, &file[..20]).unwrap();
         assert!(header_only(path_str).is_none());
         std::fs::remove_file(&path).unwrap();
+    }
+
+    /// The answer is that of the whole stream, wherever this stops and whatever a length says, and
+    /// what follows a header is not waited for.
+    #[test]
+    fn a_header_is_held_to_its_end() {
+        let contig = |n| format!("@SQ\tSN:c{n}\tLN:{}\n", n + 1);
+        let contigs: String = (0..40).map(contig).collect();
+        let read = "r\t4\t*\t0\t0\t*\t*\t0\t0\tACGT\tIIII\n";
+        let (plain, start) = plain_of(&format!("@HD\tVN:1.6\n{contigs}{read}"));
+        let mut cases: Vec<Vec<u8>> = (0..=plain.len()).map(|n| plain[..n].to_vec()).collect();
+        // The length of the text, how many contigs there are, and the length of each one's name.
+        let number = |at: usize| i32::from_le_bytes(plain[at..at + 4].try_into().unwrap());
+        let mut lengths = vec![4, 8 + number(4) as usize];
+        let mut at = lengths[1] + 4;
+        while at < start {
+            lengths.push(at);
+            at += 4 + number(at) as usize + 4;
+        }
+        assert_eq!((lengths.len(), at), (42, start));
+        for at in lengths {
+            for other in [-1, 100_000, number(at) - 1] {
+                let mut case = plain.clone();
+                case[at..at + 4].copy_from_slice(&other.to_le_bytes());
+                cases.push(case);
+            }
+        }
+        for case in &cases {
+            let mut stream = RecordStream::new(BufReader::with_capacity(7, &case[..]));
+            match (BamReader::new(case), stream.header()) {
+                (Ok(whole), Ok(header)) => {
+                    assert_eq!(header.encode(), whole.header.text.encode());
+                    assert_eq!(stream.binary_sequences, whole.header.binary_sequences);
+                    assert_eq!(stream.start, whole.records_start());
+                    assert!(stream.buf.len() < stream.start + 7);
+                }
+                (Err(whole), Err(Failure::Bam(streamed))) => assert_eq!(streamed, whole),
+                (whole, _) => panic!("not as {whole:?}"),
+            }
+        }
     }
 
     #[test]

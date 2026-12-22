@@ -72,16 +72,16 @@ impl Thrown {
     }
 }
 
-/// What the threads write to.
+/// What the threads write to. What there is of each contig is held once for them all.
 pub(crate) struct Target<'h> {
-    pub header: &'h SamHeader,
+    pub header: &'h Arc<SamHeader>,
     pub file: File,
     /// Whether it is SAM text, and not a BAM.
     pub text: bool,
     pub level: u32,
     pub deflater: Deflater,
     pub checker: Option<Checker>,
-    pub reference_lengths: Vec<i32>,
+    pub reference_lengths: Arc<[i32]>,
 }
 
 /// [`Target`], and what its pieces hand on.
@@ -145,10 +145,10 @@ pub struct Pen {
     checker: Option<Checker>,
     /// The place of the first record in the order of the header, the last being the checker's.
     first: Option<Key>,
-    text: Option<SamHeader>,
+    text: Option<Arc<SamHeader>>,
     /// The bytes of a record to be written as text, reused.
     edited: Vec<u8>,
-    reference_lengths: Vec<i32>,
+    reference_lengths: Arc<[i32]>,
     /// What the index is told of each record, where there is one.
     entries: Option<Vec<Entry>>,
     blocks: BgzfWriter<Shared>,

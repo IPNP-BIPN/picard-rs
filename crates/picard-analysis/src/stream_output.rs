@@ -7,7 +7,7 @@
 
 use std::fs::File;
 use std::io::{self, BufWriter, Seek, SeekFrom, Write};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use crate::bam_edit::{self, Editor, TagEdit};
 use crate::bam_pieces::numbered;
@@ -151,7 +151,7 @@ fn close(path: &str) -> Option<bool> {
 #[allow(clippy::large_enum_variant)]
 enum Sink {
     /// The text writer, and the header length that [`java_writer::sam_on_disk`] keeps.
-    Sam(BufWriter<File>, SamHeader, usize),
+    Sam(BufWriter<File>, Arc<SamHeader>, usize),
     /// Its index built as it is written, where one is, without waiting for the blocks in flight.
     Bam(EncodedBamWriter<BufWriter<File>>),
     /// While records are poured into it.
@@ -176,7 +176,7 @@ pub struct Output {
     line: Vec<u8>,
     /// Whether the header says coordinate, the only order htsjdk's writer indexes a BAM in.
     coordinate: bool,
-    header: SamHeader,
+    header: Arc<SamHeader>,
 }
 
 /// `SAMSortOrderChecker`, which a writer opened presorted runs on every record when its header's
@@ -185,7 +185,7 @@ pub struct Output {
 #[derive(Clone)]
 pub(crate) struct Checker {
     queryname: bool,
-    names: Vec<String>,
+    names: Arc<[String]>,
     pub previous: Option<Key>,
 }
 
@@ -270,13 +270,14 @@ impl Output {
         let opened_first = opened_first || std::fs::symlink_metadata(path).is_ok();
         let sam = path.ends_with(".sam");
         let coordinate = header.attributes.get("SO") == Some("coordinate");
+        let shared = Arc::new(header.clone());
         let sink = if crate::cram_output::is_cram(path) {
             Sink::Cram(crate::cram_output::CramFile::create(path, header)?)
         } else if sam {
             let mut out = BufWriter::with_capacity(1 << 20, File::create(path)?);
             let text = header.encode_replacing_version();
             out.write_all(text.as_bytes())?;
-            Sink::Sam(out, header.clone(), text.len())
+            Sink::Sam(out, shared.clone(), text.len())
         } else {
             bam_sink(File::create(path)?, header)?
         };
@@ -297,7 +298,7 @@ impl Output {
             edited: Vec::new(),
             line: Vec::new(),
             coordinate,
-            header: header.clone(),
+            header: shared,
         })
     }
 
