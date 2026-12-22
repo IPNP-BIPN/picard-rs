@@ -298,6 +298,9 @@ def reference(row, picard, out_dir, options, math=None):
     `math`, the same with `Math`'s logarithms and exponentials as fdlibm gives them."""
     store, kind = kept(row, options), math or "reference"
     if store and (store / f"{kind}.json").exists():
+        for link in (p for p in (store / kind).rglob("*") if p.is_symlink()):
+            # A link the run made again: `copytree` writes over a file, not over a link.
+            (out_dir / link.relative_to(store / kind)).unlink(missing_ok=True)
         shutil.copytree(store / kind, out_dir, symlinks=True, dirs_exist_ok=True)
         return subprocess.CompletedProcess([], **json.loads((store / f"{kind}.json").read_text()))
     before = snapshot(out_dir)
@@ -640,6 +643,13 @@ def self_check():
     assert second["args"] == ["I=/d", "O=/c", "L=1", "L=2"] and second["delete"] == ["/c"] and second["copy"] == []
     assert second["after"] is first and second["expected_exit"] == 1 and "expects_exception" not in second
     assert kept(first, argparse.Namespace(keep="/k")) != kept(second, argparse.Namespace(keep="/k"))
+    with tempfile.TemporaryDirectory() as tmp:
+        options = argparse.Namespace(keep=tmp)
+        (kept(first, options) / "reference").mkdir(parents=True)
+        (kept(first, options) / "reference.json").write_text('{"returncode": 0, "stdout": "", "stderr": ""}')
+        for place_of in (kept(first, options) / "reference", Path(tmp)):
+            (place_of / "l").symlink_to("/work/out/f")
+        assert reference(first, None, Path(tmp), options).returncode == 0
     assert fasta_index(b">a x\nACGT\nAC\n>b\nA\n") == "a\t6\t5\t4\t5\nb\t1\t16\t1\t2\n"
     # One record of 40 bytes at 10, in blocks of 100 inflated bytes that two libraries deflated to 30 and to 28.
     index = [b"BAI\1", (1).to_bytes(4, "little"), (1).to_bytes(4, "little"), (4681).to_bytes(4, "little"), (1).to_bytes(4, "little")]
