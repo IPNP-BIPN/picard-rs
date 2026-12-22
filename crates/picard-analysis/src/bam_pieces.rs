@@ -405,7 +405,10 @@ impl Pieces {
                 if headed {
                     from = pointer(start);
                 }
-                begun.pointer = pointer(end);
+                // One in which no record ends has nothing but more of the one begun before it.
+                if headed || start < end {
+                    begun.pointer = pointer(end);
+                }
             }
             Some((start, end, first, from))
         })??;

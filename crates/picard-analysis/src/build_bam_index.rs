@@ -225,16 +225,26 @@ mod tests {
     }
 
     /// Records across many pieces, some split by a block's end or a piece's, others that end with
-    /// one: the threads give the index the read in turn gives, chunk for chunk.
+    /// one, and one longer than a piece: the threads give the index the read in turn gives, chunk for
+    /// chunk.
     #[test]
     fn the_index_shared_out_is_the_one_made_in_turn() {
         let dir = std::env::temp_dir();
         let path = dir.join(format!("index-shared-{}.bam", std::process::id()));
         let path = path.to_str().unwrap();
         let head = "@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:c1\tLN:900000\n@SQ\tSN:c2\tLN:900000\n";
+        // Nothing the deflater could make much shorter.
+        let mut seed = 1u32;
+        let long: String = std::iter::repeat_with(|| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            char::from(b"ACGT"[(seed >> 30) as usize])
+        })
+        .take(1_000_000)
+        .collect();
         crate::bam_pieces::tests::write_bam(path, head, |i, bases, quals| {
             let (contig, at) = (1 + i / 15_000, 1 + i % 15_000 * 50);
             match i {
+                100 => format!("l\t0\tc1\t{at}\t9\t10M999990S\t*\t0\t0\t{long}\t{long}\n"),
                 29_000.. => format!("u{i}\t4\t*\t0\t0\t*\t*\t0\t0\t{bases}\t{quals}\n"),
                 _ if i % 9 == 0 => {
                     format!("p{i}\t4\tc{contig}\t{at}\t0\t*\t*\t0\t0\t{bases}\t{quals}\n")
