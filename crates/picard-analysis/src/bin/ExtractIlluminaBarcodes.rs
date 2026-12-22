@@ -13,6 +13,7 @@ use picard_analysis::barcode_extractor::{finalize, parse_input_file, Distance, E
 use picard_analysis::illumina_files::{parse_read_structure, SegmentKind};
 use picard_analysis::illumina_reader::{eamss, Run};
 use picard_analysis::metrics_cli::{refuse_validation, thrown, Args};
+use picard_analysis::vcf_io::log_error;
 
 const TOOL: &str = "ExtractIlluminaBarcodes";
 
@@ -141,6 +142,14 @@ fn main() {
     for (at, (k, _)) in declared.iter().enumerate() {
         declared_at.entry(k.clone()).or_insert(at);
     }
+    // `PerTileBarcodeExtractor.run` keeps a tile's exception to itself and the other tiles go on
+    // (ExtractIlluminaBarcodes.java:388); the run then ends without its metrics (:216).
+    let mut failed = false;
+    let mut fail = |tile: i32, exception: &str| {
+        log_error(TOOL, &format!("Error processing tile {tile}"));
+        eprintln!("{exception}");
+        failed = true;
+    };
     // `doWork` keeps one list of tile extractors across the lanes and submits the WHOLE list after
     // each lane, so a lane's tiles run once for every lane from it to the last. Each run counts
     // into the same extractor's metrics, and writes the same barcode file again.
@@ -152,7 +161,13 @@ fn main() {
         }
         let run = Run::new(&basecalls, lane, &wanted, &basecalls).unwrap_or_else(|e| thrown(&e));
         for &tile in &run.tiles {
-            let clusters = run.tile(tile, &reads, 2).unwrap_or_else(|e| thrown(&e));
+            let clusters = match run.tile(tile, &reads, 2) {
+                Ok(clusters) => clusters,
+                Err(e) => {
+                    fail(tile, &e);
+                    continue;
+                }
+            };
             let mut text = String::new();
             for i in 0..clusters.len() {
                 let c = clusters.cluster(i);
@@ -224,10 +239,21 @@ fn main() {
             } else {
                 std::fs::write(&path, text)
             };
-            if let Err(e) = written {
-                thrown(&format!("htsjdk.samtools.SAMException: {e}"));
+            if written.is_err() {
+                let uri = picard_analysis::java_writer::bam_filename(&path.display().to_string());
+                fail(
+                    tile,
+                    &format!("htsjdk.samtools.SAMException: Error opening file for writing: {uri}"),
+                );
             }
         }
+    }
+    if failed {
+        log_error(
+            TOOL,
+            "Abandoning metrics calculation because one or more PerTileBarcodeExtractors failed.",
+        );
+        std::process::exit(4);
     }
     finalize(&mut metrics, &mut no_match);
     let mut file = MetricsFile::new();
