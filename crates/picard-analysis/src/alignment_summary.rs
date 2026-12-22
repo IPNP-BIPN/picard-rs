@@ -1049,12 +1049,10 @@ fn read_group_of(record: &BamRecord) -> Option<String> {
         .with_str(Tag::new(b"RG"), |text| text.map(str::to_string))
 }
 
-/// The tool's accumulation levels: one [`GroupCollector`] per unit, all reads first, then the
-/// units of each level asked for, keyed off the header's read groups.
-///
-/// The levels are APPENDED to the default rather than replacing it, the way Picard's parser
-/// treats a collection argument, so a row asking for LIBRARY asks for all reads as well.
+/// The tool's accumulation levels: one [`GroupCollector`] per unit of each level asked for, all
+/// reads first, keyed off the header's read groups.
 pub struct LevelCollectors {
+    all_reads: bool,
     units: Vec<Unit>,
     collectors: Vec<GroupCollector>,
     sample_of: BTreeMap<String, String>,
@@ -1095,11 +1093,15 @@ impl LevelCollectors {
             );
         }
 
-        let mut units: Vec<Unit> = vec![Unit {
-            sample: None,
-            library: None,
-            read_group: None,
-        }];
+        let all_reads = levels.iter().any(|level| level == "ALL_READS");
+        let mut units: Vec<Unit> = Vec::new();
+        if all_reads {
+            units.push(Unit {
+                sample: None,
+                library: None,
+                read_group: None,
+            });
+        }
         let push = |unit: Unit, units: &mut Vec<Unit>| {
             if !units.contains(&unit) {
                 units.push(unit);
@@ -1146,6 +1148,7 @@ impl LevelCollectors {
             .map(|_| GroupCollector::new(options.clone()))
             .collect();
         LevelCollectors {
+            all_reads,
             units,
             collectors,
             sample_of,
@@ -1211,8 +1214,9 @@ impl LevelCollectors {
             }
         }
         // The histograms are the unattributed collector's: a run asking for libraries still
-        // writes one read-length table, not one per library.
-        for (label, histogram) in self.collectors[0].read_length_histograms() {
+        // writes one read-length table, not one per library, and one without `ALL_READS` none.
+        let all_reads = self.collectors.iter().take(usize::from(self.all_reads));
+        for (label, histogram) in all_reads.flat_map(|c| c.read_length_histograms()) {
             file.histograms.push(htsjdk_metrics::file::Histogram {
                 bin_label: "READ_LENGTH".to_string(),
                 value_label: label.to_string(),

@@ -44,6 +44,9 @@ The reference stays Picard 3.5.0, on htsjdk 5.0.0 through htsjdk-rs `2116a33`.
 - CreateSequenceDictionary reads a gzipped reference and writes the digest it is asked for.
 - A `JAVASCRIPT_FILE` script can ask a read for its start, end and CIGAR, reads a getter as a property
   as Nashorn does, and fails when it asks an unpaired read about its pair.
+- FindMendelianViolations leaves a trio with an uncalled genotype out, ExtractIlluminaBarcodes goes
+  on past a tile it cannot write and returns 4, and an accumulation level given to one program of
+  CollectMultipleMetrics reaches them all.
 - Audit findings: the write-time BAI, MarkDuplicates barcodes and UMIs, SortVcf inputs, interval
   names, BED parsing.
 

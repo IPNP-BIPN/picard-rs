@@ -148,7 +148,6 @@ struct Shared<'a> {
     outext: &'a str,
     input: &'a str,
     reference: Option<&'a str>,
-    levels: &'a [String],
     db_snp: Option<&'a str>,
     intervals: Option<&'a str>,
     refflat: Option<&'a str>,
@@ -172,12 +171,6 @@ fn instance(program: Program, s: &Shared) -> (Vec<String>, Vec<String>) {
     // The shared pass made the sort check already; the programs are told the input is sorted.
     let sorted = "ASSUME_SORTED=true".to_string();
     let stop = format!("STOP_AFTER={}", s.stop_after);
-    let levels = |args: &mut Vec<String>| {
-        args.push("METRIC_ACCUMULATION_LEVEL=null".to_string());
-        for level in s.levels {
-            args.push(format!("METRIC_ACCUMULATION_LEVEL={level}"));
-        }
-    };
     let mut output = |args: &mut Vec<String>, name: &str, extension: &str| {
         let path = format!("{ob}{extension}{ext}");
         args.push(format!("{name}={path}"));
@@ -189,11 +182,6 @@ fn instance(program: Program, s: &Shared) -> (Vec<String>, Vec<String>) {
             if !s.skip_plotting {
                 args.push(format!("HISTOGRAM_FILE={ob}.read_length_histogram.pdf"));
             }
-            // This port appends to its ALL_READS default and has no `null`; the set it is given
-            // always holds ALL_READS here, which is the same set.
-            for level in s.levels {
-                args.push(format!("METRIC_ACCUMULATION_LEVEL={level}"));
-            }
             // The shared pass stops every program at once, this one included.
             args.push(stop);
         }
@@ -202,7 +190,6 @@ fn instance(program: Program, s: &Shared) -> (Vec<String>, Vec<String>) {
             if !s.skip_plotting {
                 args.push(format!("Histogram_FILE={ob}.insert_size_histogram.pdf"));
             }
-            levels(&mut args);
             args.extend([sorted, stop]);
         }
         Program::QualityScoreDistribution => {
@@ -232,7 +219,6 @@ fn instance(program: Program, s: &Shared) -> (Vec<String>, Vec<String>) {
             if !s.skip_plotting {
                 args.push(format!("CHART_OUTPUT={ob}.gc_bias.pdf"));
             }
-            levels(&mut args);
             args.extend([
                 "SCAN_WINDOW_SIZE=100".to_string(),
                 "MINIMUM_GENOME_FRACTION=1.0E-5".to_string(),
@@ -247,7 +233,6 @@ fn instance(program: Program, s: &Shared) -> (Vec<String>, Vec<String>) {
             if !s.skip_plotting {
                 args.push(format!("CHART_OUTPUT={ob}.rna_coverage.pdf"));
             }
-            levels(&mut args);
             if let Some(i) = s.intervals {
                 args.push(format!("RIBOSOMAL_INTERVALS={i}"));
             }
@@ -349,7 +334,7 @@ fn main() {
     let reference = args.get("REFERENCE_SEQUENCE").map(str::to_string);
     let assume_sorted = args.bool("ASSUME_SORTED", true);
     let stop_after = args.int("STOP_AFTER", 0);
-    let levels = {
+    let mut levels = {
         let mut out: Vec<String> = Vec::new();
         for level in args.collection("METRIC_ACCUMULATION_LEVEL", &["ALL_READS"]) {
             if !matches!(
@@ -440,7 +425,6 @@ fn main() {
         outext: file_extension.as_deref().unwrap_or(""),
         input: &input,
         reference: reference.as_deref(),
-        levels: &levels,
         db_snp: db_snp.as_deref(),
         intervals: intervals.as_deref(),
         refflat: refflat.as_deref(),
@@ -477,9 +461,34 @@ fn main() {
                 let name = name_of(word).to_uppercase();
                 list(&name) || !given(&name)
             });
-            program_args.extend(extra);
+            // `makeInstance` hands every program the one set of levels, so what one is given here is
+            // given to all, those before it included (CollectMultipleMetrics.java:740, 751).
+            let (level, others): (Vec<String>, Vec<String>) = extra
+                .into_iter()
+                .partition(|word| name_of(word) == "METRIC_ACCUMULATION_LEVEL");
+            for word in level {
+                match &word["METRIC_ACCUMULATION_LEVEL=".len()..] {
+                    "null" => levels.clear(),
+                    level if levels.iter().any(|l| l == level) => {}
+                    level => levels.push(level.to_string()),
+                }
+            }
+            program_args.extend(others);
         }
         runs.push((*program, binary, program_args, outputs));
+    }
+    for (_, binary, args, _) in &mut runs {
+        if rows("option", binary)
+            .iter()
+            .any(|o| o[2] == "METRIC_ACCUMULATION_LEVEL")
+        {
+            args.push("METRIC_ACCUMULATION_LEVEL=null".to_string());
+            args.extend(
+                levels
+                    .iter()
+                    .map(|l| format!("METRIC_ACCUMULATION_LEVEL={l}")),
+            );
+        }
     }
 
     // Every program's extra arguments are taken by its instance; any left over named a program

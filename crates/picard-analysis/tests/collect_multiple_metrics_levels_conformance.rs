@@ -45,7 +45,34 @@ fn rows(kind: &str) -> Vec<(String, String)> {
 
 #[test]
 fn every_level_reaches_every_program_picard_hands_it_to() {
-    let dir = std::env::temp_dir().join(format!("cmm-levels-{}", std::process::id()));
+    writes_the_golden(
+        "asked",
+        &[
+            "METRIC_ACCUMULATION_LEVEL=ALL_READS",
+            "METRIC_ACCUMULATION_LEVEL=SAMPLE",
+            "METRIC_ACCUMULATION_LEVEL=LIBRARY",
+            "METRIC_ACCUMULATION_LEVEL=READ_GROUP",
+        ],
+    );
+}
+
+/// `makeInstance` hands every program the one set, so a level that an extra argument adds for the
+/// third program reaches the first (CollectMultipleMetrics.java:740 and 751), as the replay of
+/// `CollectMultipleMetricsTest.testAlignmentSummaryViaMultipleMetrics` shows.
+#[test]
+fn a_level_given_to_one_program_reaches_the_others() {
+    writes_the_golden(
+        "extra",
+        &[
+            "EXTRA_ARGUMENT=CollectInsertSizeMetrics::METRIC_ACCUMULATION_LEVEL=SAMPLE",
+            "EXTRA_ARGUMENT=CollectInsertSizeMetrics::METRIC_ACCUMULATION_LEVEL=LIBRARY",
+            "EXTRA_ARGUMENT=CollectInsertSizeMetrics::METRIC_ACCUMULATION_LEVEL=READ_GROUP",
+        ],
+    );
+}
+
+fn writes_the_golden(name: &str, levels: &[&str]) {
+    let dir = std::env::temp_dir().join(format!("cmm-levels-{name}-{}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("a scratch directory");
     for (name, text) in rows("input") {
         std::fs::write(dir.join(name), text).expect("the fixture");
@@ -56,14 +83,11 @@ fn every_level_reaches_every_program_picard_hands_it_to() {
             "I=in.sam",
             "O=m",
             "R=ref.fasta",
-            "METRIC_ACCUMULATION_LEVEL=ALL_READS",
-            "METRIC_ACCUMULATION_LEVEL=SAMPLE",
-            "METRIC_ACCUMULATION_LEVEL=LIBRARY",
-            "METRIC_ACCUMULATION_LEVEL=READ_GROUP",
             "PROGRAM=CollectGcBiasMetrics",
             "PROGRAM=CollectQualityYieldMetrics",
             "PROGRAM=CollectSequencingArtifactMetrics",
         ])
+        .args(levels)
         .output()
         .expect("the tool runs");
     assert!(status.status.success(), "{status:?}");
