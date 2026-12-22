@@ -12,13 +12,13 @@
 //! its own, so a call whose `PL` disagrees with its `GQ` is judged on the `PL`.
 
 use htsjdk_metrics::file::{MetricBean, MetricsFile, Value};
+use htsjdk_vcf::variant::VariantContext;
 use picard_analysis::args::{arg, every};
+use picard_analysis::fasta_records::places;
 use picard_analysis::find_mendelian_violations::{
     accumulate, metrics_for, Genotype, Interval, Metrics, Options, Outcome, Sex, Site, Trio,
 };
-use picard_analysis::vcf_io::{
-    allele_indices, die, log_error, whole_numbers, RawCall, Record, VcfReader,
-};
+use picard_analysis::vcf_io::{allele_indices, die, log_error, whole_numbers, RawCall, VcfReader};
 
 const COLUMNS: [&str; 14] = [
     "FAMILY_ID",
@@ -121,16 +121,18 @@ fn parse_interval(text: &str) -> Option<Interval> {
     })
 }
 
-/// The record as the trio's accumulator sees it, or `None` when one of the three has no genotype.
-fn site_of(read: &Record, samples: &[String], trio: &Trio) -> Option<Site> {
-    let record = &read.variant;
-    let genotype_of = |sample: &str| match read.calls() {
-        Some(raw) => {
-            let column = samples.iter().position(|name| name == sample)?;
-            raw.samples().nth(column).map(raw_genotype)
-        }
-        None => genotype_of(record, sample),
-    };
+/// The record as the accumulator of a trio sees it, or `None` when one of the three has no genotype.
+/// `columns` are the father's, the mother's and the child's, and `calls` those of every sample, where
+/// they were read off the line.
+fn site_of(
+    record: &VariantContext,
+    calls: Option<&[RawCall]>,
+    columns: [usize; 3],
+) -> Option<Site> {
+    let [father, mother, child] = columns.map(|column| match calls {
+        Some(calls) => calls.get(column).copied().map(raw_genotype),
+        None => genotype_of(record, column),
+    });
     Some(Site {
         contig: record.contig.clone(),
         position: record.start as i32,
@@ -140,9 +142,9 @@ fn site_of(read: &Record, samples: &[String], trio: &Trio) -> Option<Site> {
             .iter()
             .map(|allele| allele.base_string())
             .collect(),
-        father: genotype_of(&trio.father)?,
-        mother: genotype_of(&trio.mother)?,
-        child: genotype_of(&trio.offspring)?,
+        father: father?,
+        mother: mother?,
+        child: child?,
     })
 }
 
@@ -153,7 +155,7 @@ fn site_of(read: &Record, samples: &[String], trio: &Trio) -> Option<Site> {
 fn write_violations(
     dir: &str,
     input: &htsjdk_vcf::header::VcfHeader,
-    records: &std::collections::HashMap<usize, htsjdk_vcf::variant::VariantContext>,
+    records: &std::collections::HashMap<usize, VariantContext>,
     trio: &picard_analysis::find_mendelian_violations::Trio,
     violations: &[(usize, &str)],
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -291,11 +293,8 @@ fn raw_genotype(raw: RawCall) -> Genotype {
     genotype
 }
 
-fn genotype_of(record: &htsjdk_vcf::variant::VariantContext, sample: &str) -> Option<Genotype> {
-    let genotype = record
-        .genotypes
-        .iter()
-        .find(|genotype| genotype.sample_name == sample)?;
+fn genotype_of(record: &VariantContext, column: usize) -> Option<Genotype> {
+    let genotype = record.genotypes.get(column)?;
     let index_of = |allele: &htsjdk_vcf::allele::Allele| -> usize {
         record
             .alleles
@@ -429,7 +428,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     };
     let header = vcf.file.header.clone();
-    let samples = &header.samples;
 
     let mut file = MetricsFile::new();
     for header in picard_analysis::command_line::default_headers("FindMendelianViolations") {
@@ -437,18 +435,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     // "Removing trio due to the following missing samples in VCF": a pedigree row naming a
     // parent the file does not have is dropped, which is what the placeholder `0` rows are.
-    let kept: Vec<&Trio> = pedigree
-        .iter()
-        .filter(|trio| {
-            [&trio.father, &trio.mother, &trio.offspring]
-                .iter()
-                .all(|name| samples.contains(name))
-        })
-        .collect();
-    let mut rows: Vec<Metrics> = kept.iter().map(|trio| metrics_for(trio)).collect();
+    let column_of = places(&header.samples);
+    let kept = pedigree.iter().filter_map(|trio| {
+        let names = [&trio.father, &trio.mother, &trio.offspring];
+        match names.map(|name| column_of.get(name.as_str()).copied()) {
+            [Some(father), Some(mother), Some(child)] => Some((trio, [father, mother, child])),
+            _ => None,
+        }
+    });
+    let kept: Vec<(&Trio, [usize; 3])> = kept.collect();
+    let mut rows: Vec<Metrics> = kept.iter().map(|(trio, _)| metrics_for(trio)).collect();
     let mut violations: Vec<Vec<(usize, &'static str)>> = vec![Vec::new(); kept.len()];
     // The violating records, which are all the VCFs write.
-    let mut records: std::collections::HashMap<usize, htsjdk_vcf::variant::VariantContext> =
+    let mut records: std::collections::HashMap<usize, VariantContext> =
         std::collections::HashMap::new();
     // A violating record is written whole.
     if vcf_dir.is_none() {
@@ -456,8 +455,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     for (index, record) in vcf.enumerate() {
         let mut violated = false;
-        for (n, trio) in kept.iter().enumerate() {
-            let Some(site) = site_of(&record, samples, trio) else {
+        let calls = record.calls();
+        let calls: Option<Vec<RawCall>> = calls.map(|calls| calls.samples().collect());
+        for (n, &(trio, columns)) in kept.iter().enumerate() {
+            let Some(site) = site_of(&record.variant, calls.as_deref(), columns) else {
                 continue;
             };
             match accumulate(&site, trio, &options, &mut rows[n]) {
@@ -488,7 +489,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let mut by_family: std::collections::HashMap<String, Vec<(usize, &'static str)>> =
         std::collections::HashMap::new();
-    for ((trio, mut metrics), found) in kept.iter().zip(rows).zip(violations) {
+    for (((trio, _), mut metrics), found) in kept.iter().zip(rows).zip(violations) {
         metrics.calculate_derived_fields();
         file.add_metric(&Row(metrics));
         by_family
