@@ -118,7 +118,24 @@ struct RouletteWheel {
     n: usize,
     count: i32,
     rng: JavaRandom,
+    /// By the first bits of the number a bin is picked with, whether it may be one that is ever
+    /// accepted: most qualities have no base, and an attempt on one ends there.
+    may_accept: Vec<bool>,
 }
+
+/// How many bits of a number [`RouletteWheel::may_accept`] is by.
+const PICK_BITS: u32 = 12;
+
+/// Four steps of [`JavaRandom`]'s generator, which an attempt takes, as one.
+const FOUR_STEPS: (i64, i64) = {
+    let (mut multiplier, mut addend, mut step) = (1i64, 0i64, 0);
+    while step < 4 {
+        multiplier = multiplier.wrapping_mul(MULTIPLIER);
+        addend = addend.wrapping_mul(MULTIPLIER).wrapping_add(ADDEND);
+        step += 1;
+    }
+    (multiplier, addend)
+};
 
 impl RouletteWheel {
     /// Refuses an all-zero distribution. An all-NaN one (a histogram with no observations,
@@ -128,16 +145,39 @@ impl RouletteWheel {
         if w_max == 0.0 {
             return Err("picard.PicardException: Quality score distribution is empty.".to_string());
         }
+        let probabilities: Vec<f64> = weights.iter().map(|w| w / w_max).collect();
+        let bin = |bits: usize| {
+            let number = bits as f64 / f64::from(1u32 << PICK_BITS);
+            (weights.len() as f64 * number) as usize
+        };
+        let may_accept = (0..1 << PICK_BITS)
+            // To the bin the next bits begin with, as these may end in it.
+            .map(|bits| bin(bits)..=bin(bits + 1).min(weights.len() - 1))
+            .map(|mut bins| bins.any(|n| probabilities[n] > 0.0))
+            .collect();
         Ok(RouletteWheel {
-            probabilities: weights.iter().map(|w| w / w_max).collect(),
+            probabilities,
             n: weights.len(),
             count: 0,
             rng: JavaRandom::new(RANDOM_SEED),
+            may_accept,
         })
     }
 
     fn draw(&mut self) -> i32 {
         loop {
+            let seed = self.rng.seed;
+            let first = seed.wrapping_mul(MULTIPLIER).wrapping_add(ADDEND) & MASK;
+            if !self.may_accept[(first >> (48 - PICK_BITS)) as usize] {
+                let (multiplier, addend) = FOUR_STEPS;
+                self.rng.seed = seed.wrapping_mul(multiplier).wrapping_add(addend) & MASK;
+                self.count += 1;
+                if self.count >= SAMPLING_MAX {
+                    self.count = 0;
+                    return 0;
+                }
+                continue;
+            }
             let n = (self.n as f64 * self.rng.next_double()) as i32;
             self.count += 1;
             if self.rng.next_double() < self.probabilities[n as usize] {
@@ -265,6 +305,41 @@ pub fn java_round(x: f64) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_draw_that_skips_hopeless_bins_is_the_one_that_tries_them() {
+        let mut one = vec![0.0; 127];
+        one[37] = 1.0;
+        let mut few = vec![0.0; 100];
+        (few[2], few[11], few[25], few[99]) = (0.01, 0.2, 0.3, 0.7);
+        let mut never = vec![0.0; 2000];
+        never[1999] = 3.0;
+        for weights in [
+            one,
+            few,
+            never,
+            vec![1.0],
+            vec![0.2, 0.5, 0.0],
+            vec![f64::NAN; 5],
+        ] {
+            let mut wheel = RouletteWheel::new(&weights).unwrap();
+            let w_max = java_max(&weights);
+            let (mut rng, mut count) = (JavaRandom::new(RANDOM_SEED), 0);
+            for _ in 0..3000 {
+                let expected = loop {
+                    let n = (weights.len() as f64 * rng.next_double()) as i32;
+                    count += 1;
+                    if rng.next_double() < weights[n as usize] / w_max {
+                        break n;
+                    } else if count >= SAMPLING_MAX {
+                        break 0;
+                    }
+                };
+                count = 0;
+                assert_eq!(wheel.draw(), expected);
+            }
+        }
+    }
 
     #[test]
     fn java_random_matches_the_jdk_sequence() {
