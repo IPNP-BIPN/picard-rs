@@ -81,9 +81,6 @@ pub struct Read {
     pub first_strand_copies: Attribute,
     pub second_strand_copies: Attribute,
     pub both_strands_copies: Attribute,
-    /// [`gc_content`] of the bases, as its bits, once a stratifier has asked: every base of the
-    /// read asks the same.
-    pub gc_cache: std::sync::OnceLock<u64>,
 }
 
 /// A tag read through `SAMRecord.getIntegerAttribute`, which takes any `Number` and throws on
@@ -157,51 +154,28 @@ pub struct Observation {
 pub struct Locus {
     pub position: i32,
     pub records: Vec<Observation>,
-    /// For each record, the record of its mate's base here, once [`Locus::find_mates`] has looked;
-    /// empty before, and then every overlapping-error aggregator looks for itself.
-    pub mates: Vec<Option<u32>>,
 }
 
-impl Locus {
-    /// Looks up every record's mate once, for all the aggregators that ask.
-    pub fn find_mates(&mut self, reads: &[Read]) {
-        self.mates = mates(reads, &self.records);
-    }
-}
-
-/// For each record, its mate's base at the same locus, the first in the locus's order.
-///
-/// The mate is looked for among the bases READ at the locus, not among its indels: the tool builds
-/// its name sets from `getRecordAndOffsets()`. Only a read of the same name can be the mate, so the
-/// bases are indexed by name once, and only when some read here can have a mate at all.
-fn mates(reads: &[Read], records: &[Observation]) -> Vec<Option<u32>> {
-    let pairs = |read: &Read| read.is_paired() && !read.is_unmapped() && !read.is_secondary();
-    let mut mates = vec![None; records.len()];
-    if !records.iter().any(|record| pairs(&reads[record.read])) {
-        return mates;
-    }
+/// For each read, the reads of its name that can be its mate.
+fn mates(reads: &[Read]) -> Vec<Vec<u32>> {
+    let pairs = |read: &Read| !read.is_unmapped() && !read.is_secondary();
     let mut names: foldhash::HashMap<&str, Vec<u32>> = foldhash::HashMap::default();
-    for (index, other) in records.iter().enumerate() {
-        if other.alignment == AlignmentType::Match {
-            names
-                .entry(reads[other.read].name.as_str())
-                .or_default()
-                .push(index as u32);
-        }
+    for (index, read) in reads.iter().enumerate().filter(|(_, read)| pairs(read)) {
+        names.entry(&read.name).or_default().push(index as u32);
     }
-    for (record, mate) in records.iter().zip(&mut mates) {
-        let read = &reads[record.read];
-        if !pairs(read) {
-            continue;
-        }
-        *mate = names.get(read.name.as_str()).and_then(|candidates| {
-            candidates.iter().copied().find(|&other| {
-                let other = &records[other as usize];
-                other.read != record.read && are_mates(read, &reads[other.read])
-            })
-        });
-    }
-    mates
+    reads
+        .iter()
+        .enumerate()
+        .map(|(index, read)| match names.get(read.name.as_str()) {
+            Some(named) if named.len() > 1 && pairs(read) => named
+                .iter()
+                .copied()
+                .filter(|&other| other as usize != index)
+                .filter(|&other| are_mates(read, &reads[other as usize]))
+                .collect(),
+            _ => Vec::new(),
+        })
+        .collect()
 }
 
 /// `SequenceUtil.isNoCall`.
@@ -338,8 +312,8 @@ impl PileupBuilder {
         }
     }
 
-    /// One read, the `index`-th, added to the loci it covers.
-    pub fn add(&mut self, index: usize, read: &Read) {
+    /// One read, the `index`-th, added to the loci it covers; false for one that is filtered out.
+    pub fn add(&mut self, index: usize, read: &Read) -> bool {
         let cutoff = self.cutoff;
         let passes = |read: &Read, offset: usize| {
             cutoff == 0
@@ -350,7 +324,7 @@ impl PileupBuilder {
             || read.is_unmapped()
             || read.mapping_quality < self.min_mapping_q
         {
-            return;
+            return false;
         }
         // accumulateSamRecord: one observation per aligned base that meets the cutoff.
         let mut position = read.start;
@@ -431,6 +405,7 @@ impl PileupBuilder {
                 }
             }
         }
+        true
     }
 
     /// How many loci are held.
@@ -487,11 +462,7 @@ fn flatten((position, pile): (i32, Pile)) -> Locus {
     let mut records = pile.matches;
     records.extend(pile.deletions);
     records.extend(pile.insertions);
-    Locus {
-        position,
-        records,
-        mates: Vec::new(),
-    }
+    Locus { position, records }
 }
 
 /// The loci a run actually counts, in the order the tool's loop takes them.
@@ -874,78 +845,6 @@ impl std::hash::Hash for Part {
     }
 }
 
-impl Part {
-    /// Appends bytes that only an identical part writes: never coarser than `Eq`, so a set of
-    /// parts the cache has not seen is still looked up in the sorted map.
-    fn encode(&self, key: &mut Vec<u8>) {
-        match &self.0 {
-            Order::Integer(value) => {
-                key.push(0);
-                key.extend_from_slice(&value.to_le_bytes());
-            }
-            Order::Double(value) => {
-                key.push(1);
-                key.extend_from_slice(&value.to_bits().to_le_bytes());
-            }
-            Order::Ordinal(index, _) => key.extend_from_slice(&[2, *index]),
-            Order::Text(text) => {
-                let bytes = text.as_bytes();
-                key.push(3);
-                key.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
-                key.extend_from_slice(bytes);
-            }
-        }
-    }
-
-    /// The parts in four words, as only identical parts are, when there are at most three and
-    /// no text is longer than seven bytes: the first word holds the count and each part's kind.
-    fn fixed(parts: &[Part]) -> Option<Packed> {
-        if parts.len() > 3 {
-            return None;
-        }
-        let mut words = [parts.len() as u64, 0, 0, 0];
-        for (i, part) in parts.iter().enumerate() {
-            let (kind, payload) = match &part.0 {
-                Order::Integer(value) => (0, *value as u64),
-                Order::Double(value) => (1, value.to_bits()),
-                Order::Ordinal(index, _) => (2, u64::from(*index)),
-                Order::Text(text) => {
-                    let bytes = text.as_bytes();
-                    if bytes.len() > 7 {
-                        return None;
-                    }
-                    let mut packed = [0u8; 8];
-                    packed[..bytes.len()].copy_from_slice(bytes);
-                    packed[7] = bytes.len() as u8;
-                    (3, u64::from_le_bytes(packed))
-                }
-            };
-            words[0] |= kind << (8 + 2 * i);
-            words[i + 1] = payload;
-        }
-        Some(Packed(words))
-    }
-
-    fn is_nan(&self) -> bool {
-        matches!(self.0, Order::Double(value) if value.is_nan())
-    }
-}
-
-/// [`Part::fixed`]'s four words, hashed as one: `Hash` for an array hashes it as bytes.
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct Packed([u64; 4]);
-
-impl std::hash::Hash for Packed {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        let [a, b, c, d] = self.0;
-        state.write_u64(
-            a ^ b.wrapping_mul(0x9e37_79b9_7f4a_7c15)
-                ^ c.wrapping_mul(0xc2b2_ae3d_27d4_eb4f).rotate_left(21)
-                ^ d.wrapping_mul(0x1656_67b1_9e37_79f9).rotate_left(42),
-        );
-    }
-}
-
 /// A stratum, one part per stratifier, as a `Pair` of pairs compares them left to right (every
 /// stratum of an aggregator has as many) and prints them joined by a comma.
 fn stratum_text(parts: &[Part]) -> String {
@@ -1109,12 +1008,7 @@ pub fn stratify(
             }
         }
         Stratifier::GcContent => {
-            let value = f64::from_bits(
-                *read
-                    .gc_cache
-                    .get_or_init(|| gc_content(&read.bases).to_bits()),
-            );
-            one!(Part(Order::Double(value)))
+            one!(Part(Order::Double(gc_content(&read.bases))))
         }
         Stratifier::ReadDirection => one!(if reverse {
             ordinal(1, "-")
@@ -1379,8 +1273,11 @@ pub fn cycle(read: &Read, offset: i64) -> usize {
 /// The read's GC, rounded to whole percents and reported as a fraction.
 ///
 /// `SequenceUtil.calculateGc` divides by every base of the read, an N included, and the stratifier
-/// then takes `Math.round(100 * gc) / 100`.
+/// then takes `Math.round(100 * gc) / 100`, which of a read without bases, whose GC is NaN, is 0.
 pub fn gc_content(bases: &[u8]) -> f64 {
+    if bases.is_empty() {
+        return 0.0;
+    }
     let gc = bases
         .iter()
         .filter(|base| matches!(base, b'C' | b'G' | b'c' | b'g'))
@@ -1504,6 +1401,21 @@ struct Counts {
     three_ways: u64,
 }
 
+impl Counts {
+    fn add(&mut self, other: &Counts) {
+        self.bases += other.bases;
+        self.mismatches += other.mismatches;
+        self.insertions += other.insertions;
+        self.inserted_bases += other.inserted_bases;
+        self.deletions += other.deletions;
+        self.deleted_bases += other.deleted_bases;
+        self.overlapping_bases += other.overlapping_bases;
+        self.both_disagree += other.both_disagree;
+        self.disagrees_with_ref_and_mate += other.disagrees_with_ref_and_mate;
+        self.three_ways += other.three_ways;
+    }
+}
+
 /// `OverlappingReadsErrorCalculator.areReadsMates`, which is asked one way round only: the first
 /// read's mate position must be the second's start, and nothing checks the reverse.
 fn are_mates(left: &Read, right: &Read) -> bool {
@@ -1556,16 +1468,11 @@ pub fn collect_joint(
     stratifiers: &[Stratifier],
     options: &Options,
 ) -> Table {
-    try_collect_joint(
-        reads,
-        reference,
-        reference_start,
-        loci,
-        calculator,
-        stratifiers,
-        options,
-    )
-    .unwrap_or_else(|thrown| panic!("{}", thrown.message))
+    let mut aggregation = Aggregation::new(&[(calculator, stratifiers.to_vec())], options, 1);
+    aggregation
+        .add(reads, 0, reference, reference_start, loci, 0)
+        .unwrap_or_else(|thrown| panic!("{}", thrown.message));
+    aggregation.finish().remove(0)
 }
 
 /// The exception a run throws, and where: the locus (in the order the run takes them) and the
@@ -1578,169 +1485,391 @@ pub struct Thrown {
     pub message: String,
 }
 
-/// [`collect_joint`], with the exception the reference throws on a base as `Err`.
-pub fn try_collect_joint(
-    reads: &[Read],
-    reference: &[u8],
-    reference_start: i32,
-    loci: &[Locus],
-    calculator: Calculator,
-    stratifiers: &[Stratifier],
-    options: &Options,
-) -> Result<Table, Thrown> {
-    let mut joint = Joint::new(calculator, stratifiers, options);
-    joint.add(reads, reference, reference_start, loci, 0, 0, options)?;
-    Ok(joint.finish())
+/// Every aggregator's state across the walk, for a run that hands it the loci a batch at a time.
+///
+/// The aggregators ask the same few stratifiers over and over: each stratifier is asked once a
+/// base, or once a read where the base does not matter, and what the base adds to the counts is
+/// worked out once. A base then costs each aggregator a table look-up and an addition or two.
+pub struct Aggregation {
+    options: Options,
+    aggregators: Vec<(Calculator, Vec<Stratifier>)>,
+    /// One for each thread, which takes its share of every batch.
+    tallies: Vec<Tally>,
+    /// The locus last counted and the reads, in order, that show a deletion there: a deletion spans several
+    /// loci, and the same record is shown at each of them; it is counted once, at the first, and
+    /// only for the loci that were counted at all.
+    deleted: (i32, Vec<usize>),
 }
 
-/// One aggregator's state across the walk, for a run that hands it the loci a batch at a time:
-/// [`try_collect_joint`] is one [`Joint::add`] of every locus.
-pub struct Joint {
+/// The counts of the loci one thread has taken.
+struct Tally {
+    /// Each stratifier the aggregators ask, those a read answers alike at every base first.
+    covariates: Vec<Covariate>,
+    /// How many of them those are.
+    by_read: usize,
+    trees: Vec<Tree>,
+}
+
+/// A stratifier and the numbers its answers go by.
+struct Covariate {
+    stratifier: Stratifier,
+    answers: Vec<Vec<Part>>,
+    numbers: foldhash::HashMap<Vec<Part>, u32>,
+    /// The number of the answer to each [`signature`] met.
+    signed: Vec<u32>,
+}
+
+/// In place of an answer's number: the stratifier has not been asked, or answered nothing.
+const UNASKED: u32 = u32::MAX;
+const NOTHING: u32 = u32::MAX - 1;
+
+impl Covariate {
+    /// The number of what the stratifier answers, asked again only for a signature it has not met.
+    fn number(
+        &mut self,
+        signature: Option<usize>,
+        ask: impl FnOnce(Stratifier, &mut Vec<Part>) -> Result<bool, String>,
+    ) -> Result<u32, String> {
+        if let Some(&known) = signature.and_then(|at| self.signed.get(at)) {
+            if known != UNASKED {
+                return Ok(known);
+            }
+        }
+        let mut parts = Vec::new();
+        let number = if !ask(self.stratifier, &mut parts)? {
+            NOTHING
+        } else if let Some(&number) = self.numbers.get(&parts) {
+            number
+        } else {
+            let number = self.answers.len() as u32;
+            self.answers.push(parts.clone());
+            self.numbers.insert(parts, number);
+            number
+        };
+        if let Some(at) = signature {
+            if self.signed.len() <= at {
+                self.signed.resize(at + 1, UNASKED);
+            }
+            self.signed[at] = number;
+        }
+        Ok(number)
+    }
+}
+
+/// One aggregator's strata: a node for each run of answers met, the leaves being the strata.
+struct Tree {
     calculator: Calculator,
-    stratifiers: Vec<Stratifier>,
-    prior: f64,
-    // The strata as the tool's sorted map holds them, each the index of its counts.
-    strata: BTreeMap<Vec<Part>, usize>,
+    /// The aggregator's stratifiers, as places in [`Tally::covariates`].
+    covariates: Vec<usize>,
+    /// Each node's children by the number of the next answer; 0, the root, is no child.
+    children: Vec<Vec<u32>>,
+    paths: Vec<Vec<u32>>,
     counts: Vec<Counts>,
-    // The stratum each set of parts already found, by `Part::encode`, so most bases skip the
-    // sorted map. Only while no part is NaN: a NaN is equal to every number, and where the map
-    // then finds it depends on the map's shape, so from then on every base asks the map itself.
-    found: foldhash::HashMap<Box<[u8]>, usize>,
-    // The same for the sets `Part::fixed` packs into four words, which is nearly every one: no
-    // allocation, and a comparison of four words.
-    fixed: foldhash::HashMap<Packed, usize>,
-    holds_nan: bool,
-    // A deletion spans several loci, and the same record is shown at each of them; it is counted
-    // once, at the first, and only for the loci that were counted at all.
-    seen_deletions: foldhash::HashSet<(usize, i32)>,
 }
 
-impl Joint {
-    pub fn new(calculator: Calculator, stratifiers: &[Stratifier], options: &Options) -> Joint {
-        Joint {
-            calculator,
-            stratifiers: if stratifiers.is_empty() {
-                vec![Stratifier::All]
-            } else {
-                stratifiers.to_vec()
-            },
-            prior: prior_error(options.prior_q),
-            strata: BTreeMap::new(),
-            counts: Vec::new(),
-            found: foldhash::HashMap::default(),
-            fixed: foldhash::HashMap::default(),
-            holds_nan: false,
-            seen_deletions: foldhash::HashSet::default(),
+impl Tree {
+    /// The counts of the stratum with these answers, or nothing when one of them is nothing.
+    #[inline]
+    fn at(&mut self, numbers: &[u32]) -> Option<&mut Counts> {
+        let mut node = 0;
+        for depth in 0..self.covariates.len() {
+            let number = numbers[self.covariates[depth]];
+            if number == NOTHING {
+                return None;
+            }
+            node = match self.children[node].get(number as usize) {
+                Some(&child) if child != 0 => child as usize,
+                _ => self.grow(node, number),
+            };
+        }
+        Some(&mut self.counts[node])
+    }
+
+    #[cold]
+    fn grow(&mut self, node: usize, number: u32) -> usize {
+        let child = self.children.len();
+        let children = &mut self.children[node];
+        if children.len() <= number as usize {
+            children.resize(number as usize + 1, 0);
+        }
+        children[number as usize] = child as u32;
+        self.children.push(Vec::new());
+        self.paths.push([&self.paths[node][..], &[number]].concat());
+        self.counts.push(Counts::default());
+        child
+    }
+}
+
+/// Whether a read answers the stratifier alike at every one of its bases.
+fn answers_by_read(stratifier: Stratifier) -> bool {
+    use Stratifier::*;
+    matches!(
+        stratifier,
+        All | GcContent
+            | ReadDirection
+            | ReadOrdinality
+            | PairOrientation
+            | PairProperness
+            | MappingQuality
+            | ReadGroup
+            | FlowcellTile
+            | FlowcellX
+            | FlowcellY
+            | InsertLength
+            | SoftClips
+            | Consensus
+            | NsInRead
+            | InsertionsInRead
+            | DeletionsInRead
+            | IndelsInRead
+    )
+}
+
+/// For each base of a read, the run of bases read before it that equal the one read just before
+/// it, as `stratifyHomopolymerLength` counts them; 255 for any longer.
+fn homopolymers(read: &Read) -> Vec<u8> {
+    let bases = &read.bases;
+    let mut runs = vec![0u8; bases.len()];
+    let mut run = 0u8;
+    for i in 1..bases.len() {
+        let place = |i: usize| match read.is_negative_strand() {
+            true => bases.len() - 1 - i,
+            false => i,
+        };
+        let goes_on = i > 1 && bases[place(i - 1)] == bases[place(i - 2)];
+        run = if goes_on { run.saturating_add(1) } else { 1 };
+        runs[place(i)] = run;
+    }
+    runs
+}
+
+/// A base's place in ACGTN, whatever its case; 255 for any other.
+const PLACES: [u8; 256] = {
+    let mut places = [255; 256];
+    let mut i = 0;
+    while i < 5 {
+        places[b"ACGTN"[i] as usize] = i as u8;
+        places[b"acgtn"[i] as usize] = i as u8;
+        i += 1;
+    }
+    places
+};
+
+/// A small number that says everything `stratifier` looks at in the base: two bases of one
+/// signature get one answer. `None` for a stratifier that has none, or a base out of the
+/// ordinary.
+#[inline]
+fn signature(
+    stratifier: Stratifier,
+    read: &Read,
+    runs: &[u8],
+    observation: &Observation,
+    reference_base: u8,
+) -> Option<usize> {
+    let offset = observation.offset;
+    let reverse = read.is_negative_strand();
+    // In the read's own direction, the complement of ACGT being TGCA.
+    let place = |base: u8| match PLACES[base as usize] {
+        255 => None,
+        at @ 0..4 if reverse => Some(3 - at as usize),
+        at => Some(at as usize),
+    };
+    // `stratifyReadBase`, 5 being off the read's end.
+    let base = |delta: i64| {
+        let at = offset + if reverse { -delta } else { delta };
+        match usize::try_from(at).ok().and_then(|at| read.bases.get(at)) {
+            None => Some(5),
+            Some(&base) => place(base),
+        }
+    };
+    let reference = || match is_no_call(reference_base) {
+        true => Some(4),
+        false => place(reference_base),
+    };
+    let join = |places: &[Option<usize>]| {
+        places
+            .iter()
+            .try_fold(0, |joined, place| Some(joined << 3 | (*place)?))
+    };
+    let run = || {
+        let run = runs.get(usize::try_from(offset).ok()?)?;
+        (*run < 255).then_some(*run as usize)
+    };
+    match stratifier {
+        Stratifier::BaseQuality => {
+            let quality = read.qualities.get(usize::try_from(offset).ok()?)?;
+            Some(*quality as usize)
+        }
+        Stratifier::Cycle => Some(cycle(read, offset)).filter(|cycle| *cycle < 1 << 16),
+        Stratifier::ReadBase => base(0),
+        Stratifier::ReferenceBase => reference(),
+        Stratifier::PreDinuc => join(&[base(-1), reference()]),
+        Stratifier::PostDinuc => join(&[reference(), base(1)]),
+        Stratifier::HomopolymerLength => Some(run()? << 3 | reference()?),
+        Stratifier::Homopolymer | Stratifier::BinnedHomopolymer => {
+            Some(run()? << 6 | join(&[base(-1), reference()])?)
+        }
+        Stratifier::OneBasePaddedContext => join(&[base(-1), reference(), base(1)]),
+        Stratifier::TwoBasePaddedContext => {
+            join(&[base(-2), base(-1), reference(), base(1), base(2)])
+        }
+        Stratifier::MismatchesInRead => {
+            let Attribute::Int(mismatches @ 0..=0xffff) = read.nm else {
+                return None;
+            };
+            let base = read.bases.get(usize::try_from(offset).ok()?)?;
+            Some((mismatches as usize) << 1 | usize::from(*base != reference_base))
+        }
+        _ => None,
+    }
+}
+
+/// What a base adds to an overlapping-error table besides itself.
+#[derive(Clone, Copy)]
+enum Overlap {
+    None,
+    Agrees,
+    BothDisagree,
+    DisagreesWithRefAndMate,
+    ThreeWays,
+}
+
+impl Tally {
+    fn new(aggregators: &[(Calculator, Vec<Stratifier>)]) -> Tally {
+        let mut asked: Vec<Stratifier> = Vec::new();
+        for stratifier in aggregators.iter().flat_map(|(_, asks)| asks) {
+            if !asked.contains(stratifier) {
+                asked.push(*stratifier);
+            }
+        }
+        asked.sort_by_key(|stratifier| !answers_by_read(*stratifier));
+        Tally {
+            by_read: asked.partition_point(|stratifier| answers_by_read(*stratifier)),
+            trees: aggregators
+                .iter()
+                .map(|(calculator, asks)| Tree {
+                    calculator: *calculator,
+                    covariates: asks
+                        .iter()
+                        .map(|ask| asked.iter().position(|one| one == ask).expect("asked"))
+                        .collect(),
+                    children: vec![Vec::new()],
+                    paths: vec![Vec::new()],
+                    counts: vec![Counts::default()],
+                })
+                .collect(),
+            covariates: asked
+                .into_iter()
+                .map(|stratifier| Covariate {
+                    stratifier,
+                    answers: Vec::new(),
+                    numbers: Default::default(),
+                    signed: Vec::new(),
+                })
+                .collect(),
         }
     }
 
-    /// The next `loci` of the walk, the first of which is its `first_locus`-th: a throw names its
-    /// place in the whole walk. `reads[0]` is the walk's `first_read`-th read, which is what lets
-    /// a deletion be followed across batches whose reads are numbered from where each starts.
-    #[allow(clippy::too_many_arguments)]
-    pub fn add(
+    /// The numbers of a run of loci, `deleted` being what [`Aggregation::deleted`] is before them.
+    fn add(
         &mut self,
-        reads: &[Read],
-        reference: &[u8],
-        reference_start: i32,
+        batch: &Batch,
         loci: &[Locus],
         first_locus: usize,
-        first_read: usize,
-        options: &Options,
+        mut deleted: (i32, Vec<usize>),
     ) -> Result<(), Thrown> {
-        let (calculator, stratifiers) = (self.calculator, &self.stratifiers[..]);
-        let (strata, seen_deletions) = (&mut self.strata, &mut self.seen_deletions);
-        let (all_counts, found, fixed, holds_nan) = (
-            &mut self.counts,
-            &mut self.found,
-            &mut self.fixed,
-            &mut self.holds_nan,
-        );
-        let mut parts = Vec::new();
-        let mut key = Vec::new();
-        // Only a deletion seen at the locus before this batch's first can still be met again.
-        if let Some(locus) = loci.first() {
-            seen_deletions.retain(|&(_, position)| position >= locus.position - 1);
-        }
+        let Batch { reads, options, .. } = *batch;
+        // Asked of a read at its first base here.
+        let mut by_read = vec![UNASKED; reads.len() * self.by_read];
+        let runs_matter = self.covariates.iter().any(|covariate| {
+            matches!(
+                covariate.stratifier,
+                Stratifier::HomopolymerLength
+                    | Stratifier::Homopolymer
+                    | Stratifier::BinnedHomopolymer
+            )
+        });
+        let mut runs: Vec<Option<Vec<u8>>> = vec![None; reads.len()];
+        let mut numbers = vec![NOTHING; self.covariates.len()];
+        // Each read's matched base at the locus, as the locus and the base's place in it.
+        let mut shown = vec![
+            (usize::MAX, 0);
+            if batch.mates.is_empty() {
+                0
+            } else {
+                reads.len()
+            }
+        ];
         for (locus_index, locus) in loci.iter().enumerate() {
-            let mut own_mates: Option<Vec<Option<u32>>> = None;
-            let reference_base = reference
-                .get((locus.position - reference_start) as usize)
-                .copied()
-                .unwrap_or(b'N');
+            let reference_base = batch.reference_base(locus.position);
+            if !shown.is_empty() {
+                for (at, record) in locus.records.iter().enumerate().rev() {
+                    if record.alignment == AlignmentType::Match {
+                        shown[record.read] = (locus_index, at);
+                    }
+                }
+            }
+            let mut deleted_here = Vec::new();
             for (observation_index, observation) in locus.records.iter().enumerate() {
-                let thrown = |message: String| Thrown {
+                let read = &reads[observation.read];
+                if observation.alignment == AlignmentType::Deletion {
+                    let index = batch.first_read + observation.read;
+                    deleted_here.push(index);
+                    if deleted.0 == locus.position - 1 && deleted.1.binary_search(&index).is_ok() {
+                        continue;
+                    }
+                }
+                let ask = |stratifier: Stratifier, parts: &mut Vec<Part>| {
+                    stratify(
+                        stratifier,
+                        read,
+                        observation,
+                        reference_base,
+                        options,
+                        parts,
+                    )
+                };
+                let thrown = |message| Thrown {
                     locus: first_locus + locus_index,
                     observation: observation_index,
                     message,
                 };
-                if observation.alignment == AlignmentType::Deletion {
-                    let read = first_read + observation.read;
-                    let already = seen_deletions.contains(&(read, locus.position - 1));
-                    seen_deletions.insert((read, locus.position));
-                    if already {
-                        continue;
-                    }
-                }
-                // Every stratifier is asked, left to right, before any answer of nothing drops the
-                // base: the pairs are built from the left and each asks both of its halves.
                 // `addRecordAndOffset` reads the base quality of anything but a deletion before any
                 // aggregator sees it, which throws for a read stored without qualities.
                 if observation.alignment != AlignmentType::Deletion {
-                    element(&reads[observation.read].qualities, observation.offset)
-                        .map_err(thrown)?;
+                    element(&read.qualities, observation.offset).map_err(thrown)?;
                 }
-                parts.clear();
-                let mut answered = true;
-                for &stratifier in stratifiers {
-                    answered &= stratify(
-                        stratifier,
-                        &reads[observation.read],
-                        observation,
-                        reference_base,
-                        options,
-                        &mut parts,
-                    )
-                    .map_err(thrown)?;
-                }
-                if !answered {
-                    continue;
-                }
-                let cached = !*holds_nan && !parts.iter().any(Part::is_nan);
-                let packed = if cached { Part::fixed(&parts) } else { None };
-                let known = match packed {
-                    Some(packed) => fixed.get(&packed).copied(),
-                    None if cached => {
-                        key.clear();
-                        parts.iter().for_each(|part| part.encode(&mut key));
-                        found.get(key.as_slice()).copied()
-                    }
-                    None => None,
-                };
-                let index = known.unwrap_or_else(|| {
-                    let index = match strata.get(parts.as_slice()) {
-                        Some(&index) => index,
-                        None => {
-                            strata.insert(parts.clone(), all_counts.len());
-                            all_counts.push(Counts::default());
-                            *holds_nan |= !cached;
-                            all_counts.len() - 1
+                let (alike, apart) = self.covariates.split_at_mut(self.by_read);
+                let found = (|| {
+                    let known = &mut by_read[observation.read * alike.len()..][..alike.len()];
+                    if known.first() == Some(&UNASKED) {
+                        for (number, covariate) in known.iter_mut().zip(alike) {
+                            *number = covariate.number(None, ask)?;
                         }
+                    }
+                    numbers[..known.len()].copy_from_slice(known);
+                    let runs: &[u8] = match runs_matter {
+                        true => runs[observation.read].get_or_insert_with(|| homopolymers(read)),
+                        false => &[],
                     };
-                    if cached && !*holds_nan {
-                        match packed {
-                            Some(packed) => {
-                                fixed.insert(packed, index);
-                            }
-                            None => {
-                                found.insert(key.as_slice().into(), index);
-                            }
-                        }
+                    for (number, covariate) in numbers[known.len()..].iter_mut().zip(apart) {
+                        let stratifier = covariate.stratifier;
+                        let signature =
+                            signature(stratifier, read, runs, observation, reference_base);
+                        *number = covariate.number(signature, ask)?;
                     }
-                    index
-                });
-                let counts = &mut all_counts[index];
-                let read = &reads[observation.read];
+                    Ok(())
+                })();
+                if let Err(message) = found {
+                    // Every stratifier is asked, left to right, before any answer of nothing
+                    // drops the base: the first aggregator that asks one that throws, throws.
+                    let asked = self.trees.iter().flat_map(|tree| &tree.covariates);
+                    let first = asked
+                        .map(|&at| self.covariates[at].stratifier)
+                        .find_map(|stratifier| ask(stratifier, &mut Vec::new()).err());
+                    return Err(thrown(first.unwrap_or(message)));
+                }
+
                 let base = usize::try_from(observation.offset)
                     .ok()
                     .and_then(|i| read.bases.get(i))
@@ -1750,153 +1879,279 @@ impl Joint {
                     AlignmentType::Match => None,
                     _ => indel_element(read, observation),
                 };
-
+                let length = element.map_or(0, |(_, length)| length as u64);
                 // Every calculator counts its denominator the same way: matched bases that were
                 // called, and the whole length of an insertion.
-                match observation.alignment {
-                    AlignmentType::Match => {
-                        if !is_no_call(base) {
-                            counts.bases += 1;
-                        }
-                    }
-                    AlignmentType::Insertion => {
-                        if let Some((_, length)) = element {
-                            counts.bases += length as u64;
-                        }
-                    }
-                    AlignmentType::Deletion => {}
-                }
-
-                match calculator {
-                    Calculator::Error => {
-                        if observation.alignment == AlignmentType::Match
-                            && !is_no_call(base)
-                            && !bases_equal(base, reference_base)
-                        {
-                            counts.mismatches += 1;
-                        }
-                    }
-                    Calculator::IndelError => match observation.alignment {
-                        AlignmentType::Insertion => {
-                            counts.insertions += 1;
-                            if let Some((_, length)) = element {
-                                counts.inserted_bases += length as u64;
-                            }
-                        }
-                        AlignmentType::Deletion => {
-                            counts.deletions += 1;
-                            if let Some((_, length)) = element {
-                                counts.deleted_bases += length as u64;
-                            }
-                        }
-                        AlignmentType::Match => {}
-                    },
-                    Calculator::OverlappingError => {
-                        let found = if locus.mates.is_empty() {
-                            &own_mates.get_or_insert_with(|| mates(reads, &locus.records))[..]
-                        } else {
-                            &locus.mates[..]
-                        };
-                        let Some(mate) = found[observation_index] else {
-                            continue;
-                        };
-                        let mate = &locus.records[mate as usize];
+                let bases = match observation.alignment {
+                    AlignmentType::Match => u64::from(!is_no_call(base)),
+                    AlignmentType::Insertion => length,
+                    AlignmentType::Deletion => 0,
+                };
+                let matches_reference = bases_equal(base, reference_base);
+                let mismatch = observation.alignment == AlignmentType::Match
+                    && !is_no_call(base)
+                    && !matches_reference;
+                // The first of the mate's bases here, in the locus's order.
+                let mate = batch.mates.get(observation.read).and_then(|mates| {
+                    let here = mates.iter().map(|&mate| shown[mate as usize]);
+                    here.filter(|(at, _)| *at == locus_index).min()
+                });
+                let overlap = match mate.map(|(_, at)| &locus.records[at]) {
+                    None => Overlap::None,
+                    Some(mate) => {
                         let mate_base = usize::try_from(mate.offset)
                             .ok()
                             .and_then(|i| reads[mate.read].bases.get(i))
                             .copied()
                             .unwrap_or(b'N');
                         if is_no_call(base) || is_no_call(mate_base) {
-                            continue;
-                        }
-                        counts.overlapping_bases += 1;
-                        if bases_equal(base, reference_base) {
-                            continue;
-                        }
-                        if bases_equal(base, mate_base) {
-                            counts.both_disagree += 1;
+                            Overlap::None
+                        } else if matches_reference {
+                            Overlap::Agrees
+                        } else if bases_equal(base, mate_base) {
+                            Overlap::BothDisagree
                         } else if bases_equal(mate_base, reference_base) {
-                            counts.disagrees_with_ref_and_mate += 1;
+                            Overlap::DisagreesWithRefAndMate
                         } else {
-                            counts.three_ways += 1;
+                            Overlap::ThreeWays
+                        }
+                    }
+                };
+
+                for tree in &mut self.trees {
+                    let calculator = tree.calculator;
+                    let Some(counts) = tree.at(&numbers) else {
+                        continue;
+                    };
+                    counts.bases += bases;
+                    match calculator {
+                        Calculator::Error => counts.mismatches += u64::from(mismatch),
+                        Calculator::IndelError => match observation.alignment {
+                            AlignmentType::Insertion => {
+                                counts.insertions += 1;
+                                counts.inserted_bases += length;
+                            }
+                            AlignmentType::Deletion => {
+                                counts.deletions += 1;
+                                counts.deleted_bases += length;
+                            }
+                            AlignmentType::Match => {}
+                        },
+                        Calculator::OverlappingError => {
+                            counts.overlapping_bases += match overlap {
+                                Overlap::None => 0,
+                                _ => 1,
+                            };
+                            match overlap {
+                                Overlap::None | Overlap::Agrees => {}
+                                Overlap::BothDisagree => counts.both_disagree += 1,
+                                Overlap::DisagreesWithRefAndMate => {
+                                    counts.disagrees_with_ref_and_mate += 1
+                                }
+                                Overlap::ThreeWays => counts.three_ways += 1,
+                            }
                         }
                     }
                 }
             }
+            deleted = (locus.position, deleted_here);
         }
-
         Ok(())
     }
+}
 
-    /// The table the walk has built.
-    pub fn finish(self) -> Table {
-        let (calculator, prior, counts) = (self.calculator, self.prior, self.counts);
-        let strata = self
-            .strata
-            .into_iter()
-            .map(|(key, index)| (key, counts[index].clone()));
-        match calculator {
-            Calculator::Error => Table::Base(
-                strata
-                    .into_iter()
-                    // A stratum with no bases above the base-quality threshold is not a row of a
-                    // simple error table, which is why a file of poorly mapped reads writes a table
-                    // with no header at all.
-                    .filter(|(_, counts)| counts.bases != 0)
-                    .map(|(key, counts)| BaseErrorMetric {
-                        covariate: stratum_text(&key),
-                        total_bases: counts.bases,
-                        error_bases: counts.mismatches,
-                        q_score: q_score(counts.mismatches, counts.bases, prior),
-                    })
-                    .collect(),
-            ),
-            Calculator::OverlappingError => Table::Overlapping(
-                strata
-                    .into_iter()
-                    .map(|(key, counts)| OverlappingErrorMetric {
-                        covariate: stratum_text(&key),
-                        total_bases: counts.bases,
-                        bases_with_overlapping_reads: counts.overlapping_bases,
-                        disagrees_with_reference_only: counts.both_disagree,
-                        disagrees_with_reference_only_q: q_score(
-                            counts.both_disagree,
-                            counts.overlapping_bases,
-                            prior,
-                        ),
-                        disagrees_with_ref_and_mate: counts.disagrees_with_ref_and_mate,
-                        disagrees_with_ref_and_mate_q: q_score(
-                            counts.disagrees_with_ref_and_mate,
-                            counts.overlapping_bases,
-                            prior,
-                        ),
-                        three_ways_disagreement: counts.three_ways,
-                        three_ways_disagreement_q: q_score(
-                            counts.three_ways,
-                            counts.overlapping_bases,
-                            prior,
-                        ),
-                    })
-                    .collect(),
-            ),
-            Calculator::IndelError => Table::Indel(
-                strata
-                    .into_iter()
-                    .map(|(key, counts)| IndelErrorMetric {
-                        covariate: stratum_text(&key),
-                        total_bases: counts.bases,
-                        insertions: counts.insertions,
-                        inserted_bases: counts.inserted_bases,
-                        insertions_q: q_score(counts.insertions, counts.bases, prior),
-                        deletions: counts.deletions,
-                        deleted_bases: counts.deleted_bases,
-                        deletions_q: q_score(counts.deletions, counts.bases, prior),
-                        error_bases: counts.inserted_bases + counts.deleted_bases,
-                        q_score: 0,
-                    })
-                    .collect(),
-            ),
+/// What the threads share of one batch.
+struct Batch<'a> {
+    reads: &'a [Read],
+    /// Which of the walk's reads `reads[0]` is, which is what lets a deletion be followed across
+    /// batches whose reads are numbered from where each starts.
+    first_read: usize,
+    reference: &'a [u8],
+    reference_start: i32,
+    options: &'a Options,
+    /// [`mates`], when an aggregator asks for overlaps.
+    mates: Vec<Vec<u32>>,
+}
+
+impl Batch<'_> {
+    fn reference_base(&self, position: i32) -> u8 {
+        let at = (position - self.reference_start) as usize;
+        self.reference.get(at).copied().unwrap_or(b'N')
+    }
+}
+
+impl Aggregation {
+    /// `threads` is how many share each batch.
+    pub fn new(
+        aggregators: &[(Calculator, Vec<Stratifier>)],
+        options: &Options,
+        threads: usize,
+    ) -> Aggregation {
+        let mut aggregators = aggregators.to_vec();
+        for (_, stratifiers) in &mut aggregators {
+            if stratifiers.is_empty() {
+                stratifiers.push(Stratifier::All);
+            }
         }
+        Aggregation {
+            options: options.clone(),
+            tallies: (0..threads).map(|_| Tally::new(&aggregators)).collect(),
+            aggregators,
+            deleted: (i32::MIN, Vec::new()),
+        }
+    }
+
+    /// The next `loci` of the walk, the first of which is its `first_locus`-th: a throw names its
+    /// place in the whole walk. `reads[0]` is the walk's `first_read`-th read, and `reference`
+    /// holds a base for each position from `reference_start`.
+    pub fn add(
+        &mut self,
+        reads: &[Read],
+        first_read: usize,
+        reference: &[u8],
+        reference_start: i32,
+        loci: &[Locus],
+        first_locus: usize,
+    ) -> Result<(), Thrown> {
+        use rayon::prelude::*;
+        let deleted = |locus: &Locus| {
+            let deletions = locus.records.iter();
+            let deletions = deletions.filter(|record| record.alignment == AlignmentType::Deletion);
+            let reads = deletions.map(|record| first_read + record.read).collect();
+            (locus.position, reads)
+        };
+        let overlaps = self
+            .aggregators
+            .iter()
+            .any(|(calculator, _)| *calculator == Calculator::OverlappingError);
+        let batch = Batch {
+            reads,
+            first_read,
+            reference,
+            reference_start,
+            options: &self.options,
+            mates: if overlaps { mates(reads) } else { Vec::new() },
+        };
+        // As many observations to each thread, give or take a locus.
+        let share =
+            loci.iter().map(|locus| locus.records.len()).sum::<usize>() / self.tallies.len();
+        let (mut from, mut held) = (0, 0);
+        let mut shares = Vec::new();
+        for (at, locus) in loci.iter().enumerate() {
+            held += locus.records.len();
+            if (held > share && shares.len() + 1 < self.tallies.len()) || at + 1 == loci.len() {
+                let before = match from {
+                    0 => std::mem::take(&mut self.deleted),
+                    from => deleted(&loci[from - 1]),
+                };
+                shares.push((from, &loci[from..=at], before));
+                (from, held) = (at + 1, 0);
+            }
+        }
+        if let Some(last) = loci.last() {
+            self.deleted = deleted(last);
+        }
+        let results: Vec<Result<(), Thrown>> = self
+            .tallies
+            .par_iter_mut()
+            .zip(shares)
+            .map(|(tally, (from, loci, before))| {
+                tally.add(&batch, loci, first_locus + from, before)
+            })
+            .collect();
+        // The first in the walk's order.
+        results.into_iter().collect()
+    }
+
+    /// Each aggregator's table, in the order they were given.
+    pub fn finish(self) -> Vec<Table> {
+        let prior = prior_error(self.options.prior_q);
+        let mut strata: Vec<BTreeMap<Vec<Part>, Counts>> =
+            vec![BTreeMap::new(); self.aggregators.len()];
+        for tally in self.tallies {
+            for (tree, strata) in tally.trees.iter().zip(&mut strata) {
+                for (path, counts) in tree.paths.iter().zip(&tree.counts) {
+                    if path.len() < tree.covariates.len() {
+                        continue;
+                    }
+                    let key = tree.covariates.iter().zip(path).flat_map(|(&at, &number)| {
+                        tally.covariates[at].answers[number as usize].clone()
+                    });
+                    strata.entry(key.collect()).or_default().add(counts);
+                }
+            }
+        }
+        self.aggregators
+            .iter()
+            .zip(strata)
+            .map(|((calculator, _), strata)| table(*calculator, prior, strata))
+            .collect()
+    }
+}
+
+/// The table of one aggregator's strata.
+fn table(calculator: Calculator, prior: f64, strata: BTreeMap<Vec<Part>, Counts>) -> Table {
+    match calculator {
+        Calculator::Error => Table::Base(
+            strata
+                .into_iter()
+                // A stratum with no bases above the base-quality threshold is not a row of a
+                // simple error table, which is why a file of poorly mapped reads writes a table
+                // with no header at all.
+                .filter(|(_, counts)| counts.bases != 0)
+                .map(|(key, counts)| BaseErrorMetric {
+                    covariate: stratum_text(&key),
+                    total_bases: counts.bases,
+                    error_bases: counts.mismatches,
+                    q_score: q_score(counts.mismatches, counts.bases, prior),
+                })
+                .collect(),
+        ),
+        Calculator::OverlappingError => Table::Overlapping(
+            strata
+                .into_iter()
+                .map(|(key, counts)| OverlappingErrorMetric {
+                    covariate: stratum_text(&key),
+                    total_bases: counts.bases,
+                    bases_with_overlapping_reads: counts.overlapping_bases,
+                    disagrees_with_reference_only: counts.both_disagree,
+                    disagrees_with_reference_only_q: q_score(
+                        counts.both_disagree,
+                        counts.overlapping_bases,
+                        prior,
+                    ),
+                    disagrees_with_ref_and_mate: counts.disagrees_with_ref_and_mate,
+                    disagrees_with_ref_and_mate_q: q_score(
+                        counts.disagrees_with_ref_and_mate,
+                        counts.overlapping_bases,
+                        prior,
+                    ),
+                    three_ways_disagreement: counts.three_ways,
+                    three_ways_disagreement_q: q_score(
+                        counts.three_ways,
+                        counts.overlapping_bases,
+                        prior,
+                    ),
+                })
+                .collect(),
+        ),
+        Calculator::IndelError => Table::Indel(
+            strata
+                .into_iter()
+                .map(|(key, counts)| IndelErrorMetric {
+                    covariate: stratum_text(&key),
+                    total_bases: counts.bases,
+                    insertions: counts.insertions,
+                    inserted_bases: counts.inserted_bases,
+                    insertions_q: q_score(counts.insertions, counts.bases, prior),
+                    deletions: counts.deletions,
+                    deleted_bases: counts.deleted_bases,
+                    deletions_q: q_score(counts.deletions, counts.bases, prior),
+                    error_bases: counts.inserted_bases + counts.deleted_bases,
+                    q_score: 0,
+                })
+                .collect(),
+        ),
     }
 }
 

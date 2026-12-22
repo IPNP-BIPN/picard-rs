@@ -360,12 +360,12 @@ pub fn read_interval_list(path: &str) -> IntervalList {
 /// `IntervalListReferenceSequenceMask`: which positions of each contig the intervals cover, keyed
 /// by the contig's index in the interval list's own dictionary.
 pub struct IntervalMask {
-    by_index: HashMap<i32, Vec<(i32, i32)>>,
+    by_index: Spans<i32>,
 }
 
 impl IntervalMask {
     pub fn new(list: &IntervalList) -> Self {
-        let mut by_index: HashMap<i32, Vec<(i32, i32)>> = HashMap::new();
+        let mut by_index = Spans::default();
         for interval in &list.intervals {
             let index = list
                 .dictionary
@@ -373,40 +373,46 @@ impl IntervalMask {
                 .position(|n| *n == interval.contig)
                 .map(|i| i as i32)
                 .unwrap_or(-1);
-            by_index
-                .entry(index)
-                .or_default()
-                .push((interval.start, interval.end));
+            by_index.add(&index, interval.start, interval.end);
         }
-        IntervalMask { by_index }
+        IntervalMask {
+            by_index: by_index.sorted(),
+        }
     }
 
     pub fn get(&self, sequence_index: i32, position: i32) -> bool {
-        self.by_index
-            .get(&sequence_index)
-            .is_some_and(|spans| spans.iter().any(|&(s, e)| s <= position && position <= e))
+        self.by_index.overlaps(&sequence_index, position, position)
     }
 }
 
 /// Positions by contig, as spans in order and apart from each other.
-#[derive(Default)]
-struct Spans(HashMap<String, Vec<(i32, i32)>>);
+struct Spans<K = String>(HashMap<K, Vec<(i32, i32)>>);
 
-impl Spans {
-    fn add(&mut self, contig: &str, start: i32, end: i32) {
+impl<K> Default for Spans<K> {
+    fn default() -> Self {
+        Spans(HashMap::new())
+    }
+}
+
+impl<K: std::hash::Hash + Eq> Spans<K> {
+    fn add<Q>(&mut self, contig: &Q, start: i32, end: i32)
+    where
+        K: std::borrow::Borrow<Q>,
+        Q: std::hash::Hash + Eq + ToOwned<Owned = K> + ?Sized,
+    {
         match self.0.get_mut(contig) {
             Some(spans) => match spans.last_mut() {
                 Some(last) if (last.0..=last.1).contains(&start) => last.1 = last.1.max(end),
                 _ => spans.push((start, end)),
             },
             None => {
-                self.0.insert(contig.to_string(), vec![(start, end)]);
+                self.0.insert(contig.to_owned(), vec![(start, end)]);
             }
         }
     }
 
     /// Puts the spans in order, which [`Spans::overlaps`] needs once all are added.
-    fn sorted(mut self) -> Spans {
+    fn sorted(mut self) -> Self {
         for spans in self.0.values_mut() {
             spans.sort_unstable();
             spans.dedup_by(|next, last| {
@@ -420,7 +426,11 @@ impl Spans {
         self
     }
 
-    fn overlaps(&self, contig: &str, start: i32, end: i32) -> bool {
+    fn overlaps<Q>(&self, contig: &Q, start: i32, end: i32) -> bool
+    where
+        K: std::borrow::Borrow<Q>,
+        Q: std::hash::Hash + Eq + ?Sized,
+    {
         self.0.get(contig).is_some_and(|spans| {
             let next = spans.partition_point(|span| span.1 < start);
             spans.get(next).is_some_and(|span| span.0 <= end)

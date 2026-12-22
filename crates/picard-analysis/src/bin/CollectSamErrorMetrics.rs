@@ -23,8 +23,8 @@ use htsjdk_bam::cigar::Op;
 use htsjdk_bam::tag::{Tag, TagValue};
 use htsjdk_metrics::file::{MetricBean, MetricsFile, Value};
 use picard_analysis::collect_sam_error_metrics::{
-    aggregation_suffix, suffixes, Attribute, Calculator, Joint, Locus, Options, PileupBuilder,
-    Read, Stratifier, Table, DEFAULT_ERROR_METRICS,
+    aggregation_suffix, suffixes, Aggregation, Attribute, Calculator, Locus, Options,
+    PileupBuilder, Read, Stratifier, Table, DEFAULT_ERROR_METRICS,
 };
 use picard_analysis::fasta_records::Reference;
 use picard_analysis::metrics_cli::{
@@ -339,7 +339,7 @@ fn main() {
         masks.push(IntervalMask::new(&read_interval_list(&path)));
     }
 
-    let to_read = |record: &htsjdk_bam::record::BamRecord| -> Read {
+    let to_read = |record: htsjdk_bam::record::BamRecord| -> Read {
         let group = match record.tags.find(Tag::new(b"RG")).as_deref() {
             Some(TagValue::Str(id)) => id.to_string(),
             _ => String::new(),
@@ -351,10 +351,15 @@ fn main() {
             0
         };
         Read {
-            name: record.read_name.clone(),
+            nm: attribute(&record, b"NM"),
+            has_sa: record.tags.contains(Tag::new(b"SA")),
+            first_strand_copies: attribute(&record, b"aD"),
+            second_strand_copies: attribute(&record, b"bD"),
+            both_strands_copies: attribute(&record, b"cD"),
+            name: record.read_name,
             start: record.alignment_start,
-            bases: record.read_bases.clone(),
-            qualities: record.base_qualities.clone(),
+            bases: record.read_bases,
+            qualities: record.base_qualities,
             flags: record.flags,
             mate_start,
             cigar: record
@@ -374,12 +379,6 @@ fn main() {
             insert_size: record.inferred_insert_size,
             reference_index: record.reference_index,
             mate_reference_index: record.mate_reference_index,
-            nm: attribute(record, b"NM"),
-            has_sa: record.tags.contains(Tag::new(b"SA")),
-            first_strand_copies: attribute(record, b"aD"),
-            second_strand_copies: attribute(record, b"bD"),
-            both_strands_copies: attribute(record, b"cD"),
-            gc_cache: Default::default(),
         }
     };
 
@@ -398,44 +397,31 @@ fn main() {
     };
     // The loci are walked as htsjdk's locus iterator hands them out, a batch at a time: a locus is
     // complete once a read starts past it, so only the loci a read can still reach are held, and
-    // only the reads those loci can still show. Every aggregator takes each batch, on every core,
-    // and keeps its table across them; the masks, the draw from Random(42), the known sites and
-    // MAX_LOCI take the loci in order, as before. A batch is of one contig, whose bases alone are
-    // held. A file whose reads are not in order is piled up whole, as it always was: a walk that
-    // meets one after it has handed on a batch starts again.
+    // only the reads those loci can still show. Every core takes a share of each batch; the masks,
+    // the draw from Random(42), the known sites and MAX_LOCI take the loci in order, and the walk
+    // reads no further than MAX_LOCI or an exception needs. A batch is of one contig, whose bases
+    // alone are held. A file whose reads are not in order is piled up whole, as it always was: a
+    // walk that meets one after it has handed on a batch starts again.
     // INTERVAL_ITERATOR without a VCF, which throws at the first counted locus, is piled up whole
     // too, so it throws once the whole file is read, as it did.
     //
-    // Observations per batch: enough that the aggregators' threads seldom wait on each other,
-    // few enough to stay in tens of megabytes however deep the reads pile up.
+    // Observations per batch: enough that the threads seldom wait on each other, few enough to stay in tens of megabytes however deep the reads pile up.
     const BATCH: usize = 1 << 19;
-    let overlapping = aggregators
-        .iter()
-        .any(|(calculator, _)| *calculator == Calculator::OverlappingError);
-    type Place = (usize, usize, usize, String);
-    // A thread per aggregator, at most: the walk waits on every batch, and threads beyond those
-    // the aggregators keep busy only spin waiting for the next one.
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(aggregators.len().min(rayon::current_num_threads()).max(1))
-        .build()
-        .unwrap_or_else(|e| fail(&format!("{e}")));
-    let run = |records: picard_analysis::bam_stream::Records,
-               stream: bool|
-     -> Option<(Vec<Table>, Option<Place>)> {
+    let threads = rayon::current_num_threads();
+    type Walked = Result<Vec<Table>, picard_analysis::collect_sam_error_metrics::Thrown>;
+    let run = |records: picard_analysis::bam_stream::Records, stream: bool| -> Option<Walked> {
         let mut builder = PileupBuilder::new(&options);
-        let mut joints: Vec<Joint> = aggregators
-            .iter()
-            .map(|(calculator, stratifiers)| Joint::new(*calculator, stratifiers, &options))
-            .collect();
+        let mut aggregation = Aggregation::new(&aggregators, &options, threads);
         let mut draw = picard_analysis::theoretical_sensitivity::JavaRandom::new(42);
         let mut interval_draw = picard_analysis::theoretical_sensitivity::JavaRandom::new(42);
-        let (mut walked, mut done) = (0usize, false);
-        let mut first: Option<Place> = None;
+        let mut walked = 0usize;
         let mut bases = contigs.spots();
+        // Whether there is more to walk, or the exception a base throws.
         let mut walk = |loci: Vec<Locus>, reads: &[Read], first_read: usize| {
-            if done || first.is_some() || loci.is_empty() {
-                return;
+            if loci.is_empty() {
+                return Ok(true);
             }
+            let mut more = true;
             let index = reads[0].reference_index;
             let contig = &contigs.names()[index as usize];
             let mut batch = Vec::with_capacity(loci.len());
@@ -467,12 +453,12 @@ fn main() {
                 }
                 batch.push(locus);
                 if options.max_loci != 0 && (walked + batch.len()) as u64 >= options.max_loci {
-                    done = true;
+                    more = false;
                     break;
                 }
             }
             let (Some(from), Some(to)) = (batch.first(), batch.last()) else {
-                return;
+                return Ok(more);
             };
             // A locus off the contig, which only a read running off it shows, has no base.
             let length = bases.length(index as usize);
@@ -484,31 +470,9 @@ fn main() {
                 )
                 .unwrap_or_default();
             let start = start as i32 + 1;
-            use rayon::prelude::*;
-            let results: Vec<_> = pool.install(|| {
-                if overlapping {
-                    batch
-                        .par_iter_mut()
-                        .for_each(|locus| locus.find_mates(reads));
-                }
-                joints
-                    .par_iter_mut()
-                    .map(|joint| {
-                        joint.add(reads, bases, start, &batch, walked, first_read, &options)
-                    })
-                    .collect()
-            });
-            for (aggregator, result) in results.into_iter().enumerate() {
-                if let Err(at) = result {
-                    let place = (at.locus, at.observation, aggregator, at.message);
-                    if first.as_ref().is_none_or(|known| {
-                        (place.0, place.1, place.2) < (known.0, known.1, known.2)
-                    }) {
-                        first = Some(place);
-                    }
-                }
-            }
+            aggregation.add(reads, first_read, bases, start, &batch, walked)?;
             walked += batch.len();
+            Ok(more)
         };
         // The reads still held, the first of them the walk's `first_read`-th.
         let mut reads: std::collections::VecDeque<Read> = std::collections::VecDeque::new();
@@ -516,19 +480,23 @@ fn main() {
         let (mut in_order, mut handed_on, mut previous) = (stream, false, None);
         let mut contig = -1;
         let placed = records.filter(|record| record.reference_index >= 0);
-        let mut placed: Box<dyn Iterator<Item = Read>> = Box::new(placed.map(|r| to_read(&r)));
+        let mut placed: Box<dyn Iterator<Item = Read>> = Box::new(placed.map(to_read));
         if !stream {
             let mut all: Vec<Read> = placed.collect();
             all.sort_by_key(|read| read.reference_index);
             placed = Box::new(all.into_iter());
         }
+        let mut more = Ok(true);
         for read in placed {
+            if !matches!(more, Ok(true)) {
+                break;
+            }
             if read.reference_index != contig {
                 if read.reference_index < contig {
                     return None;
                 }
                 let done = std::mem::replace(&mut builder, PileupBuilder::new(&options));
-                walk(done.finish(), reads.make_contiguous(), first_read);
+                more = walk(done.finish(), reads.make_contiguous(), first_read);
                 first_read += reads.len();
                 reads.clear();
                 contig = read.reference_index;
@@ -543,7 +511,7 @@ fn main() {
             previous = Some(read.start);
             if in_order && builder.observations() >= BATCH && !read.is_unmapped() {
                 let before = read.start - 1;
-                walk(
+                more = walk(
                     builder.take_before(before),
                     reads.make_contiguous(),
                     first_read,
@@ -555,21 +523,22 @@ fn main() {
                     first_read += 1;
                 }
             }
-            builder.add(first_read + reads.len(), &read);
-            reads.push_back(read);
+            if builder.add(first_read + reads.len(), &read) {
+                reads.push_back(read);
+            }
         }
-        walk(builder.finish(), reads.make_contiguous(), first_read);
-        Some((joints.into_iter().map(Joint::finish).collect(), first))
+        if let Ok(true) = more {
+            more = walk(builder.finish(), reads.make_contiguous(), first_read);
+        }
+        Some(more.map(|_| aggregation.finish()))
     };
     let stream = !(interval_iterator && vcf.is_none());
-    let (tables, first) = run(records, stream).unwrap_or_else(|| {
+    let walked = run(records, stream).unwrap_or_else(|| {
         let again = picard_analysis::bam_stream::Input::reopen(&input, streamed)
             .unwrap_or_else(|e| fail(&e.message()));
         run(again.into_parts().1, false).expect("a walk that does not stream never starts again")
     });
-    if let Some((_, _, _, message)) = first {
-        thrown(&message);
-    }
+    let tables = walked.unwrap_or_else(|exception| thrown(&exception.message));
     for (table, suffix) in tables.iter().zip(&written) {
         let path = format!("{output}.{suffix}{extension}");
         if let Err(e) = std::fs::write(&path, file_of(table).write()) {
