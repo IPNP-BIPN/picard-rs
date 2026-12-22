@@ -1063,9 +1063,10 @@ fn java_split_dot(s: &str) -> Vec<&str> {
 /// another name (`PICARD_RS_PATH_MAP`, `host=reference;...`) given that name back, because the
 /// reference hashes the path and the iteration order of its tables follows.
 pub fn reference_path(path: &str) -> String {
-    let absolute = std::path::absolute(path)
-        .map(|p| p.display().to_string())
-        .unwrap_or_else(|_| path.to_string());
+    // Java's absolute path keeps a `.` component, which `std::path::absolute` drops.
+    let joined = crate::metrics_cli::absolute(path);
+    let components: Vec<&str> = joined.split('/').filter(|c| !c.is_empty()).collect();
+    let absolute = format!("/{}", components.join("/"));
     if let Ok(map) = std::env::var("PICARD_RS_PATH_MAP") {
         for pair in map.split(';') {
             if let Some((host, reference)) = pair.split_once('=') {

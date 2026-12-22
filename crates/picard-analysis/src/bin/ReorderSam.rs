@@ -19,9 +19,11 @@ use htsjdk_bam::record::BamRecord;
 use htsjdk_bam::text_parse::ValidationStringency;
 use picard_analysis::args::{arg, flag};
 use picard_analysis::bam_stream::{Input, Records};
+use picard_analysis::metrics_cli::thrown;
 use picard_analysis::reorder_sam::{reorder_header, reorder_record, Options};
 use picard_analysis::sort_sam::SortingCollection;
-use picard_analysis::stream_output::Output;
+use picard_analysis::stream_output::{check_file_is_readable, check_file_is_writable, Output};
+use picard_analysis::vcf_io::log_error;
 
 /// The text of a SAM or BAM input's header, for a dictionary read from one. Its records are read
 /// through and checked as the whole text was, and none is kept.
@@ -62,12 +64,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         allow_contig_length_discordance: flag(&args, "ALLOW_CONTIG_LENGTH_DISCORDANCE=", false),
     };
 
+    for file in [&input, &dictionary] {
+        check_file_is_readable(file).unwrap_or_else(|e| thrown(&e));
+    }
+    check_file_is_writable(&output).unwrap_or_else(|e| thrown(&e));
     let opened = Input::open_with(&input, ValidationStringency::Lenient)?;
     let streamed = opened.streams();
     let (header, records) = opened.into_parts();
     let dict = read_dictionary(&dictionary)?;
     let (out_header, new_index, sort) =
-        reorder_header(header, &dict, &options).map_err(|e| format!("{e:?}"))?;
+        reorder_header(header, &dict, &options).unwrap_or_else(|e| {
+            // `log.error(Throwable)`: a line with no message, then the exception's own.
+            log_error("ReorderSam", &format!("\npicard.PicardException: {e}"));
+            std::process::exit(1)
+        });
     let reordered = |records: Records| {
         records.map(|mut record| {
             reorder_record(&mut record, &new_index);

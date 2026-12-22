@@ -187,6 +187,7 @@ pub fn refuse_validation(tool: &str, messages: &[String]) -> ! {
 
 /// The whole input, decoded.
 pub fn read_input(path: &str) -> (SamHeader, Vec<BamRecord>) {
+    crate::stream_output::check_file_is_readable(path).unwrap_or_else(|e| thrown(&e));
     let mut raw = Vec::new();
     if let Err(e) = std::fs::File::open(path).and_then(|mut f| f.read_to_end(&mut raw)) {
         fail(&format!("{e}"));

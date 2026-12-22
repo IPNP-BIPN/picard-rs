@@ -292,17 +292,25 @@ impl Output {
     /// whole-file writer had already created the file when a record failed, so a failure leaves
     /// it empty, not absent.
     pub fn create(path: &str, header: &SamHeader, opened_first: bool) -> io::Result<Output> {
+        let open = || {
+            File::create(path).unwrap_or_else(|_| {
+                crate::metrics_cli::thrown(&format!(
+                    "htsjdk.samtools.util.RuntimeIOException: Error opening file: {}",
+                    crate::fingerprint::file_uri(path)
+                ))
+            })
+        };
         let sam = path.ends_with(".sam");
         let coordinate = header.attributes.get("SO") == Some("coordinate");
         let sink = if crate::cram_output::is_cram(path) {
             Sink::Cram(crate::cram_output::CramFile::create(path, header)?)
         } else if sam {
-            let mut out = BufWriter::new(File::create(path)?);
+            let mut out = BufWriter::new(open());
             let text = header.encode_replacing_version();
             out.write_all(text.as_bytes())?;
             Sink::Sam(out, header.clone(), text.len())
         } else {
-            let out = BufWriter::new(File::create(path)?);
+            let out = BufWriter::new(open());
             // `SAMFileWriterFactory` builds the index while it writes, for `CREATE_INDEX` and a
             // coordinate header: its chunks end where the record ends, not where the next block
             // starts, as an index read back from the file would have them.
@@ -511,6 +519,13 @@ mod tests {
             check_file_is_readable(&format!("{dir}/gone")).unwrap_err(),
             format!(
                 "htsjdk.samtools.SAMException: Cannot read non-existent file: file://{dir}/gone"
+            )
+        );
+        // `Path.toUri()` keeps a `.` component, as RevertSamTest.testNoRgInfoOutputByRg prints it.
+        assert_eq!(
+            check_file_is_readable(&format!("{dir}/.//gone")).unwrap_err(),
+            format!(
+                "htsjdk.samtools.SAMException: Cannot read non-existent file: file://{dir}/./gone"
             )
         );
         assert_eq!(

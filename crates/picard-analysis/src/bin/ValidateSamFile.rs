@@ -10,7 +10,17 @@
 //! The corpus raises 421 errors and warnings, so every verbose row ends there.
 
 use picard_analysis::args::{arg, every};
+use picard_analysis::stream_output::check_file_is_readable;
 use picard_analysis::validate_sam_file::{validate_records, Options};
+
+/// `doWork` catches every exception, logs its message and returns -1.
+fn failed(thrown: &str) -> ! {
+    let message = thrown
+        .split_once(": ")
+        .map_or(thrown, |(_, message)| message);
+    picard_analysis::vcf_io::log_error("ValidateSamFile", message);
+    std::process::exit(255);
+}
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     picard_analysis::argument_check::check("ValidateSamFile");
@@ -60,6 +70,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
+    let reference = arg(&args, "REFERENCE_SEQUENCE=");
+    for path in std::iter::once(&input).chain(&reference) {
+        check_file_is_readable(path).unwrap_or_else(|e| failed(&e));
+    }
+
     // The tool validates the records itself, so they are read as `BamReader` hands them over.
     let (header, records) = picard_analysis::bam_stream::Input::open(&input)?
         .unvalidated()
@@ -67,9 +82,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // The reference is read only for the NM VALUE check; without an `NM` tag on a record there is
     // nothing to compare, which is the case for every read in this corpus.
-    let reference = arg(&args, "REFERENCE_SEQUENCE=")
-        .map(std::fs::read)
-        .transpose()?;
+    let reference = reference.map(std::fs::read).transpose()?;
 
     let validation = validate_records(&header, records, reference.as_deref(), &options)
         .map_err(|e| format!("{e:?}"))?;

@@ -389,40 +389,6 @@ fn main() {
         refuse_validation(TOOL, &messages);
     }
 
-    // doWork, before the pass.
-    for program in &programs {
-        if program.needs_reference_sequence() && reference.is_none() {
-            thrown(&format!(
-                "picard.PicardException: The {} program needs a REF Sequence, please set \
-                 REFERENCE_SEQUENCE in the command line",
-                program.name()
-            ));
-        }
-        if program.needs_refflat_file() && refflat.is_none() {
-            thrown(&format!(
-                "picard.PicardException: The {} program needs a gene annotations file, please \
-                 set REF_FLAT in the command line",
-                program.name()
-            ));
-        }
-    }
-
-    // Every program's extra arguments are taken by its instance; any left over named a program
-    // that was not asked for.
-    let leftover: Vec<&(Program, Vec<String>)> = extra
-        .iter()
-        .filter(|(p, _)| !programs.contains(p))
-        .collect();
-    if !leftover.is_empty() {
-        thrown(&format!(
-            "org.broadinstitute.barclay.argparser.CommandLineException: EXTRA_ARGUMENT values were provided, but corresponding PROGRAM wasn't requested:{}",
-            leftover
-                .iter()
-                .map(|(p, list)| format!("{}::[{}]", p.name(), list.join(", ")))
-                .collect::<String>()
-        ));
-    }
-
     let here: PathBuf = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(PathBuf::from))
@@ -443,11 +409,34 @@ fn main() {
     };
     let mut runs = Vec::new();
     for program in &programs {
+        if program.needs_reference_sequence() && reference.is_none() {
+            thrown(&format!(
+                "picard.PicardException: The {} program needs a REF Sequence, please set \
+                 REFERENCE_SEQUENCE in the command line",
+                program.name()
+            ));
+        }
+        if program.needs_refflat_file() && refflat.is_none() {
+            thrown(&format!(
+                "picard.PicardException: The {} program needs a gene annotations file, please \
+                 set REF_FLAT in the command line",
+                program.name()
+            ));
+        }
         let binary = program.port();
         let (mut program_args, outputs) = instance(*program, &shared);
         // The program's own parser takes its extra arguments over what this tool set, except the
         // four `makeItSo` reads from this tool rather than from the program.
         if let Some((_, words)) = extra.iter().find(|(p, _)| p == program) {
+            if let Some(refused) = picard_analysis::argument_check::refused_word(binary, words) {
+                eprint!("{}", refused.stderr);
+                thrown(&format!(
+                    "org.broadinstitute.barclay.argparser.CommandLineException: Failed to parse \
+                     arguments [{}] for {}",
+                    words.join(","),
+                    program.name()
+                ));
+            }
             let mut given: Vec<String> = Vec::new();
             let mut words = words.iter().peekable();
             while let Some(word) = words.next() {
@@ -456,6 +445,10 @@ fn main() {
                         format!("{name}={}", words.next().cloned().unwrap_or_default())
                     }
                     Some(name) => name.to_string(),
+                    // The legacy parser gives a `NAME=` the word after it.
+                    None if word.find('=') == Some(word.len() - 1) => {
+                        format!("{word}{}", words.next().cloned().unwrap_or_default())
+                    }
                     None => word.clone(),
                 };
                 let name = pair.split('=').next().unwrap_or_default();
@@ -476,6 +469,22 @@ fn main() {
             program_args = given;
         }
         runs.push((*program, binary, program_args, outputs));
+    }
+
+    // Every program's extra arguments are taken by its instance; any left over named a program
+    // that was not asked for.
+    let leftover: Vec<&(Program, Vec<String>)> = extra
+        .iter()
+        .filter(|(p, _)| !programs.contains(p))
+        .collect();
+    if !leftover.is_empty() {
+        thrown(&format!(
+            "org.broadinstitute.barclay.argparser.CommandLineException: EXTRA_ARGUMENT values were provided, but corresponding PROGRAM wasn't requested:{}",
+            leftover
+                .iter()
+                .map(|(p, list)| format!("{}::[{}]", p.name(), list.join(", ")))
+                .collect::<String>()
+        ));
     }
     let existed: Vec<Vec<bool>> = runs
         .iter()

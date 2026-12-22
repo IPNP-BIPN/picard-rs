@@ -806,7 +806,7 @@ impl IndividualCollector {
         self.bad_cycle_tally.add_to(&mut self.bad_cycle_histogram);
         if self.metrics.pf_reads == 0 {
             return if self.metrics.total_reads > 0 {
-                Err("Input file contains no PF_READS.")
+                Err("picard.PicardException: Input file contains no PF_READS.")
             } else {
                 Ok(())
             };
@@ -1377,7 +1377,10 @@ mod tests {
             &opts,
             &adapters,
         );
-        assert_eq!(c.finish(&opts), Err("Input file contains no PF_READS."));
+        assert_eq!(
+            c.finish(&opts),
+            Err("picard.PicardException: Input file contains no PF_READS.")
+        );
     }
 
     /// `MathUtil.divide` is a magnitude threshold, not a zero test.

@@ -16,18 +16,19 @@ use std::path::PathBuf;
 use htsjdk_bam::header::SamHeader;
 use htsjdk_bam::reader::{BamReader, ReadError};
 use htsjdk_bam::record::BamRecord;
-use htsjdk_bam::sam_file::read_sam;
 use htsjdk_bam::tag::{Tag, TagValue};
 use htsjdk_bam::text::write_alignment;
 use htsjdk_bam::writer::WriteError;
 use htsjdk_bgzf::read::BgzfReader;
 use picard_analysis::args::arg;
+use picard_analysis::metrics_cli::thrown;
 use picard_analysis::record_validation::Validator;
 use picard_analysis::sort_sam::encoded::{
     bin_zero, read_in_parallel, EncodedBamWriter, SortingCollection,
 };
 use picard_analysis::sort_sam::mate_cigar_check;
 use picard_analysis::sort_sam::{mate_cigar_refusal, RequestedOrder, DEFAULT_MAX_RECORDS_IN_RAM};
+use picard_analysis::stream_output::{check_file_is_readable, check_file_is_writable};
 
 const READ_PAIRED: u16 = 0x1;
 const READ_UNMAPPED: u16 = 0x4;
@@ -72,6 +73,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
 
+    check_file_is_readable(&input).unwrap_or_else(|e| thrown(&e));
+    check_file_is_writable(&output).unwrap_or_else(|e| thrown(&e));
     let mut head = Vec::new();
     std::fs::File::open(&input)?
         .take(4)
@@ -176,7 +179,7 @@ fn read_serially(
             picard_analysis::record_validation::Validator::new(&header, &dictionary);
         let records = cram.map(move |record| {
             if let Err(message) = validator.check(&record) {
-                picard_analysis::metrics_cli::thrown(&message);
+                thrown(&message);
             }
             Ok(record)
         });
@@ -199,9 +202,8 @@ fn read_serially(
         }
     } else {
         // shortcut: a SAM input is read whole; stream it if a SAM larger than RAM turns up.
-        let text = String::from_utf8(std::fs::read(input)?)?;
-        let (header, records) = read_sam(&text).map_err(|e| format!("{e:?}"))?;
-        (header, Box::new(records.into_iter().map(Ok)))
+        let (header, records) = picard_analysis::bam_stream::Input::open(input)?.into_parts();
+        (header, Box::new(records.map(Ok)))
     };
 
     let Some(sort_order) = order.sort_order() else {
@@ -340,7 +342,7 @@ impl Iterator for BamStream {
             if let Ok(Some((record, used))) = answer {
                 self.pos += used;
                 if let Some(Err(message)) = self.validator.as_mut().map(|v| v.check(&record)) {
-                    picard_analysis::metrics_cli::thrown(&message);
+                    thrown(&message);
                 }
                 return Some(Ok(record));
             }

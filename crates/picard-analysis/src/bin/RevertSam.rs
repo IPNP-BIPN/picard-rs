@@ -15,7 +15,9 @@ use picard_analysis::revert_sam::{
     revert_header, revert_primary, sort_before_writing, Options, RevertError, Sanitizer, SortOrder,
 };
 use picard_analysis::sort_sam::SortingCollection;
-use picard_analysis::stream_output::Output;
+use picard_analysis::stream_output::{
+    assert_directory_is_writable, check_file_is_readable, check_file_is_writable, Output,
+};
 
 /// A collection argument as Barclay builds it: the default, each value appended, `null` emptying it.
 fn collection(args: &[String], keys: &[&str], default: Vec<String>, set: bool) -> Vec<String> {
@@ -115,16 +117,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some("coordinate") => SortOrder::Coordinate,
         Some(other) => return Err(format!("unknown SORT_ORDER: {other}").into()),
     };
-    // Barclay's own checks come first: OUTPUT and OUTPUT_MAP exclude each other, and OUTPUT is
-    // required unless OUTPUT_MAP is given.
-    if output.is_some() && output_map.is_some() {
-        eprintln!("Argument 'OUTPUT' cannot be used in conjunction with argument(s) OUTPUT_MAP");
-        std::process::exit(1);
-    }
-    if output.is_none() && output_map.is_none() {
-        eprintln!("Argument OUTPUT was missing: Argument 'OUTPUT' is required unless one of {{[OUTPUT_MAP]}} are provided");
-        std::process::exit(1);
-    }
     let (clear, reverse, complement) = picard_analysis::revert_sam::default_tags();
     let options = Options {
         sort_order,
@@ -170,6 +162,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
+    check_file_is_readable(&input).unwrap_or_else(|e| picard_analysis::metrics_cli::thrown(&e));
+    if let Some(output) = &output {
+        if by_read_group {
+            assert_directory_is_writable(output);
+        } else {
+            check_file_is_writable(output)
+                .unwrap_or_else(|e| picard_analysis::metrics_cli::thrown(&e));
+        }
+    }
     let (mut header, records) = picard_analysis::bam_stream::Input::open(&input)?.into_parts();
 
     // `validateHeaderOverrides`: an override needs every read group to agree on the field.
