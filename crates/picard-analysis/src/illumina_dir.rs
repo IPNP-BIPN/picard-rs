@@ -135,11 +135,12 @@ pub fn expected_tiles(layout: &Layout, lane: i32) -> Result<Vec<i32>, String> {
             crate::fingerprint::reference_path(&layout.tile_metrics.display().to_string())
         )
     })?;
-    let metrics = crate::illumina_files::parse_tile_metrics(&bytes).unwrap_or_default();
-    let mut tiles: Vec<i32> = metrics
+    let path = layout.tile_metrics.display().to_string();
+    let mut tiles: Vec<i32> = crate::illumina_files::parse_tile_metrics(&path, &bytes)?
+        .records
         .iter()
         .filter(|m| i32::from(m.lane) == lane)
-        .map(|m| i32::from(m.tile))
+        .map(|m| m.tile)
         .collect();
     tiles.sort_unstable();
     tiles.dedup();
