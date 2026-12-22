@@ -150,9 +150,9 @@ impl SortOrder {
         }
     }
 
-    /// What [`Self::compare_encoded`] looks at first, as a number: the place, or the eight bytes of
-    /// the name after the `shared` that every name compared begins with. Records whose keys differ
-    /// compare as the keys do; most of a sort is settled on them, away from the records.
+    /// What [`Self::compare_encoded`] looks at first, as a number: the place, or the sixteen bytes
+    /// of the name after the `shared` that every name compared begins with. Records whose keys
+    /// differ compare as the keys do; most of a sort is settled on them, away from the records.
     fn key(self, record: &Encoded, shared: usize) -> u64 {
         match self {
             SortOrder::Coordinate if record.reference_index() == -1 => u64::MAX,
@@ -160,15 +160,25 @@ impl SortOrder {
                 let ordered = |value: i32| u64::from(value as u32 ^ 1 << 31);
                 ordered(record.reference_index()) << 32 | ordered(record.alignment_start())
             }
-            SortOrder::Queryname => {
-                let rest = &record.read_name()[shared..];
-                let mut key = [0; 8];
-                let length = rest.len().min(8);
-                key[..length].copy_from_slice(&rest[..length]);
-                u64::from_be_bytes(key)
-            }
+            SortOrder::Queryname => name_key(&record.read_name()[shared..]),
         }
     }
+}
+
+/// Up to sixteen bytes of a name in as many half bytes, that order as the names do or are equal:
+/// 1 to 11 for a digit or a `:`, which is what tells names apart, 0 for the end of the name. What
+/// is past another byte is not told, but whether it is below those or above.
+fn name_key(name: &[u8]) -> u64 {
+    let mut key = 0;
+    for at in 0..16 {
+        let left = 4 * (16 - at);
+        match name.get(at as usize) {
+            Some(&byte @ b'0'..=b':') => key |= u64::from(byte - b'0' + 1) << (left - 4),
+            Some(b';'..) => return key | u64::MAX >> (64 - left),
+            Some(_) | None => return key,
+        }
+    }
+    key
 }
 
 /// Where one record of the batch in RAM starts, in which of its arenas, and its [`SortOrder::key`]
@@ -190,12 +200,7 @@ fn push_encoded(
     arena: &mut Vec<u8>,
 ) -> Result<u32, EncodeError> {
     let offset = push_before(record, arena);
-    let encoded = if bin_zero {
-        record.encode_with_bin_into(0, arena)
-    } else {
-        record.encode_into(arena)
-    };
-    if let Err(error) = encoded {
+    if let Err(error) = crate::bam_edit::encode(record, bin_zero, arena) {
         arena.truncate(offset as usize);
         return Err(error);
     }
@@ -292,12 +297,17 @@ pub struct SortingCollection {
     /// The runs on disk, in input order, each with how many merges it has been through.
     runs: Vec<(u32, Written)>,
     /// The last batch spilled, still being written on its own thread while the next one fills.
-    writing: Option<std::thread::JoinHandle<io::Result<Written>>>,
+    writing: Option<Writing>,
+    /// An arena that a batch was written from, for the next one.
+    spare: Option<Vec<u8>>,
     editor: Editor,
 }
 
 /// A run on disk, and what all its names begin with.
 type Written = (File, Vec<u8>);
+
+/// A run being written, and the arena its records were in, where they were in one.
+type Writing = std::thread::JoinHandle<io::Result<(Written, Option<Vec<u8>>)>>;
 
 impl SortingCollection {
     pub fn new(order: SortOrder, max_records_in_ram: usize, tmp_dir: PathBuf) -> Self {
@@ -311,6 +321,7 @@ impl SortingCollection {
             held: 0,
             runs: Vec::new(),
             writing: None,
+            spare: None,
         }
     }
 
@@ -350,7 +361,7 @@ impl SortingCollection {
             self.spill()?;
         }
         if self.arenas.is_empty() {
-            self.arenas.push(Vec::new());
+            self.arenas.push(self.spare.take().unwrap_or_default());
         }
         Ok(self.arenas.last_mut().expect("one was pushed"))
     }
@@ -415,7 +426,12 @@ impl SortingCollection {
             for entry in &entries {
                 run.push(view(&arenas, entry))?;
             }
-            Ok((run.finish()?, shared))
+            let one = <[Vec<u8>; 1]>::try_from(arenas).ok();
+            let spare = one.map(|[mut arena]| {
+                arena.clear();
+                arena
+            });
+            Ok(((run.finish()?, shared), spare))
         }));
         // The run just written joined the runs at the top of this spill.
         let tmp_dir = &self.tmp_dir;
@@ -432,8 +448,9 @@ impl SortingCollection {
     /// Adds the run being written to the runs, once it is written.
     fn wait_for_run(&mut self) -> io::Result<()> {
         if let Some(writing) = self.writing.take() {
-            let run = writing.join().expect("the run writer does not panic")?;
+            let (run, spare) = writing.join().expect("the run writer does not panic")?;
             self.runs.push((0, run));
+            self.spare = spare;
         }
         Ok(())
     }
@@ -996,11 +1013,7 @@ impl<W: Write> EncodedBamWriter<W> {
         let mut bytes = std::mem::take(&mut self.scratch);
         bytes.clear();
         let zero = bin_zero(&self.reference_lengths, record.reference_index);
-        let encoded = if zero {
-            record.encode_with_bin_into(0, &mut bytes)
-        } else {
-            record.encode_into(&mut bytes)
-        };
+        let encoded = crate::bam_edit::encode(record, zero, &mut bytes);
         let written = encoded.map_err(WriteError::Encode).and_then(|()| {
             let encoded = Encoded {
                 bytes: &bytes,
@@ -1159,6 +1172,28 @@ mod tests {
         let (_, mut records) = read_sam(sam).unwrap();
         crate::sort_sam::sort_records(&mut records, order.comparator()).unwrap();
         records.iter().map(|r| r.encode().unwrap()).collect()
+    }
+
+    #[test]
+    fn a_name_key_orders_as_the_names_do() {
+        let mut state = 5u32;
+        let mut names = Vec::new();
+        for _ in 0..600 {
+            let mut any = |of: usize| {
+                state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                (state >> 16) as usize % of
+            };
+            let length = any(20);
+            names.push(
+                (0..length)
+                    .map(|_| b"0019::/A~"[any(9)])
+                    .collect::<Vec<u8>>(),
+            );
+        }
+        names.sort();
+        let keys: Vec<u64> = names.iter().map(|name| name_key(name)).collect();
+        assert!(keys.is_sorted());
+        assert_eq!(name_key(b"1:9"), 0x2BA0_0000_0000_0000);
     }
 
     #[test]

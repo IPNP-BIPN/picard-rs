@@ -4,11 +4,109 @@
 
 use std::ffi::CStr;
 
-use htsjdk_bam::record::BamRecord;
+use htsjdk_bam::record::{BamRecord, EncodeError};
 use htsjdk_bam::tag::{integer_type, write_tag, Tag, TagValue};
 
 /// The fixed fields' size, with the length before them.
 const FIXED: usize = 36;
+
+/// Appends `record` to `out` as [`BamRecord::encode_into`] does, or with a bin of 0 where
+/// `bin_zero` says its reference is too long for one. Its bases are packed many at a time; what
+/// has more to it, or is refused, is left to that.
+pub fn encode(record: &BamRecord, bin_zero: bool, out: &mut Vec<u8>) -> Result<(), EncodeError> {
+    let start = out.len();
+    if append_whole(record, bin_zero, out).is_some() {
+        return Ok(());
+    }
+    out.truncate(start);
+    if bin_zero {
+        record.encode_with_bin_into(0, out)
+    } else {
+        record.encode_into(out)
+    }
+}
+
+fn append_whole(record: &BamRecord, bin_zero: bool, out: &mut Vec<u8>) -> Option<()> {
+    let (name, cigar) = (record.read_name.as_bytes(), &record.cigar.elements);
+    let (bases, qualities) = (&record.read_bases, &record.base_qualities);
+    if !name.is_ascii()
+        || !(qualities.is_empty() || qualities.len() == bases.len())
+        // The tags as they were read, which go out so where nothing before them has changed.
+        || record.tags.holds_raw()
+    {
+        return None;
+    }
+    let bin = if bin_zero {
+        0
+    } else {
+        crate::bam_stream::indexing_bin(record)?
+    };
+    let start = out.len();
+    // The tags are a few dozen bytes, as a rule.
+    out.reserve(FIXED + name.len() + 1 + 4 * cigar.len() + 2 * bases.len() + 256);
+    out.extend_from_slice(&[0; 4]);
+    out.extend_from_slice(&record.reference_index.to_le_bytes());
+    out.extend_from_slice(&(record.alignment_start - 1).to_le_bytes());
+    out.extend_from_slice(&[u8::try_from(name.len() + 1).ok()?, record.mapping_quality]);
+    out.extend_from_slice(&bin.to_le_bytes());
+    out.extend_from_slice(&u16::try_from(cigar.len()).ok()?.to_le_bytes());
+    out.extend_from_slice(&record.flags.to_le_bytes());
+    out.extend_from_slice(&i32::try_from(bases.len()).ok()?.to_le_bytes());
+    out.extend_from_slice(&record.mate_reference_index.to_le_bytes());
+    out.extend_from_slice(&(record.mate_alignment_start - 1).to_le_bytes());
+    out.extend_from_slice(&record.inferred_insert_size.to_le_bytes());
+    out.extend_from_slice(name);
+    out.push(0);
+    for element in cigar {
+        let packed = element.length << 4 | element.op.to_binary();
+        out.extend_from_slice(&packed.to_le_bytes());
+    }
+    pack_bases(bases, out)?;
+    if qualities.is_empty() {
+        out.resize(out.len() + bases.len(), 0xFF);
+    } else {
+        out.extend_from_slice(qualities);
+    }
+    record.tags.write(out).ok()?;
+    let length = i32::try_from(out.len() - start - 4).ok()?;
+    out[start..start + 4].copy_from_slice(&length.to_le_bytes());
+    Some(())
+}
+
+/// Appends the bases two to a byte, unless one of them is not an `A`, `C`, `G`, `T` or `N`.
+fn pack_bases(bases: &[u8], out: &mut Vec<u8>) -> Option<()> {
+    const AT_ONCE: usize = 32;
+    let pack = |bases: &[u8; AT_ONCE]| {
+        let code = |base: u8| {
+            u8::from(base == b'A')
+                + 2 * u8::from(base == b'C')
+                + 4 * u8::from(base == b'G')
+                + 8 * u8::from(base == b'T')
+                + 15 * u8::from(base == b'N')
+        };
+        let mut packed = [0; AT_ONCE / 2];
+        let mut others = 0;
+        for (byte, pair) in packed.iter_mut().zip(bases.as_chunks::<2>().0) {
+            let (high, low) = (code(pair[0]), code(pair[1]));
+            others |= u8::from(high == 0) | u8::from(low == 0);
+            *byte = high << 4 | low;
+        }
+        (others == 0).then_some(packed)
+    };
+    let (whole, rest) = bases.as_chunks();
+    for bases in whole {
+        out.extend_from_slice(&pack(bases)?);
+    }
+    if !rest.is_empty() {
+        let mut last = [b'A'; AT_ONCE];
+        last[..rest.len()].copy_from_slice(rest);
+        out.extend_from_slice(&pack(&last)?[..rest.len().div_ceil(2)]);
+        if rest.len() % 2 == 1 {
+            *out.last_mut()? &= 0xF0;
+        }
+    }
+    Some(())
+}
 
 /// A `setAttribute` on a record: a value, or `None` to take the tag away.
 pub type TagEdit = (Tag, Option<TagValue>);
@@ -170,6 +268,71 @@ pub fn edit(record: &mut BamRecord, edits: &[TagEdit]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Records of every length, with and without what the quick way leaves to the other.
+    #[test]
+    fn a_record_is_encoded_as_the_library_encodes_it() {
+        let name = "n".repeat(300);
+        for length in 0..100 {
+            for other in 0..12 {
+                let mut record = BamRecord {
+                    read_name: name[..length % 7].into(),
+                    flags: 0x63,
+                    reference_index: 1,
+                    alignment_start: length as i32,
+                    mapping_quality: 60,
+                    cigar: htsjdk_bam::text_parse::parse_cigar("3S40M2D7I").unwrap(),
+                    mate_reference_index: 2,
+                    mate_alignment_start: 5,
+                    inferred_insert_size: -70,
+                    read_bases: (0..length).map(|i| b"ACGTN"[i * i % 5]).collect(),
+                    base_qualities: (0..length).map(|i| i as u8 % 60).collect(),
+                    ..Default::default()
+                };
+                record
+                    .tags
+                    .insert(Tag::new(b"RG"), TagValue::Str("g".into()));
+                record.tags.insert(Tag::new(b"NM"), TagValue::Int(3));
+                match other {
+                    0 => record.base_qualities.clear(),
+                    1 => record.base_qualities.push(3),
+                    2 => record
+                        .read_bases
+                        .iter_mut()
+                        .skip(70)
+                        .for_each(|b| *b = b'a'),
+                    3 => record
+                        .read_bases
+                        .iter_mut()
+                        .skip(33)
+                        .for_each(|b| *b = b'='),
+                    4 => record
+                        .read_bases
+                        .iter_mut()
+                        .skip(33)
+                        .for_each(|b| *b = b'!'),
+                    5 => record.read_name = "\u{e9}t\u{e9}".into(),
+                    6 => record.read_name = name[..254].into(),
+                    7 => record.read_name = name[..255].into(),
+                    8 => record.alignment_start = i32::MAX - 9,
+                    9 => record.cigar.elements = vec![record.cigar.elements[0]; 0x1_0000],
+                    10 => record.tags = Default::default(),
+                    _ => {}
+                }
+                for bin_zero in [false, true] {
+                    let (mut ours, mut whole) = (vec![7], vec![7]);
+                    let encoded = encode(&record, bin_zero, &mut ours);
+                    let expected = if bin_zero {
+                        record.encode_with_bin_into(0, &mut whole)
+                    } else {
+                        record.encode_into(&mut whole)
+                    };
+                    assert_eq!(format!("{encoded:?}"), format!("{expected:?}"));
+                    assert!(expected.is_err() || ours == whole, "{length} {other}");
+                }
+            }
+        }
+    }
 
     /// Records with tags in any order, of every type and width, repeated: each is written from its
     /// bytes as it is from the record read whole, whatever is changed.

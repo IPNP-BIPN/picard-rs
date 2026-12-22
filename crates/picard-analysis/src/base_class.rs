@@ -76,6 +76,15 @@ pub fn any(bytes: &[u8], wanted: impl Fn(u8) -> bool) -> bool {
     bytes.iter().fold(0, |any, &b| any | u8::from(wanted(b))) != 0
 }
 
+/// `SAMUtils.fastqToPhred`, as [`htsjdk_bam::fastq::fastq_to_phred`], many characters at a time.
+pub fn fastq_to_phred(text: &str) -> Vec<u8> {
+    if any(text.as_bytes(), |byte| byte.wrapping_sub(33) > 126 - 33) {
+        // It says which one is refused.
+        return htsjdk_bam::fastq::fastq_to_phred(text);
+    }
+    text.bytes().map(|byte| byte.wrapping_sub(33)).collect()
+}
+
 /// Counts each byte, in any of four lists: a byte is mostly the one beside it, as qualities are,
 /// and a count waits for the one before it in the same place.
 pub fn count_each<const N: usize>(counts: &mut [[i64; N]; 4], bytes: &[u8]) {

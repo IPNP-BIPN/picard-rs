@@ -1743,7 +1743,7 @@ impl Writer {
 /// `mergeAlignment`'s `Sink`: a `SortingCollection` in coordinate order for coordinate output,
 /// the output itself for any other order.
 enum Sink {
-    Sort(Sorting),
+    Sort(Box<Sorting>),
     Write(Box<Writer>),
 }
 
@@ -1829,7 +1829,9 @@ fn merge_pass(
     }
 
     let mut sink = if settings.sort_order == "coordinate" {
-        Sink::Sort(spill.collection(SortOrder::Coordinate, &merger.header))
+        Sink::Sort(Box::new(
+            spill.collection(SortOrder::Coordinate, &merger.header),
+        ))
     } else {
         let mut header = merger.header.clone();
         header.set_sort_order(&settings.sort_order);

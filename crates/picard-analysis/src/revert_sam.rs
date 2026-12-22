@@ -31,7 +31,7 @@
 //! silently converted, and asking for it would be asking for a detector this crate does not have.
 
 use htsjdk_bam::cigar::Cigar;
-use htsjdk_bam::fastq::{fastq_to_phred, phred_to_fastq};
+use htsjdk_bam::fastq::phred_to_fastq;
 use htsjdk_bam::header::SamHeader;
 use htsjdk_bam::query_name;
 use htsjdk_bam::record::BamRecord;
@@ -264,7 +264,7 @@ fn revert_record_with(rec: &mut BamRecord, options: &Options) {
     if options.restore_original_qualities {
         // Move OQ back into QUAL and drop OQ.
         if let Some(TagValue::Str(oq)) = rec.tags.get(Tag::new(b"OQ")) {
-            rec.base_qualities = fastq_to_phred(oq);
+            rec.base_qualities = crate::base_class::fastq_to_phred(oq);
             rec.tags.remove(Tag::new(b"OQ"));
         }
     }
@@ -319,7 +319,7 @@ fn revert_record_with(rec: &mut BamRecord, options: &Options) {
             rec.read_bases.extend_from_slice(bases.as_bytes());
             let mut restored = phred_to_fastq(&rec.base_qualities);
             restored.push_str(&qualities);
-            rec.base_qualities = fastq_to_phred(&restored);
+            rec.base_qualities = crate::base_class::fastq_to_phred(&restored);
             rec.tags.remove(Tag::new(b"XB"));
             rec.tags.remove(Tag::new(b"XQ"));
         }
@@ -338,7 +338,7 @@ fn revert_record_with(rec: &mut BamRecord, options: &Options) {
 fn revert_record(rec: &mut BamRecord) {
     // RESTORE_ORIGINAL_QUALITIES: move OQ back into QUAL and drop OQ.
     if let Some(TagValue::Str(oq)) = rec.tags.get(Tag::new(b"OQ")) {
-        rec.base_qualities = fastq_to_phred(oq);
+        rec.base_qualities = crate::base_class::fastq_to_phred(oq);
         rec.tags.remove(Tag::new(b"OQ"));
     }
 
