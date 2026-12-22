@@ -22,10 +22,15 @@ fn main() {
     ]);
     let input = args.required("INPUT");
     let output = args.required("OUTPUT");
-    let (header, records) = open_input(&input).into_parts();
+    let alternate = args.get("ALTERNATE_QUALITY_ATTRIBUTE").map(str::to_string);
+    let mut opened = open_input(&input);
+    if alternate.is_none() {
+        opened = opened.keeping_tags(&[b"qa", b"qc", b"qg", b"qt"]);
+    }
+    let (header, records) = opened.into_parts();
 
     let mut collector = SnvqCollector::with_options(
-        args.get("ALTERNATE_QUALITY_ATTRIBUTE").map(str::to_string),
+        alternate,
         args.bool("INCLUDE_SECONDARY_ALIGNMENTS", false),
         args.bool("INCLUDE_SUPPLEMENTAL_ALIGNMENTS", false),
         args.bool("INCLUDE_BQ_HISTOGRAM", false),

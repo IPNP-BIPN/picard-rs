@@ -16,14 +16,13 @@
 //! base at that position, the corresponding tag's quality is one SNVQ observation. A non-`ACGT`
 //! base (an `N`) is unequal to all four, so it contributes four SNVQ observations.
 
-use std::collections::BTreeMap;
+use std::borrow::Cow;
 
 use htsjdk_bam::record::BamRecord;
 use htsjdk_bam::tag::{Tag, TagValue};
 use htsjdk_metrics::file::{Histogram, MetricBean, Value};
 
 use crate::quality_yield_flow::integer_histogram;
-use crate::series_stats::SeriesStats;
 
 const SECONDARY_ALIGNMENT: u16 = 0x100;
 const READ_FAILS_VENDOR_QUALITY: u16 = 0x200;
@@ -191,11 +190,22 @@ pub struct SnvqCollector {
     alternate_quality_attribute: Option<String>,
     /// `INCLUDE_BQ_HISTOGRAM`.
     include_histogram: bool,
-    quality_histogram: BTreeMap<i64, i64>,
-    snvq_histogram: BTreeMap<i64, i64>,
-    read_position_quality_stats: Vec<SeriesStats>,
-    read_position_snvq_stats: Vec<SeriesStats>,
+    /// The sums of the qualities, and of the qualities of the bases a read does not have, at each
+    /// position of the read: whole numbers as the reference's `SeriesStats` doubles are.
+    quality_by_position: Vec<Sum>,
+    snvq_by_position: Vec<Sum>,
 }
+
+/// What `SeriesStats.getMean` divides.
+#[derive(Debug, Clone, Copy, Default)]
+struct Sum {
+    total: i64,
+    count: i64,
+}
+
+/// Where `snvq_counts` counts the qualities of the bases a read has, which are not counted: more
+/// than any FASTQ character gives.
+const OWN_BASE: usize = 255;
 
 impl SnvqCollector {
     pub fn new(include_secondary: bool, include_supplemental: bool) -> Self {
@@ -222,17 +232,6 @@ impl SnvqCollector {
         }
     }
 
-    fn tag_bytes<'a>(rec: &'a BamRecord, name: &[u8; 2]) -> Result<&'a [u8], String> {
-        match rec.tags.get(Tag::new(name)) {
-            Some(TagValue::Str(s)) => Ok(s.as_bytes()),
-            _ => Err(
-                "java.lang.NullPointerException: Cannot invoke \"String.getBytes()\" because the \
-                 return value of \"htsjdk.samtools.SAMRecord.getStringAttribute(String)\" is null"
-                    .to_string(),
-            ),
-        }
-    }
-
     pub fn accept(&mut self, rec: &BamRecord) {
         self.try_accept(rec)
             .unwrap_or_else(|message| panic!("{message}"));
@@ -253,10 +252,11 @@ impl SnvqCollector {
                 let tag = name.as_bytes();
                 let text =
                     match (tag.len() == 2)
-                        .then(|| rec.tags.get(Tag::new(&[tag[0], tag[1]])))
+                        .then(|| rec.tags.find(Tag::new(&[tag[0], tag[1]])))
                         .flatten()
+                        .map(Cow::into_owned)
                     {
-                        Some(TagValue::Str(s)) => s.as_bytes(),
+                        Some(TagValue::Str(s)) => s.into_bytes(),
                         _ => return Err(
                             "java.lang.NullPointerException: Cannot invoke \"String.getBytes()\" \
                              because the return value of \
@@ -265,7 +265,7 @@ impl SnvqCollector {
                         ),
                     };
                 let mut phred = Vec::with_capacity(text.len());
-                for &b in text {
+                for b in text {
                     if !(33..=126).contains(&b) {
                         return Err(format!(
                             "java.lang.IllegalArgumentException: Invalid fastq character: {}",
@@ -286,64 +286,82 @@ impl SnvqCollector {
                     .to_string(),
             );
         }
-        let snvq: [&[u8]; 4] = [
-            Self::tag_bytes(rec, SNVQ_TAGS[0])?,
-            Self::tag_bytes(rec, SNVQ_TAGS[1])?,
-            Self::tag_bytes(rec, SNVQ_TAGS[2])?,
-            Self::tag_bytes(rec, SNVQ_TAGS[3])?,
-        ];
+        rec.tags.with_strs(SNVQ_TAGS.map(Tag::new), |texts| {
+            let mut snvq: [&[u8]; 4] = [&[]; 4];
+            for (snvq, text) in snvq.iter_mut().zip(texts) {
+                *snvq = text
+                    .ok_or(
+                        "java.lang.NullPointerException: Cannot invoke \"String.getBytes()\" \
+                         because the return value of \
+                         \"htsjdk.samtools.SAMRecord.getStringAttribute(String)\" is null",
+                    )?
+                    .as_bytes();
+            }
+            self.count(
+                rec.flags & READ_FAILS_VENDOR_QUALITY == 0,
+                bases,
+                quals,
+                snvq,
+            )
+        })
+    }
 
-        let length = rec.read_length() as i64;
+    /// One read that counts, `snvq` being its `qa`, `qc`, `qg` and `qt`.
+    fn count(
+        &mut self,
+        is_pf: bool,
+        bases: &[u8],
+        quals: &[u8],
+        snvq: [&[u8]; 4],
+    ) -> Result<(), String> {
+        for (own, text) in BASE_ORDER.into_iter().zip(snvq) {
+            // Whether a base other than `own` has no character, or one `fastqToPhred` refuses.
+            let short = bases.get(text.len()..).unwrap_or(&[]);
+            let refused = bases.iter().zip(text).fold(0, |refused, (&base, &c)| {
+                refused | u8::from(base != own) & u8::from(!(33..=126).contains(&c))
+            });
+            if refused != 0 || short.iter().any(|&base| base != own) {
+                return Err(refusal(bases, snvq));
+            }
+        }
+
+        let length = bases.len() as i64;
         let m = &mut self.metrics;
         m.total_reads += 1;
         m.total_bases += length;
-
-        let is_pf = rec.flags & READ_FAILS_VENDOR_QUALITY == 0;
         if is_pf {
             m.pf_reads += 1;
             m.pf_bases += length;
         }
 
-        let pf = usize::from(is_pf);
-        for (read_position, &qb) in quals.iter().enumerate() {
-            let qual = qb as i32;
-            self.base_counts.0[pf][qb as usize] += 1;
-
-            let base = bases[read_position];
-            for i in 0..BASE_ORDER.len() {
-                if base != BASE_ORDER[i] {
-                    // fastqToPhred: the FASTQ character minus 33, which refuses a character
-                    // outside the printable range.
-                    let character = *snvq[i].get(read_position).ok_or_else(|| {
-                        format!(
-                            "java.lang.ArrayIndexOutOfBoundsException: Index {read_position} \
-                             out of bounds for length {}",
-                            snvq[i].len()
-                        )
-                    })?;
-                    if !(33..=126).contains(&character) {
-                        return Err(format!(
-                            "java.lang.IllegalArgumentException: Invalid fastq character: {}",
-                            character as char
-                        ));
-                    }
-                    let q = character as i32 - 33;
-                    self.snvq_counts.0[pf][q as usize] += 1;
-                    if self.include_histogram {
-                        *self.snvq_histogram.entry(i64::from(q)).or_insert(0) += 1;
-                        while self.read_position_snvq_stats.len() <= read_position {
-                            self.read_position_snvq_stats.push(SeriesStats::new());
-                        }
-                        self.read_position_snvq_stats[read_position].add(f64::from(q));
-                    }
-                }
+        let counts = &mut self.base_counts.0[usize::from(is_pf)];
+        for &q in quals {
+            counts[usize::from(q)] += 1;
+        }
+        let counts = &mut self.snvq_counts.0[usize::from(is_pf)];
+        for (own, text) in BASE_ORDER.into_iter().zip(snvq) {
+            for (&base, &c) in bases.iter().zip(text) {
+                let phred = usize::from(c.wrapping_sub(33));
+                counts[if base == own { OWN_BASE } else { phred }] += 1;
             }
-            if self.include_histogram {
-                *self.quality_histogram.entry(i64::from(qual)).or_insert(0) += 1;
-                while self.read_position_quality_stats.len() <= read_position {
-                    self.read_position_quality_stats.push(SeriesStats::new());
-                }
-                self.read_position_quality_stats[read_position].add(f64::from(qual));
+        }
+        if !self.include_histogram {
+            return Ok(());
+        }
+
+        if self.quality_by_position.len() < bases.len() {
+            self.quality_by_position.resize(bases.len(), Sum::default());
+            self.snvq_by_position.resize(bases.len(), Sum::default());
+        }
+        for (sum, &q) in self.quality_by_position.iter_mut().zip(quals) {
+            sum.total += i64::from(q);
+            sum.count += 1;
+        }
+        for (own, text) in BASE_ORDER.into_iter().zip(snvq) {
+            for ((sum, &base), &c) in self.snvq_by_position.iter_mut().zip(bases).zip(text) {
+                let other = base != own;
+                sum.total += if other { i64::from(c) - 33 } else { 0 };
+                sum.count += i64::from(other);
             }
         }
         Ok(())
@@ -354,35 +372,32 @@ impl SnvqCollector {
     pub fn finish_with_histograms(self) -> (SnvqMetrics, Vec<Histogram>) {
         let mut histograms = Vec::new();
         if self.include_histogram {
-            let counts = |label: &str, map: &BTreeMap<i64, i64>| {
-                integer_histogram(label, map.iter().map(|(k, v)| (*k, *v as f64)).collect())
-            };
-            let means = |label: &str, stats: &[SeriesStats]| {
+            let counts = |label: &str, counts: &QualityCounts, below: usize| {
+                let bins = (0..below).map(|q| (q as i64, counts.0[0][q] + counts.0[1][q]));
                 integer_histogram(
                     label,
-                    stats
-                        .iter()
-                        .enumerate()
-                        .map(|(i, s)| (i as i64, s.mean()))
+                    bins.filter(|(_, n)| *n != 0)
+                        .map(|(q, n)| (q, n as f64))
                         .collect(),
                 )
             };
-            histograms.push(counts("BQ_COUNT", &self.quality_histogram));
-            histograms.push(counts("SNVQ_COUNT", &self.snvq_histogram));
-            histograms.push(means(
-                "READ_INDEX_MEAN_BQ",
-                &self.read_position_quality_stats,
-            ));
-            histograms.push(means(
-                "READ_INDEX_MEAN_SNVQ",
-                &self.read_position_snvq_stats,
-            ));
+            let means = |label: &str, sums: &[Sum]| {
+                let mean = |s: &Sum| s.total as f64 / s.count as f64;
+                integer_histogram(label, (0..).zip(sums.iter().map(mean)).collect())
+            };
+            histograms.push(counts("BQ_COUNT", &self.base_counts, 256));
+            histograms.push(counts("SNVQ_COUNT", &self.snvq_counts, OWN_BASE));
+            histograms.push(means("READ_INDEX_MEAN_BQ", &self.quality_by_position));
+            histograms.push(means("READ_INDEX_MEAN_SNVQ", &self.snvq_by_position));
         }
         (self.finish(), histograms)
     }
 
     /// `calculateDerivedFields`: the ratios and the floored mean read length.
     pub fn finish(mut self) -> SnvqMetrics {
+        for counts in &mut self.snvq_counts.0 {
+            counts[OWN_BASE] = 0;
+        }
         let m = &mut self.metrics;
         let (_, q20, q30, q40) = self.base_counts.tally(false);
         (m.q20_bases, m.q30_bases, m.q40_bases) = (q20, q30, q40);
@@ -426,6 +441,33 @@ impl SnvqCollector {
     }
 }
 
+/// What the reference throws of a read [`SnvqCollector::count`] refuses: the first of its bases,
+/// and of the bases it is not, whose character is missing or out of range.
+fn refusal(bases: &[u8], snvq: [&[u8]; 4]) -> String {
+    for (position, &base) in bases.iter().enumerate() {
+        for (own, text) in BASE_ORDER.into_iter().zip(snvq) {
+            match text.get(position) {
+                _ if base == own => {}
+                None => {
+                    return format!(
+                        "java.lang.ArrayIndexOutOfBoundsException: Index {position} out of bounds \
+                         for length {}",
+                        text.len()
+                    )
+                }
+                Some(c) if !(33..=126).contains(c) => {
+                    return format!(
+                        "java.lang.IllegalArgumentException: Invalid fastq character: {}",
+                        *c as char
+                    )
+                }
+                Some(_) => {}
+            }
+        }
+    }
+    unreachable!("only a read with such a base is refused")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -443,6 +485,33 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(c.finish().read_length, 5);
+    }
+
+    /// The bases a read has do not count, whatever their character, and the others do.
+    #[test]
+    fn a_read_counts_the_bases_it_does_not_have() {
+        let mut c = SnvqCollector::with_options(None, false, false, true);
+        let read = |c: &mut SnvqCollector, a: &[u8]| {
+            c.count(true, b"ANA", &[30; 3], [a, b"5+?", b"555", b"??5"])
+        };
+        // The A at the last position has no character and needs none.
+        assert_eq!(read(&mut c, b" !"), Ok(()));
+        let answer = read(&mut c, b"! ");
+        assert_eq!(
+            answer,
+            Err("java.lang.IllegalArgumentException: Invalid fastq character:  ".into())
+        );
+        let answer = read(&mut c, b"!");
+        assert!(answer
+            .unwrap_err()
+            .ends_with("Index 1 out of bounds for length 1"));
+
+        let (m, histograms) = c.finish_with_histograms();
+        assert_eq!((m.total_reads, m.total_bases), (1, 3));
+        assert_eq!((m.total_snvq, m.q20_snvq, m.q30_snvq), (10, 8, 3));
+        let bins = |i: usize| histograms[i].bins.iter().map(|b| b.1).collect::<Vec<f64>>();
+        assert_eq!(bins(1), [1.0, 1.0, 5.0, 3.0]);
+        assert_eq!(bins(3), [70.0 / 3.0, 60.0 / 4.0, 70.0 / 3.0]);
     }
 
     #[test]
