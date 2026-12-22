@@ -32,6 +32,7 @@
 
 use std::cmp::Ordering;
 use std::collections::HashMap;
+use std::error::Error;
 
 use htsjdk_bam::cigar::{clip_end_of_read, Cigar, CigarElement, Op};
 use htsjdk_bam::header::{ProgramRecord, SamHeader, SequenceRecord};
@@ -39,14 +40,15 @@ use htsjdk_bam::pair::set_mate_info;
 use htsjdk_bam::record::BamRecord;
 use htsjdk_bam::sequence::{reverse_complement, reverse_qualities};
 use htsjdk_bam::tag::{Tag, TagValue};
-use picard_analysis::bam_stream::Input;
+use picard_analysis::bam_edit::{Editor, TagEdit};
+use picard_analysis::bam_stream::{AsRead, Input, Kept, Spares};
 use picard_analysis::fasta_records::{span, Reference, Stretch};
 use picard_analysis::insert_size::forward_mate_five_prime;
 use picard_analysis::java_hash_map::string_hash_code;
 use picard_analysis::metrics_cli::{
     absolute, fail, open_input, read_input, refuse_validation, thrown,
 };
-use picard_analysis::set_nm_md_and_uq_tags::{fix_record, Options as NmOptions};
+use picard_analysis::set_nm_md_and_uq_tags::{fixed_tags, Options as NmOptions};
 use picard_analysis::sort_sam::{SortOrder, Sorting, DEFAULT_MAX_RECORDS_IN_RAM};
 use picard_analysis::stream_output::Output;
 
@@ -136,7 +138,7 @@ fn is_secondary_or_supplementary(rec: &BamRecord) -> bool {
 }
 
 fn int_tag(rec: &BamRecord, name: &[u8; 2]) -> Option<i64> {
-    match rec.tags.get(Tag::new(name)) {
+    match rec.tags.find(Tag::new(name)).as_deref() {
         Some(TagValue::Int(v)) => Some(*v),
         _ => None,
     }
@@ -199,13 +201,13 @@ fn md_out_of_bounds(rec: &BamRecord, reference: Stretch) -> Option<String> {
         let length = element.length as i64;
         match element.op {
             Op::M | Op::Eq | Op::X => {
-                for offset in 0..length {
-                    if reference.length as i64 <= reference_position + offset {
-                        return None;
-                    }
-                    if read_position + offset >= rec.read_bases.len() as i64 {
-                        return Some(out_of_bounds(read_position + offset, rec.read_bases.len()));
-                    }
+                // The offsets at which either ends; the reference is looked at first.
+                let read_length = rec.read_bases.len();
+                let reference_end = (reference.length as i64 - reference_position).max(0);
+                let read_end = (read_length as i64 - read_position).max(0);
+                if reference_end.min(read_end) < length {
+                    return (read_end < reference_end)
+                        .then(|| out_of_bounds(read_position + read_end, read_length));
                 }
                 reference_position += length;
                 read_position += length;
@@ -234,15 +236,16 @@ fn md_out_of_bounds(rec: &BamRecord, reference: Stretch) -> Option<String> {
 /// walks every alignment block with no bound, reading the read's base before the reference's.
 fn uq_out_of_bounds(rec: &BamRecord, reference: Stretch) -> Option<String> {
     for (read_start, reference_start, length) in alignment_blocks(&rec.cigar, rec.alignment_start) {
-        for offset in 0..length as i64 {
-            let read_index = read_start as i64 - 1 + offset;
-            if read_index >= rec.read_bases.len() as i64 {
-                return Some(out_of_bounds(read_index, rec.read_bases.len()));
-            }
-            let reference_index = reference_start as i64 - 1 + offset;
-            if reference_index >= reference.length as i64 {
-                return Some(out_of_bounds(reference_index, reference.length));
-            }
+        let past = |start: i32, length: usize| (length as i64 - (i64::from(start) - 1)).max(0);
+        let read_end = past(read_start, rec.read_bases.len());
+        let reference_end = past(reference_start, reference.length);
+        if read_end.min(reference_end) < i64::from(length) {
+            return Some(if read_end <= reference_end {
+                out_of_bounds(i64::from(read_start) - 1 + read_end, rec.read_bases.len())
+            } else {
+                let index = i64::from(reference_start) - 1 + reference_end;
+                out_of_bounds(index, reference.length)
+            });
         }
     }
     None
@@ -309,7 +312,7 @@ fn reverse_complement_record(
     reverse_qualities(&mut rec.base_qualities);
     for name in to_reverse_complement {
         let tag = Tag::new(&two(name));
-        let value = match rec.tags.get(tag) {
+        let value = match rec.tags.find(tag).as_deref() {
             None => continue,
             Some(TagValue::Str(s)) => {
                 let mut bytes = s.clone().into_bytes();
@@ -335,7 +338,7 @@ fn reverse_complement_record(
     }
     for name in to_reverse {
         let tag = Tag::new(&two(name));
-        let value = match rec.tags.get(tag) {
+        let value = match rec.tags.find(tag).as_deref() {
             None => continue,
             Some(TagValue::Str(s)) => TagValue::Str(s.chars().rev().collect()),
             Some(TagValue::ByteArray { values, unsigned }) => TagValue::ByteArray {
@@ -666,6 +669,12 @@ struct Hits {
 }
 
 impl Hits {
+    fn into_records(self) -> impl Iterator<Item = BamRecord> {
+        let hits = self.first.into_iter().chain(self.second).flatten();
+        let supplemental = self.supplemental_first.into_iter();
+        hits.chain(supplemental.chain(self.supplemental_second))
+    }
+
     fn num_hits(&self) -> usize {
         self.first.len().max(self.second.len())
     }
@@ -1224,6 +1233,14 @@ struct Settings {
     add_pg_tag: bool,
 }
 
+impl Settings {
+    /// Whether the merged read takes a tag of this name from the alignment.
+    fn transfers(&self, name: [u8; 2]) -> bool {
+        let among = |tags: &[String]| tags.iter().any(|tag| tag.as_bytes() == name);
+        (!is_reserved_tag(name) || among(&self.retain)) && !among(&self.remove)
+    }
+}
+
 /// `isReservedTag`.
 fn is_reserved_tag(tag: [u8; 2]) -> bool {
     let first = char::from(tag[0]);
@@ -1252,6 +1269,7 @@ struct Merger<'s> {
     settings: &'s Settings,
     header: SamHeader,
     program_id: Option<String>,
+    editor: std::cell::RefCell<Editor>,
 }
 
 impl Merger<'_> {
@@ -1269,16 +1287,18 @@ impl Merger<'_> {
                     .to_string(),
             ));
         }
-        // Every tag of the alignment goes in: the list takes each at a binary search, where a
-        // block would be copied whole for each one.
-        let _ = rec.tags.len();
-        for (tag, value) in alignment.tags.decoded().into_owned() {
-            let name = tag.name();
-            let among = |tags: &[String]| tags.iter().any(|tag| tag.as_bytes() == name);
-            if (!is_reserved_tag(name) || among(&self.settings.retain))
-                && !among(&self.settings.remove)
-            {
-                rec.tags.insert(tag, value);
+        let transferred = |name| self.settings.transfers(name);
+        let merged = (self.editor.borrow_mut()).merged(&rec.tags, &alignment.tags, transferred);
+        if let Some(tags) = merged {
+            rec.tags = tags;
+        } else {
+            // Every tag of the alignment goes in: the list takes each at a binary search, where a
+            // block would be copied whole for each one.
+            let _ = rec.tags.len();
+            for (tag, value) in alignment.tags.decoded().into_owned() {
+                if transferred(tag.name()) {
+                    rec.tags.insert(tag, value);
+                }
             }
         }
         set_flag(rec, UNMAPPED, is_unmapped(alignment));
@@ -1486,8 +1506,6 @@ impl Merger<'_> {
     fn maybe_set_pg_tag(&self, rec: &mut BamRecord) {
         if let Some(id) = &self.program_id {
             if self.settings.add_pg_tag {
-                // The list is made for the alignment's tags in any case.
-                let _ = rec.tags.len();
                 set_tag(rec, b"PG", Some(TagValue::Str(id.clone())));
             }
         }
@@ -1631,7 +1649,7 @@ fn clip_3prime_end_of_read_maybe_hard(
     hard: bool,
 ) -> Result<(), Failure> {
     if hard {
-        if rec.tags.get(Tag::new(b"XB")).is_some() || rec.tags.get(Tag::new(b"XQ")).is_some() {
+        if rec.tags.contains(Tag::new(b"XB")) || rec.tags.contains(Tag::new(b"XQ")) {
             return Err(picard(format!(
                 "Record {} already contains tags for restoring hard-clipped bases.  This \
                  operation will permanently erase information if it proceeds.",
@@ -1688,6 +1706,34 @@ impl Source {
     }
 }
 
+impl Source {
+    /// [`Self::records`] for a tool that writes none as it was read, each over one of `spares`, its
+    /// tags held as [`Editor::merged`] takes them: those `wanted`, or where that cannot be, all.
+    fn records_with<'a>(
+        &'a self,
+        spares: &Spares,
+        wanted: impl Fn([u8; 2]) -> bool + 'a,
+    ) -> Box<dyn Iterator<Item = BamRecord> + 'a> {
+        let Source::File(path, true) = self else {
+            return self.records();
+        };
+        let input = Input::reopen(path, true).unwrap_or_else(|e| fail(&e.message()));
+        let (_, records) = input.keeping_tags(&[]).into_parts();
+        let mut records = records.lend_encoded(true);
+        let (mut editor, spares) = (Editor::default(), spares.clone());
+        Box::new(std::iter::from_fn(move || {
+            let mut read = records.next_encoded()?;
+            let Some(tags) = read.bytes().and_then(|bytes| editor.tags(bytes, &wanted)) else {
+                return Some(read.take_whole());
+            };
+            let mut record = spares.take();
+            std::mem::swap(&mut record, read.record);
+            record.tags = tags;
+            Some(record)
+        }))
+    }
+}
+
 /// `MAX_RECORDS_IN_RAM` and `TMP_DIR`, for the `SortingCollection`s.
 struct Spill {
     max_records_in_ram: usize,
@@ -1720,8 +1766,17 @@ impl Writer {
     }
 
     fn write(&mut self, rec: &BamRecord) {
+        self.write_with(|output| output.write(rec));
+    }
+
+    /// [`Self::write`] of `read` with `edits` made on its tags.
+    fn write_edited(&mut self, read: &mut AsRead, edits: &[TagEdit]) {
+        self.write_with(|output| output.write_edited(read, edits));
+    }
+
+    fn write_with(&mut self, write: impl FnOnce(&mut Output) -> Result<(), Box<dyn Error>>) {
         if let Some(output) = &mut self.output {
-            if let Err(e) = output.write(rec) {
+            if let Err(e) = write(output) {
                 self.output = None;
                 self.failed = Some(format!("htsjdk.samtools.SAMException: {e}"));
             }
@@ -1748,16 +1803,21 @@ enum Sink {
 }
 
 impl Sink {
-    fn add(&mut self, rec: BamRecord) -> Result<(), Failure> {
-        match self {
-            Sink::Sort(sorting) => sorting.add(rec).map_err(|e| {
+    /// Takes `rec`, which goes to `spares` if it can.
+    fn add(&mut self, rec: BamRecord, spares: &Spares) -> Result<(), Failure> {
+        let done = match self {
+            Sink::Sort(sorting) => sorting.add_giving_back(rec).map_err(|e| {
                 Failure::Other(format!("htsjdk.samtools.util.RuntimeIOException: {e}"))
-            }),
+            })?,
             Sink::Write(writer) => {
                 writer.write(&rec);
-                Ok(())
+                Some(rec)
             }
+        };
+        if let Some(rec) = done {
+            spares.give(rec);
         }
+        Ok(())
     }
 }
 
@@ -1780,7 +1840,10 @@ fn merge_pass(
     merger.header.read_groups = unmapped_header.read_groups.clone();
 
     // `getQuerynameSortedAlignedRecords`, then the gap filter.
-    let mut stream = aligned.records();
+    let spares = Spares::default();
+    // The hits are picked by their `HI`, and `OA` has their `NM`.
+    let looked_at = |name| [*b"HI", *b"NM"].contains(&name) || settings.transfers(name);
+    let mut stream = aligned.records_with(&spares, looked_at);
     if force_sort {
         let mut sorting = spill.collection(SortOrder::Queryname, aligned_header);
         for rec in stream {
@@ -1839,13 +1902,18 @@ fn merge_pass(
     };
     let add_if_not_filtered = |sink: &mut Sink, rec: BamRecord| {
         if settings.include_secondary || !flag(&rec, SECONDARY) {
-            sink.add(rec)
+            sink.add(rec, &spares)
         } else {
             Ok(())
         }
     };
 
-    let mut unmapped = unmapped.records();
+    // A read that nothing is set on goes out as it came.
+    let mut unmapped = if merger.program_id.is_some() && settings.add_pg_tag {
+        unmapped.records_with(&spares, |_| true)
+    } else {
+        unmapped.records()
+    };
     while let Some(mut rec) = unmapped.next() {
         merger.maybe_set_pg_tag(&mut rec);
         let mut second_of_pair: Option<BamRecord> = None;
@@ -1990,6 +2058,7 @@ fn merge_pass(
                     }
                 }
             }
+            hits.into_records().for_each(|rec| spares.give(rec));
             next_aligned = iterator.next(aligned_header)?;
         } else {
             if let Some(hits) = &next_aligned {
@@ -2002,9 +2071,9 @@ fn merge_pass(
                 }
             }
             if !settings.aligned_reads_only {
-                sink.add(rec)?;
+                sink.add(rec, &spares)?;
                 if let Some(second) = second_of_pair {
-                    sink.add(second)?;
+                    sink.add(second, &spares)?;
                 }
             }
         }
@@ -2704,6 +2773,7 @@ fn main() {
         settings: &settings,
         header,
         program_id,
+        editor: Default::default(),
     };
     let mut result = merge_pass(
         &mut merger,
@@ -2748,31 +2818,33 @@ fn main() {
     // The FASTA's contig for each sequence of the header, by name.
     let named = contigs.places_of(header.sequences.iter().map(|s| &s.name[..]));
     let mut contigs = contigs.spots();
-    let sorted = sorting
-        .into_sorted()
-        .unwrap_or_else(|e| thrown(&format!("htsjdk.samtools.util.RuntimeIOException: {e}")));
+    let failed = |e| -> ! { thrown(&format!("htsjdk.samtools.util.RuntimeIOException: {e}")) };
+    let mut sorted = sorting.into_sorted().unwrap_or_else(|e| failed(e));
     let mut writer = Writer::create(&output, &header);
-    for rec in sorted {
-        let mut rec = rec
-            .unwrap_or_else(|e| thrown(&format!("htsjdk.samtools.util.RuntimeIOException: {e}")));
-        if !is_unmapped(&rec) {
+    let mut kept = Kept::default();
+    while sorted.next_over(&mut kept).unwrap_or_else(|e| failed(e)) {
+        let mut edits = Vec::new();
+        if !is_unmapped(&kept.record) {
+            kept.read_sequence();
+            let rec = &kept.record;
             let reference_bases = named[rec.reference_index as usize]
-                .map(|contig| contigs.around(contig, span(&rec), 0))
+                .map(|contig| contigs.around(contig, span(rec), 0))
                 .unwrap_or(Stretch::from(&[][..]));
             // `calculateMdAndNmTags` stops where the reference does, but not where the read
             // does: a cigar consuming more bases than the read holds reads past its end.
-            if let Some(failure) = md_out_of_bounds(&rec, reference_bases) {
+            if let Some(failure) = md_out_of_bounds(rec, reference_bases) {
                 thrown(&failure);
             }
             // The bisulfite NM is counted base by base against the reference.
             if settings.bisulfite
                 && !picard_analysis::set_nm_md_and_uq_tags::aligned_within_reference(
-                    &rec,
+                    rec,
                     reference_bases.length,
                 )
             {
                 // `calculateMdAndNmTags` has set MD by the time the count throws, and the
                 // exception names the record with it.
+                let mut rec = kept.whole();
                 picard_analysis::set_nm_md_and_uq_tags::set_md(&mut rec, reference_bases);
                 thrown(&format!(
                     "htsjdk.samtools.SAMException: Exception counting mismatches for read {}",
@@ -2781,20 +2853,17 @@ fn main() {
             }
             // `fixUq` after it: `sumQualitiesOfMismatches` has no bound on either array.
             if !rec.base_qualities.is_empty() {
-                if let Some(failure) = uq_out_of_bounds(&rec, reference_bases) {
+                if let Some(failure) = uq_out_of_bounds(rec, reference_bases) {
                     thrown(&failure);
                 }
             }
-            fix_record(
-                &mut rec,
-                reference_bases,
-                NmOptions {
-                    is_bisulfite_sequence: settings.bisulfite,
-                    set_only_uq: false,
-                },
-            );
+            let options = NmOptions {
+                is_bisulfite_sequence: settings.bisulfite,
+                set_only_uq: false,
+            };
+            edits = fixed_tags(rec, reference_bases, options);
         }
-        writer.write(&rec);
+        writer.write_edited(&mut kept.as_read(), &edits);
     }
     writer.finish();
 }

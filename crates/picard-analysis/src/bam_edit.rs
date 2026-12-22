@@ -2,10 +2,8 @@
 //! read from: what decoding it, changing it and encoding it writes, without making the list of its
 //! tags or packing its bases again.
 
-use std::ffi::CStr;
-
 use htsjdk_bam::record::{BamRecord, EncodeError};
-use htsjdk_bam::tag::{integer_type, write_tag, Tag, TagValue};
+use htsjdk_bam::tag::{integer_type, write_tag, Tag, TagValue, Tags};
 
 /// The fixed fields' size, with the length before them.
 const FIXED: usize = 36;
@@ -111,6 +109,20 @@ fn pack_bases(bases: &[u8], out: &mut Vec<u8>) -> Option<()> {
 /// A `setAttribute` on a record: a value, or `None` to take the tag away.
 pub type TagEdit = (Tag, Option<TagValue>);
 
+/// A record with an empty name and nothing else, but for its length and its tags.
+const NO_MORE_THAN_TAGS: [u8; FIXED + 1] = {
+    let mut bytes = [0; FIXED + 1];
+    bytes[12] = 1;
+    bytes
+};
+
+/// Where the tags of the record in `bytes` begin.
+fn tags_at(bytes: &[u8]) -> Option<usize> {
+    let cigar = usize::from(u16::from_le_bytes([bytes[16], bytes[17]]));
+    let read_len = u32::from_le_bytes(bytes[20..24].try_into().ok()?) as usize;
+    Some(FIXED + usize::from(bytes[12]) + 4 * cigar + read_len.div_ceil(2) + read_len)
+}
+
 /// Where a tag of the record going out is written from.
 #[derive(Clone, Copy)]
 enum Source {
@@ -126,6 +138,8 @@ enum Source {
 #[derive(Default)]
 pub struct Editor {
     tags: Vec<(Tag, Source)>,
+    /// A record of no more than tags.
+    block: Vec<u8>,
 }
 
 impl Editor {
@@ -176,9 +190,7 @@ impl Editor {
             return Some(());
         }
 
-        let count = |at: usize| usize::from(u16::from_le_bytes([bytes[at], bytes[at + 1]]));
-        let read_len = u32::from_le_bytes(bytes[20..24].try_into().ok()?) as usize;
-        let tags = FIXED + usize::from(bytes[12]) + 4 * count(16) + read_len.div_ceil(2) + read_len;
+        let tags = tags_at(bytes)?;
         out.extend_from_slice(&bytes[FIXED..tags]);
         self.find_tags(bytes, tags)?;
         for (edit, (tag, value)) in edits.iter().enumerate() {
@@ -199,6 +211,64 @@ impl Editor {
         Some(())
     }
 
+    /// The tags of the record in `bytes` that are `wanted`, as a list of them would be written and
+    /// is read again. `None` where it takes the list to say.
+    pub fn tags(&mut self, bytes: &[u8], wanted: impl Fn([u8; 2]) -> bool) -> Option<Tags> {
+        self.find_tags(bytes, tags_at(bytes)?)?;
+        self.block.clear();
+        self.block.extend_from_slice(&NO_MORE_THAN_TAGS);
+        for (tag, source) in &self.tags {
+            if !wanted(tag.name()) {
+                continue;
+            }
+            match *source {
+                Source::Read(from, to) => self.block.extend_from_slice(&bytes[from..to]),
+                Source::Narrowed(value) => {
+                    write_tag(&mut self.block, *tag, &TagValue::Int(value)).ok()?;
+                }
+                Source::Edit(_) => return None,
+            }
+        }
+        self.held()
+    }
+
+    /// The tags `onto` has once each of `from` that is `wanted` is set on it. `None` unless both are
+    /// held as [`Self::tags`] gives them.
+    pub fn merged(
+        &mut self,
+        onto: &Tags,
+        from: &Tags,
+        wanted: impl Fn([u8; 2]) -> bool,
+    ) -> Option<Tags> {
+        if onto.holds_raw() || from.holds_raw() {
+            return None;
+        }
+        let (onto, mut from) = (onto.in_block_order()?, from.in_block_order()?);
+        from.retain(|(tag, ..)| wanted(tag.name()));
+        self.block.clear();
+        self.block.extend_from_slice(&NO_MORE_THAN_TAGS);
+        let (mut onto, mut from) = (onto.iter().peekable(), from.iter().peekable());
+        while let Some(next) = onto.peek().or(from.peek()).map(|(tag, ..)| *tag) {
+            let next = from.peek().map_or(next, |(tag, ..)| next.min(*tag));
+            let old = onto.next_if(|(tag, ..)| *tag == next);
+            let (tag, ty, value) = from.next_if(|(tag, ..)| *tag == next).or(old)?;
+            self.block.extend_from_slice(&tag.name());
+            self.block.push(*ty);
+            self.block.extend_from_slice(value);
+            if *ty == b'Z' {
+                self.block.push(0);
+            }
+        }
+        self.held()
+    }
+
+    /// The tags in `block`.
+    fn held(&mut self) -> Option<Tags> {
+        let length = i32::try_from(self.block.len() - 4).ok()?;
+        self.block[..4].copy_from_slice(&length.to_le_bytes());
+        Some(BamRecord::decode(&self.block).ok()??.0.tags)
+    }
+
     /// The tags of `bytes`, which begin at `at`, in the order a list of them has: by the tag, the
     /// last of each name.
     fn find_tags(&mut self, bytes: &[u8], mut at: usize) -> Option<()> {
@@ -213,7 +283,7 @@ impl Editor {
                 _ => None,
             };
             let size = match head[2] {
-                b'Z' => CStr::from_bytes_until_nul(value).ok()?.count_bytes() + 1,
+                b'Z' => crate::bam_stream::nul_at(value)? + 1,
                 b'B' => {
                     let count = i32::from_le_bytes(value.get(1..5)?.try_into().ok()?);
                     5 + width(value[0])? * usize::try_from(count).ok()?
@@ -371,6 +441,9 @@ mod tests {
             None,
         ];
         let (mut editor, mut from_bytes) = (Editor::default(), 0);
+        // The tags of the record before, as bytes and as a list.
+        let (mut previous, mut others) = (Tags::default(), Tags::default());
+        let mut merged = 0;
         for _ in 0..4000 {
             let read = BamRecord {
                 read_name: "read".into(),
@@ -394,6 +467,26 @@ mod tests {
             let mut whole = BamRecord::decode(&raw).unwrap().unwrap().0;
             whole.flags = [0, 4, 0x400][any(3)];
             whole.mate_alignment_start = any(100) as i32;
+            let wanted = |name: [u8; 2]| name[1] != b'G';
+            if let Some(tags) = editor.tags(&raw, |_| true) {
+                let mut listed = whole.tags.clone();
+                let _ = listed.len();
+                listed.forget_raw();
+                assert!(!tags.holds_raw());
+                // Of a copy, as comparing makes the list.
+                assert!(tags.clone() == listed, "{raw:?}");
+                let some = editor.tags(&raw, wanted).unwrap();
+                for (tag, value) in listed.iter().filter(|(tag, _)| wanted(tag.name())) {
+                    assert_eq!(some.find(*tag).as_deref(), Some(value));
+                    others.insert(*tag, value.clone());
+                }
+                if let Some(tags) = editor.merged(&previous, &tags, wanted) {
+                    assert!(tags == others, "{raw:?}");
+                    merged += 1;
+                }
+                (previous, others) = (tags, listed);
+                let _ = others.len();
+            }
             let mut lent = whole.clone();
             lent.tags = Default::default();
             let edits: Vec<TagEdit> = (0..any(4))
@@ -413,6 +506,6 @@ mod tests {
                 assert_eq!(ours, [1, 2]);
             }
         }
-        assert!(from_bytes > 3000, "{from_bytes}");
+        assert!(from_bytes > 3000 && merged > 2000, "{from_bytes} {merged}");
     }
 }

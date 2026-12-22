@@ -698,7 +698,7 @@ fn decode_over(
 }
 
 /// Where the first NUL is, a word at a time: the texts of a record are short.
-fn nul_at(bytes: &[u8]) -> Option<usize> {
+pub(crate) fn nul_at(bytes: &[u8]) -> Option<usize> {
     const ONES: u64 = u64::from_le_bytes([0x01; 8]);
     let (words, rest) = bytes.as_chunks::<8>();
     for (i, word) in words.iter().enumerate() {
@@ -750,6 +750,18 @@ fn decode_fields(
     }
     record.read_name.clear();
     record.read_name.push_str(std::str::from_utf8(name).ok()?);
+    decode_sequence(record, packed, quals);
+    record.reference_index = int(4);
+    record.alignment_start = int(8) + 1;
+    record.mapping_quality = fixed[13];
+    record.flags = u16::from_le_bytes([fixed[18], fixed[19]]);
+    record.mate_reference_index = int(24);
+    record.mate_alignment_start = int(28) + 1;
+    record.inferred_insert_size = int(32);
+    Some(())
+}
+
+fn decode_sequence(record: &mut BamRecord, packed: &[u8], quals: &[u8]) {
     record.read_bases.resize(2 * packed.len(), 0);
     let pairs = record.read_bases.as_chunks_mut::<2>().0;
     for (pair, &byte) in pairs.iter_mut().zip(packed) {
@@ -761,14 +773,6 @@ fn decode_fields(
     if quals.iter().any(|&q| q != 0xFF) {
         record.base_qualities.extend_from_slice(quals);
     }
-    record.reference_index = int(4);
-    record.alignment_start = int(8) + 1;
-    record.mapping_quality = fixed[13];
-    record.flags = u16::from_le_bytes([fixed[18], fixed[19]]);
-    record.mate_reference_index = int(24);
-    record.mate_alignment_start = int(28) + 1;
-    record.inferred_insert_size = int(32);
-    Some(())
 }
 
 /// Both bases of each packed byte, high nibble first.
@@ -905,6 +909,11 @@ pub struct AsRead<'a> {
 }
 
 impl AsRead<'_> {
+    /// What a BAM writer would write for the record as it was read, if it was lent with that.
+    pub fn bytes(&self) -> Option<&[u8]> {
+        self.bytes
+    }
+
     /// The record with all its tags and with the fixed fields it has now, for a tool that changes
     /// more of it.
     pub fn take_whole(&mut self) -> BamRecord {
@@ -937,7 +946,8 @@ impl AsRead<'_> {
     ) -> Option<AsRead<'a>> {
         let bytes = self.bytes?;
         let read_len = u32::from_le_bytes(bytes[20..24].try_into().ok()?) as usize;
-        if fastq.len() != read_len || !fastq.bytes().all(|c| (33..=126).contains(&c)) {
+        let refused = |c: u8| c.wrapping_sub(33) > 126 - 33;
+        if fastq.len() != read_len || crate::base_class::any(fastq.as_bytes(), refused) {
             return None;
         }
         let cigar = usize::from(u16::from_le_bytes([bytes[16], bytes[17]]));
@@ -948,7 +958,7 @@ impl AsRead<'_> {
             .iter_mut()
             .zip(fastq.bytes())
         {
-            *quality = c - 33;
+            *quality = c.wrapping_sub(33);
         }
         self.record.base_qualities.clear();
         let qualities = &buffer[quals..quals + read_len];
@@ -990,6 +1000,18 @@ impl Kept {
         read.is_some()
     }
 
+    /// Reads the bases and the qualities [`Self::read_outline`] left.
+    pub fn read_sequence(&mut self) {
+        let Some((fixed, rest)) = self.bytes.split_first_chunk::<FIXED>() else {
+            return;
+        };
+        let cigar = usize::from(u16::from_le_bytes([fixed[16], fixed[17]]));
+        let length = u32::from_le_bytes([fixed[20], fixed[21], fixed[22], fixed[23]]) as usize;
+        let rest = &rest[usize::from(fixed[12]) + 4 * cigar..];
+        let (packed, rest) = rest.split_at(length.div_ceil(2));
+        decode_sequence(&mut self.record, packed, &rest[..length]);
+    }
+
     pub fn as_read(&mut self) -> AsRead<'_> {
         AsRead {
             record: &mut self.record,
@@ -1027,6 +1049,10 @@ fn whole_of(bytes: &[u8], record: &BamRecord) -> BamRecord {
 pub struct Spares(Rc<RefCell<Vec<BamRecord>>>);
 
 impl Spares {
+    pub fn take(&self) -> BamRecord {
+        self.0.borrow_mut().pop().unwrap_or_default()
+    }
+
     /// Keeps `record`, unless there are plenty: not every reader takes them.
     pub fn give(&self, record: BamRecord) {
         let mut spares = self.0.borrow_mut();
@@ -1049,7 +1075,7 @@ impl Lent {
         let spares = spares.clone();
         std::iter::from_fn(move || {
             let lent = self.next_encoded()?.record;
-            let mut record = spares.0.borrow_mut().pop().unwrap_or_default();
+            let mut record = spares.take();
             std::mem::swap(&mut record, lent);
             Some(record)
         })

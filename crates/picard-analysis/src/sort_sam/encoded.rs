@@ -166,19 +166,39 @@ impl SortOrder {
 }
 
 /// Up to sixteen bytes of a name in as many half bytes, that order as the names do or are equal:
-/// 1 to 11 for a digit or a `:`, which is what tells names apart, 0 for the end of the name. What
-/// is past another byte is not told, but whether it is below those or above.
+/// 1 to 11 for a digit or a `:`, which is what tells names apart, 0 for a `/` or the end of the
+/// name. What is past another byte is not told, but whether it is below those or above.
 fn name_key(name: &[u8]) -> u64 {
-    let mut key = 0;
-    for at in 0..16 {
-        let left = 4 * (16 - at);
-        match name.get(at as usize) {
-            Some(&byte @ b'0'..=b':') => key |= u64::from(byte - b'0' + 1) << (left - 4),
-            Some(b';'..) => return key | u64::MAX >> (64 - left),
-            Some(_) | None => return key,
+    const EACH: u64 = u64::from_le_bytes([1; 8]);
+    const TOP: u64 = EACH << 7;
+    let mut bytes = [b'/'; 16];
+    let length = name.len().min(16);
+    bytes[..length].copy_from_slice(&name[..length]);
+    let halves = bytes.as_chunks::<8>().0.iter().map(|half| {
+        let half = u64::from_be_bytes(*half);
+        let below = !((half | TOP) - EACH * u64::from(b'/'));
+        let above = (half & !TOP) + EACH * u64::from(0x7F - b':');
+        if (half | below | above) & TOP != 0 {
+            return None;
         }
-    }
-    key
+        let codes = half - EACH * u64::from(b'/');
+        let codes = (codes | codes >> 4) & 0x00FF_00FF_00FF_00FF;
+        let codes = (codes | codes >> 8) & 0x0000_FFFF_0000_FFFF;
+        Some((codes | codes >> 16) & 0xFFFF_FFFF)
+    });
+    let whole = halves.reduce(|high, low| Some(high? << 32 | low?));
+    whole.flatten().unwrap_or_else(|| {
+        let mut key = 0;
+        for (at, &byte) in bytes.iter().enumerate() {
+            let left = 4 * (16 - at);
+            match byte {
+                b'/'..=b':' => key |= u64::from(byte - b'/') << (left - 4),
+                b';'.. => return key | u64::MAX >> (64 - left),
+                _ => return key,
+            }
+        }
+        key
+    })
 }
 
 /// Where one record of the batch in RAM starts, in which of its arenas, and its [`SortOrder::key`]
@@ -1193,6 +1213,14 @@ mod tests {
         names.sort();
         let keys: Vec<u64> = names.iter().map(|name| name_key(name)).collect();
         assert!(keys.is_sorted());
+        // By all of the sixteen, where those are all digits and such.
+        let plain = names
+            .iter()
+            .filter(|name| name.iter().all(|b| b"019:".contains(b)));
+        let plain: std::collections::BTreeSet<_> =
+            plain.map(|name| &name[..name.len().min(16)]).collect();
+        let told: std::collections::BTreeSet<_> = plain.iter().map(|name| name_key(name)).collect();
+        assert!(plain.len() > 20 && told.len() == plain.len());
         assert_eq!(name_key(b"1:9"), 0x2BA0_0000_0000_0000);
     }
 

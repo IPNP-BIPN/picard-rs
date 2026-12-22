@@ -602,16 +602,21 @@ impl Sorting {
     }
 
     pub fn add(&mut self, record: BamRecord) -> io::Result<()> {
+        self.add_giving_back(record).map(drop)
+    }
+
+    /// [`Self::add`], and `record` again where the collection holds it in another form.
+    pub fn add_giving_back(&mut self, record: BamRecord) -> io::Result<Option<BamRecord>> {
         match self {
             Sorting::Encoded(sorting, lengths) => {
                 let bin_zero = encoded::bin_zero(lengths, record.reference_index);
                 let added = sorting.add(&record, bin_zero);
-                added.map_err(|e| match e {
+                added.map(|()| Some(record)).map_err(|e| match e {
                     WriteError::Io(e) => e,
                     e => io::Error::other(format!("{e:?}")),
                 })
             }
-            Sorting::Decoded(sorting) => sorting.add(record),
+            Sorting::Decoded(sorting) => sorting.add(record).map(|()| None),
         }
     }
 
