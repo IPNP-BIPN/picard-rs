@@ -131,7 +131,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let selector = CircleSelector::new(fraction);
     let mut records = records.keeping_tags(&[]).lend_encoded(out.takes_encoded());
     let mut index = 0;
-    while let Some(read) = records.next_encoded() {
+    while let Some(mut read) = records.next_encoded() {
         index += 1;
         if index > limit {
             continue;
@@ -144,7 +144,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if remove_duplicate_information {
             read.record.flags &= !DUPLICATE_READ;
         }
-        out.write_as_read(&read)?;
+        out.write_as_read(&mut read)?;
     }
     // `cram_output::write`: a CRAM takes `CREATE_INDEX` from the command line, a BAM no index.
     out.finish_create_index()?;

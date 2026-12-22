@@ -16,7 +16,8 @@ use htsjdk_bam::record::BamRecord;
 use htsjdk_bam::sam_file::write_sam;
 use htsjdk_bam::tag::{Tag, TagValue};
 use htsjdk_metrics::file::MetricsFile;
-use picard_analysis::bam_stream::{Input, Records};
+use picard_analysis::bam_edit::TagEdit;
+use picard_analysis::bam_stream::{Input, Kept, Records};
 use picard_analysis::mark_duplicates::{
     base_quality_score, shared_read_group_id, Options, Record, ScoringStrategy, Span,
 };
@@ -288,8 +289,7 @@ fn main() {
     // shortcut: several libraries hold the file in memory, as before; window them by library if
     // such files grow large.
     let window_reach = (sorted && libraries.len() == 1).then_some(reach);
-    let mut window: UmiWindow<BamRecord> =
-        UmiWindow::new(&contigs, &options, &libraries, window_reach);
+    let mut window: UmiWindow<Kept> = UmiWindow::new(&contigs, &options, &libraries, window_reach);
     // Opened before the first record, as `makeWriter` is, so a throw leaves it empty.
     let mut out =
         Output::create(&output, &header, true).unwrap_or_else(|e| fail(&format!("{e:?}")));
@@ -297,49 +297,62 @@ fn main() {
     // tie in position on the strand, the name and the FLAGS the marking just set. A sorted file
     // only reorders within one position; an unsorted one is sorted whole. Records the comparator
     // calls equal keep the order the sets wrote them in, as its `SortingCollection` keeps it.
-    let mut tied: Vec<(BamRecord, (Bucket, u64))> = Vec::new();
-    let flush = |tied: &mut Vec<(BamRecord, (Bucket, u64))>, out: &mut Output| {
-        tied.sort_by(|a, b| htsjdk_bam::coordinate::compare(&a.0, &b.0).then(a.1.cmp(&b.1)));
-        for (written, _) in tied.drain(..) {
-            out.write(&written).unwrap_or_else(|e| fail(&e.to_string()));
+    type Tied = (Kept, Vec<TagEdit>, (Bucket, u64));
+    let mut tied: Vec<Tied> = Vec::new();
+    let flush = |tied: &mut Vec<Tied>, out: &mut Output| {
+        tied.sort_by(|a, b| {
+            htsjdk_bam::coordinate::compare(&a.0.record, &b.0.record).then(a.2.cmp(&b.2))
+        });
+        for (mut written, edits, _) in tied.drain(..) {
+            out.write_edited(&mut written.as_read(), &edits)
+                .unwrap_or_else(|e| fail(&e.to_string()));
         }
     };
-    let mut emit = |mut written: BamRecord, answer: Answer, out: &mut Output| {
+    let mut emit = |mut written: Kept, answer: Answer, out: &mut Output| {
         if base.remove_duplicates && answer.duplicate {
             return;
         }
-        written.flags &= !DUPLICATE_READ;
+        let mut edits = Vec::new();
+        written.record.flags &= !DUPLICATE_READ;
         if answer.duplicate {
-            written.flags |= DUPLICATE_READ;
+            written.record.flags |= DUPLICATE_READ;
         }
         if answer.umi_removed {
-            written.tags.remove(tag_of(&umi_tag));
+            edits.push((tag_of(&umi_tag), None));
         }
         if let (Some(tag), Some(identifier)) =
             (molecular_identifier_tag, answer.molecular_identifier)
         {
-            written.tags.insert(tag, TagValue::Str(identifier));
+            edits.push((tag, Some(TagValue::Str(identifier))));
         }
         // `record.setAttribute(PG, chainedPgIds.get(...))`, inherited from
         // SimpleMarkDuplicatesWithMateCigar: whenever PROGRAM_RECORD_ID is set, `ADD_PG_TAG_TO_READS`
         // unread. Nothing fills `pgIdsSeen` in this one-pass tool, so the chain is empty, no `@PG` is
         // added, and every record's `PG` is removed.
         if program_group.record_id.is_some() {
-            written.tags.remove(Tag::new(b"PG"));
+            edits.push((Tag::new(b"PG"), None));
         }
         if sorted
             && tied.last().is_some_and(|last| {
-                htsjdk_bam::coordinate::file_order_compare(&last.0, &written)
+                htsjdk_bam::coordinate::file_order_compare(&last.0.record, &written.record)
                     != std::cmp::Ordering::Equal
             })
         {
             flush(&mut tied, out);
         }
-        tied.push((written, answer.written));
+        tied.push((written, edits, answer.written));
     };
     let marked = (|| -> Result<(), String> {
-        for record in open(Some(streamed), None).1 {
-            let (marked, umi) = to_record(&record);
+        // What `to_record` reads.
+        let umi: &[u8; 2] = Box::leak(Box::new(umi_tag_name));
+        let keep = Box::leak(Box::new([b"RG", b"MC", b"DT", umi]));
+        let mut records = open(Some(streamed), Some(keep))
+            .1
+            .lend_encoded(out.takes_encoded());
+        while let Some(mut read) = records.next_encoded() {
+            let (marked, umi) = to_record(read.record);
+            let mut record = Kept::default();
+            read.keep(&mut record);
             window.push(marked, umi, record)?;
             while let Some((written, answer)) = window.pop() {
                 emit(written, answer, &mut out);

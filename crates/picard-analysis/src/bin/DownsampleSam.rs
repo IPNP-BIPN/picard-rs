@@ -95,17 +95,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map(|_| QualityYieldMetricsCollector::new(Options::default()));
     let mut index = 0;
     let mut records = records.keeping_tags(&[]).lend_encoded(out.takes_encoded());
-    while let Some(read) = records.next_encoded() {
-        let record = &*read.record;
+    while let Some(mut read) = records.next_encoded() {
         let kept = match &keep {
             Some(keep) => keep[index],
-            None => keeps(&record.read_name),
+            None => keeps(&read.record.read_name),
         };
         index += 1;
         if kept {
-            out.write_as_read(&read)?;
+            out.write_as_read(&mut read)?;
             if let Some(collector) = &mut collector {
-                collector.accept(record);
+                collector.accept(read.record);
             }
         }
     }

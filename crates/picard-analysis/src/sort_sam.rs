@@ -37,6 +37,9 @@ use htsjdk_bam::text_parse::ParseError;
 use htsjdk_bam::writer::WriteError;
 use htsjdk_bam::{coordinate, query_name};
 
+use crate::bam_edit::TagEdit;
+use crate::bam_stream::AsRead;
+
 /// The `SORT_ORDER` values this port handles.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SortOrder {
@@ -610,6 +613,32 @@ impl Sorting {
             }
             Sorting::Decoded(sorting) => sorting.add(record),
         }
+    }
+
+    /// [`crate::stream_output::Output::takes_encoded`], of the output these are for.
+    pub fn takes_encoded(&self) -> bool {
+        match self {
+            Sorting::Encoded(_, lengths) => {
+                !lengths.iter().copied().any(encoded::too_long_for_a_bin)
+            }
+            Sorting::Decoded(_) => false,
+        }
+    }
+
+    /// [`Self::add`] of the record [`crate::stream_output::Output::write_edited`] writes. `HI` is
+    /// one of the tags to keep for it: the order by name reads it.
+    pub fn add_edited(&mut self, read: &mut AsRead, edits: &[TagEdit]) -> io::Result<()> {
+        if let (Some(bytes), true) = (read.bytes, self.takes_encoded()) {
+            let Sorting::Encoded(sorting, _) = self else {
+                unreachable!("it takes encoded records");
+            };
+            if sorting.add_edited(bytes, read.record, edits)? {
+                return Ok(());
+            }
+        }
+        let mut whole = read.take_whole();
+        crate::bam_edit::edit(&mut whole, edits);
+        self.add(whole)
     }
 
     pub fn into_sorted(self) -> io::Result<SortedRecords> {

@@ -104,13 +104,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let mut written = 1;
         let to_bam = out.takes_encoded();
         let mut records = records.keeping_tags(&[]).lend_encoded(to_bam);
-        while let Some(read) = records.next_encoded() {
+        while let Some(mut read) = records.next_encoded() {
             if shards.starts_new(read.record) {
                 out.finish(false, create_index)?;
                 out = Output::create(&shard_path(written), &header, false)?;
                 written += 1;
             }
-            out.write_as_read(&read)?;
+            out.write_as_read(&mut read)?;
         }
         out.finish(false, create_index)?;
         dir.keep();

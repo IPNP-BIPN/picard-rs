@@ -79,7 +79,7 @@ impl Editor {
         }
 
         let count = |at: usize| usize::from(u16::from_le_bytes([bytes[at], bytes[at + 1]]));
-        let read_len = record.read_bases.len();
+        let read_len = u32::from_le_bytes(bytes[20..24].try_into().ok()?) as usize;
         let tags = FIXED + usize::from(bytes[12]) + 4 * count(16) + read_len.div_ceil(2) + read_len;
         out.extend_from_slice(&bytes[FIXED..tags]);
         self.find_tags(bytes, tags)?;

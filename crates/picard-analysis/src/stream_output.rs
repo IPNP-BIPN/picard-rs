@@ -267,7 +267,7 @@ impl Output {
     }
 
     /// [`Self::write`] of a record as it was read, but for its fixed fields.
-    pub fn write_as_read(&mut self, read: &AsRead) -> Result<(), Box<dyn std::error::Error>> {
+    pub fn write_as_read(&mut self, read: &mut AsRead) -> Result<(), Box<dyn std::error::Error>> {
         self.write_edited(read, &[])
     }
 
@@ -275,21 +275,23 @@ impl Output {
     /// tags in turn.
     pub fn write_edited(
         &mut self,
-        read: &AsRead,
+        read: &mut AsRead,
         edits: &[TagEdit],
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let record = &*read.record;
-        let mut whole;
-        if let (Some(bytes), true) = (read.bytes, self.takes_encoded) {
+        let Some(bytes) = read.bytes else {
+            bam_edit::edit(read.record, edits);
+            return self.write(read.record);
+        };
+        if self.takes_encoded {
             let mut edited = std::mem::take(&mut self.edited);
             edited.clear();
-            let written = self.editor.write(bytes, record, edits, &mut edited);
+            let written = self.editor.write(bytes, read.record, edits, &mut edited);
             if written {
-                self.check_order(record)?;
+                self.check_order(read.record)?;
                 let Some(Sink::Bam(writer)) = &mut self.sink else {
                     unreachable!("it takes encoded records");
                 };
-                let encoded = writer.write_edited(&edited, record);
+                let encoded = writer.write_edited(&edited, read.record);
                 self.edited = edited;
                 if let Err(e) = encoded {
                     self.abandon();
@@ -298,23 +300,8 @@ impl Output {
                 return Ok(());
             }
             self.edited = edited;
-            whole = BamRecord::decode(bytes)
-                .ok()
-                .flatten()
-                .expect("it was read from them")
-                .0;
-            whole.reference_index = record.reference_index;
-            whole.alignment_start = record.alignment_start;
-            whole.mapping_quality = record.mapping_quality;
-            whole.flags = record.flags;
-            whole.mate_reference_index = record.mate_reference_index;
-            whole.mate_alignment_start = record.mate_alignment_start;
-            whole.inferred_insert_size = record.inferred_insert_size;
-        } else if edits.is_empty() {
-            return self.write(record);
-        } else {
-            whole = record.clone();
         }
+        let mut whole = read.take_whole();
         bam_edit::edit(&mut whole, edits);
         self.write(&whole)
     }

@@ -63,15 +63,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // are re-encoded, as the text always was.
         let to_bam = outputs.iter().all(Output::takes_encoded);
         let mut records = records.keeping_tags(&[b"RG"]).lend_encoded(to_bam);
-        while let Some(read) = records.next_encoded() {
+        while let Some(mut read) = records.next_encoded() {
             match libraries.route(read.record) {
-                Some(index) => outputs[index].write_as_read(&read)?,
+                Some(index) => outputs[index].write_as_read(&mut read)?,
                 None => {
                     if unknown.is_none() {
                         let path = path_of("unknown");
                         unknown = Some(Output::create(&path, &libraries.unknown, false)?);
                     }
-                    unknown.as_mut().expect("opened").write_as_read(&read)?
+                    unknown.as_mut().expect("opened").write_as_read(&mut read)?
                 }
             }
         }

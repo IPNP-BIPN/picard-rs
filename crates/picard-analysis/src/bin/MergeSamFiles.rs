@@ -301,14 +301,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let streams = merging.collect::<Result<Vec<_>, _>>()?;
                 let mut merge = PriorityMerge::new(streams, compare);
                 while let Some(input) = merge.next_input() {
-                    out.write_edited(&input.records.current(), &input.edits)?;
+                    out.write_edited(&mut input.records.current(), &input.edits)?;
                 }
             }
             None => {
                 for input in merging {
                     let mut input = input?;
                     while input.advance() {
-                        out.write_edited(&input.records.current(), &input.edits)?;
+                        out.write_edited(&mut input.records.current(), &input.edits)?;
                     }
                 }
             }

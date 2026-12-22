@@ -163,6 +163,16 @@ pub fn reorder_record(rec: &mut BamRecord, new_index: &[i32]) {
     rec.mate_reference_index = new_mate;
 }
 
+/// Whether the record and its mate stay where they are, but for the index of their references.
+pub fn stays(rec: &BamRecord, new_index: &[i32]) -> bool {
+    [rec.reference_index, rec.mate_reference_index]
+        .into_iter()
+        .all(|old| {
+            old == NO_ALIGNMENT_REFERENCE_INDEX
+                || new_order_index(old, new_index) != NO_ALIGNMENT_REFERENCE_INDEX
+        })
+}
+
 /// The order the `presorted=false` writer would sort in for the output header's sort order, or
 /// `None` for `unsorted` (write in input order). Errors on an order this port does not write.
 fn writer_sort(header: &SamHeader) -> Result<Option<SortOrder>, ReorderError> {

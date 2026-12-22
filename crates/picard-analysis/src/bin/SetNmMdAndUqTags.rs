@@ -15,7 +15,7 @@
 
 use picard_analysis::args::arg;
 use picard_analysis::fasta_records::{span, Reference};
-use picard_analysis::set_nm_md_and_uq_tags::{fix_record, Options};
+use picard_analysis::set_nm_md_and_uq_tags::{fixed_tags, Options};
 use picard_analysis::stream_output::Output;
 
 // `pub` because `SetNmAndUqTags`, Picard's older name for the same tool, includes this file.
@@ -62,18 +62,21 @@ pub fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // A BAM whatever the name, as the whole-file writer wrote it, and no file when a record fails.
     let mut out = Output::create(&output, &header, false)?;
-    for mut record in records {
+    let mut records = records.keeping_tags(&[]).lend_encoded(out.takes_encoded());
+    while let Some(mut read) = records.next_encoded() {
+        let record = &*read.record;
+        let mut tags = Vec::new();
         if record.reference_index >= 0 {
             let index = record.reference_index as usize;
             let reference_bases = named[index]
-                .map(|contig| contigs.around(contig, span(&record), 0))
+                .map(|contig| contigs.around(contig, span(record), 0))
                 .ok_or_else(|| {
                     let name = &header.sequences[index].name;
                     format!("no reference bases for contig {name}")
                 })?;
-            fix_record(&mut record, reference_bases, options);
+            tags = fixed_tags(record, reference_bases, options);
         }
-        out.write(&record)?;
+        out.write_edited(&mut read, &tags)?;
     }
     // `cram_output::write`: a CRAM takes `CREATE_INDEX` from the command line, a BAM no index.
     out.finish_create_index()?;

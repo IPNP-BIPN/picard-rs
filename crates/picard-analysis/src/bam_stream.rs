@@ -831,6 +831,72 @@ pub struct AsRead<'a> {
     pub(crate) bytes: Option<&'a [u8]>,
 }
 
+impl AsRead<'_> {
+    /// The record with all its tags and with the fixed fields it has now, for a tool that changes
+    /// more of it.
+    pub fn take_whole(&mut self) -> BamRecord {
+        match self.bytes {
+            Some(bytes) => whole_of(bytes, self.record),
+            None => std::mem::take(self.record),
+        }
+    }
+
+    /// Moves the record to `kept`, whose own the next one is read over. One with its bytes goes
+    /// without its bases and qualities, which those hold.
+    pub fn keep(&mut self, kept: &mut Kept) {
+        std::mem::swap(self.record, &mut kept.record);
+        kept.bytes.clear();
+        if let Some(bytes) = self.bytes {
+            kept.bytes.extend_from_slice(bytes);
+            let (record, kept) = (&mut *self.record, &mut kept.record);
+            record.read_bases = std::mem::take(&mut kept.read_bases);
+            record.base_qualities = std::mem::take(&mut kept.base_qualities);
+        }
+    }
+}
+
+/// A record lent, held past the next one.
+#[derive(Default)]
+pub struct Kept {
+    /// As [`AsRead::record`], but for what [`AsRead::keep`] leaves out.
+    pub record: BamRecord,
+    /// Empty where it was lent without them.
+    bytes: Vec<u8>,
+}
+
+impl Kept {
+    pub fn as_read(&mut self) -> AsRead<'_> {
+        AsRead {
+            record: &mut self.record,
+            bytes: (!self.bytes.is_empty()).then_some(&self.bytes),
+        }
+    }
+
+    /// [`AsRead::take_whole`], of a copy.
+    pub fn whole(&self) -> BamRecord {
+        match &self.bytes[..] {
+            [] => self.record.clone(),
+            bytes => whole_of(bytes, &self.record),
+        }
+    }
+}
+
+/// The record `bytes` hold, with the fixed fields of `record`, which was read from them.
+fn whole_of(bytes: &[u8], record: &BamRecord) -> BamRecord {
+    let decoded = BamRecord::decode(bytes).ok().flatten();
+    let (whole, _) = decoded.expect("a record was read from them");
+    BamRecord {
+        reference_index: record.reference_index,
+        alignment_start: record.alignment_start,
+        mapping_quality: record.mapping_quality,
+        flags: record.flags,
+        mate_reference_index: record.mate_reference_index,
+        mate_alignment_start: record.mate_alignment_start,
+        inferred_insert_size: record.inferred_insert_size,
+        ..whole
+    }
+}
+
 /// [`Records::lend`].
 pub struct Lent {
     records: Records,

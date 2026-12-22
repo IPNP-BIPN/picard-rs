@@ -469,7 +469,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let mut records = records.lend_encoded(writer.takes_encoded());
     let mut edits: Vec<TagEdit> = Vec::new();
-    while let Some(read) = records.next_encoded() {
+    while let Some(mut read) = records.next_encoded() {
         let record = &mut *read.record;
         summarize(record, false, &mut marked);
         let (duplicate, optical, duplicate_set) = flags.next(
@@ -566,7 +566,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             };
             edits.push((pg, id.map(TagValue::Str)));
         }
-        writer.write_edited(&read, &edits)?;
+        writer.write_edited(&mut read, &edits)?;
     }
     writer.finish_create_index()?;
 

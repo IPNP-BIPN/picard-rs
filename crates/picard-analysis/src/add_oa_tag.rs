@@ -35,6 +35,12 @@ fn nm_string(rec: &BamRecord) -> String {
 
 /// `AddOATag.setOATag`. `seq_names` maps a reference index to its `@SQ` name.
 fn set_oa_tag(rec: &mut BamRecord, seq_names: &[String]) {
+    let (tag, value) = oa_tag(rec, seq_names);
+    rec.tags.insert(tag, value);
+}
+
+/// The `OA` a record is given.
+pub fn oa_tag(rec: &BamRecord, seq_names: &[String]) -> (Tag, TagValue) {
     let strand = if rec.flags & READ_NEGATIVE_STRAND != 0 {
         '-'
     } else {
@@ -62,7 +68,7 @@ fn set_oa_tag(rec: &mut BamRecord, seq_names: &[String]) {
     };
 
     let combined = str_tag(rec, b"OA") + &oa_value;
-    rec.tags.insert(Tag::new(b"OA"), TagValue::Str(combined));
+    (Tag::new(b"OA"), TagValue::Str(combined))
 }
 
 /// `AddOATag.doWork`'s per-record loop over already-parsed records, tagging every record in place.
@@ -88,19 +94,27 @@ pub fn add_oa_records_overlapping(
 ) {
     let seq_names: Vec<String> = header.sequences.iter().map(|s| s.name.clone()).collect();
     records.par_iter_mut().for_each(|rec| {
-        if rec.flags & READ_UNMAPPED != 0 || rec.reference_index < 0 {
-            return;
-        }
-        let contig = &seq_names[rec.reference_index as usize];
-        let start = rec.alignment_start;
-        let end = start + rec.cigar.reference_length() as i32 - 1;
-        if intervals
-            .iter()
-            .any(|i| i.contig == *contig && i.start <= end && i.end >= start)
-        {
+        if overlaps(rec, &seq_names, intervals) {
             set_oa_tag(rec, &seq_names);
         }
     });
+}
+
+/// Whether a record is one `INTERVAL_LIST` has the tag set on.
+pub fn overlaps(
+    rec: &BamRecord,
+    seq_names: &[String],
+    intervals: &[htsjdk_bam::interval::Interval],
+) -> bool {
+    if rec.flags & READ_UNMAPPED != 0 || rec.reference_index < 0 {
+        return false;
+    }
+    let contig = &seq_names[rec.reference_index as usize];
+    let start = rec.alignment_start;
+    let end = start + rec.cigar.reference_length() as i32 - 1;
+    intervals
+        .iter()
+        .any(|i| i.contig == *contig && i.start <= end && i.end >= start)
 }
 
 /// `AddOATag.doWork` for SAM I/O, default path: tag every record and rewrite.

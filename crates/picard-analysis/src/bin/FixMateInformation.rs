@@ -78,7 +78,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let mut grouped: Box<dyn Iterator<Item = std::io::Result<BamRecord>>> =
         if needs_grouping(&header, &options) {
-            Box::new(sort(sort_sam::SortOrder::Queryname, &mut records.map(Ok))?)
+            let order = sort_sam::SortOrder::Queryname;
+            let mut sorting = Sorting::new(order, &output, &sequences, sorting_args(&args)?);
+            let mut records = records
+                .keeping_tags(&[b"HI"])
+                .lend_encoded(sorting.takes_encoded());
+            while let Some(mut read) = records.next_encoded() {
+                sorting.add_edited(&mut read, &[])?;
+            }
+            Box::new(sorting.into_sorted()?)
         } else {
             Box::new(records.map(Ok))
         };

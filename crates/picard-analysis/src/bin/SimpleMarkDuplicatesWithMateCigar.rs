@@ -267,11 +267,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Opened before the first record, as `makeWriter` is, so a throw leaves it empty.
     let mut out = Output::create(&output, &out_header, true)?;
     let mut tally = Tally::simple();
-    for (index, mut written) in open(Some(streamed))?.1.enumerate() {
+    // `record.setAttribute(PG, chainedPgIds.get(...))` whenever PROGRAM_RECORD_ID is set, and
+    // `ADD_PG_TAG_TO_READS` is not read. Nothing here fills `pgIdsSeen` (that is
+    // `MarkDuplicates.buildSortedReadEndLists`, which this one-pass tool never calls), so the chain
+    // is empty, no `@PG` is added, and the lookup is `null` for every record: its `PG` is removed.
+    let no_program = (program_group.record_id.is_some()).then_some((Tag::new(b"PG"), None));
+    let records = open(Some(streamed))?.1.keeping_tags(&[b"RG"]);
+    let mut records = records.lend_encoded(out.takes_encoded());
+    let mut index = 0;
+    while let Some(mut read) = records.next_encoded() {
+        let written = &mut *read.record;
         let duplicate = duplicates[index / 64] >> (index % 64) & 1 != 0;
+        index += 1;
         let counted = Record {
             flags: written.flags,
-            library: library_of(&written).0,
+            library: library_of(written).0,
             ..Record::default()
         };
         // A `DT` the input carried stays as it is.
@@ -283,14 +293,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if duplicate {
             written.flags |= DUPLICATE_READ;
         }
-        // `record.setAttribute(PG, chainedPgIds.get(...))` whenever PROGRAM_RECORD_ID is set, and
-        // `ADD_PG_TAG_TO_READS` is not read. Nothing here fills `pgIdsSeen` (that is
-        // `MarkDuplicates.buildSortedReadEndLists`, which this one-pass tool never calls), so the chain
-        // is empty, no `@PG` is added, and the lookup is `null` for every record: its `PG` is removed.
-        if program_group.record_id.is_some() {
-            written.tags.remove(Tag::new(b"PG"));
-        }
-        out.write(&written)?;
+        out.write_edited(&mut read, no_program.as_slice())?;
     }
     out.finish_create_index()?;
 

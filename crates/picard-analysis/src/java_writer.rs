@@ -250,6 +250,21 @@ pub fn first_out_of_order(
     records: &[BamRecord],
     filename: &str,
 ) -> Option<(usize, String)> {
+    // `windows(2)` walks every pair of neighbours, and `+ 1` turns the index of the first pair out
+    // of order into that of the pair's second record, the one `isSorted` rejects.
+    records.windows(2).enumerate().find_map(|(index, pair)| {
+        let thrown = out_of_order(header, &pair[0], &pair[1], filename)?;
+        Some((index + 1, thrown))
+    })
+}
+
+/// [`first_out_of_order`] for a record and the one before it.
+pub fn out_of_order(
+    header: &SamHeader,
+    before: &BamRecord,
+    record: &BamRecord,
+    filename: &str,
+) -> Option<String> {
     let order = header.attributes.get("SO").unwrap_or("unsorted");
     // `match` picks the comparison for the order, or leaves with `None` (nothing to check).
     let compare: fn(&BamRecord, &BamRecord) -> Ordering = match order {
@@ -257,27 +272,20 @@ pub fn first_out_of_order(
         "queryname" => |a, b| query_name::compare_read_names(&a.read_name, &b.read_name),
         _ => return None,
     };
-    // `windows(2)` walks every pair of neighbours, `position` gives the index of the first pair
-    // out of order (or `None`, which `?` returns: every record was in order), and `+ 1` turns it
-    // into the index of the pair's second record, the one `isSorted` rejects.
-    let index = records
-        .windows(2)
-        .position(|pair| compare(&pair[0], &pair[1]) == Ordering::Greater)?
-        + 1;
+    if compare(before, record) != Ordering::Greater {
+        return None;
+    }
     // Both keys are the OFFENDING record: `isSorted` sets `prev = rec` before it returns false.
     // The golden shows it: `tests/data/inputshapes.txt.gz`, row `thrown clean_unsorted`, ends
     // `Offending records are at [chr1:20] and [chr1:20]`.
-    let key = sort_key(header, &records[index], order);
+    let key = sort_key(header, record, order);
     // A `\` at the end of a line inside a string literal drops the newline and the next line's
     // leading spaces, so the message is the one line `assertPresorted` builds
     // (`SAMFileWriterImpl.java:209-213`).
-    Some((
-        index,
-        format!(
-            "java.lang.IllegalArgumentException: Alignments added out of order in \
-             SAMFileWriterImpl.addAlignment for {filename}. Sort order is {order}. Offending \
-             records are at [{key}] and [{key}]"
-        ),
+    Some(format!(
+        "java.lang.IllegalArgumentException: Alignments added out of order in \
+         SAMFileWriterImpl.addAlignment for {filename}. Sort order is {order}. Offending \
+         records are at [{key}] and [{key}]"
     ))
 }
 

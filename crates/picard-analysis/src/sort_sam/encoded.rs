@@ -27,6 +27,7 @@ use htsjdk_bgzf::{BgzfWriter, DEFAULT_UNCOMPRESSED_BLOCK_SIZE};
 use rayon::prelude::*;
 
 use super::{carry, SortOrder};
+use crate::bam_edit::{Editor, TagEdit};
 
 const READ_PAIRED: u16 = 0x1;
 const READ_UNMAPPED: u16 = 0x4;
@@ -187,6 +188,21 @@ fn push_encoded(
     bin_zero: bool,
     arena: &mut Vec<u8>,
 ) -> Result<u32, EncodeError> {
+    let offset = push_before(record, arena);
+    let encoded = if bin_zero {
+        record.encode_with_bin_into(0, arena)
+    } else {
+        record.encode_into(arena)
+    };
+    if let Err(error) = encoded {
+        arena.truncate(offset as usize);
+        return Err(error);
+    }
+    Ok(offset)
+}
+
+/// Appends a record's [`BEFORE`] to `arena`, and returns where.
+fn push_before(record: &BamRecord, arena: &mut Vec<u8>) -> u32 {
     let offset = arena.len();
     let hit = match record.tags.find(Tag::new(b"HI")).as_deref() {
         Some(TagValue::Int(v)) => Some(*v),
@@ -195,16 +211,7 @@ fn push_encoded(
     arena.push(u8::from(hit.is_some()));
     arena.extend_from_slice(&hit.unwrap_or(0).to_le_bytes());
     arena.extend_from_slice(&record.alignment_end().to_le_bytes());
-    let encoded = if bin_zero {
-        record.encode_with_bin_into(0, arena)
-    } else {
-        record.encode_into(arena)
-    };
-    if let Err(error) = encoded {
-        arena.truncate(offset);
-        return Err(error);
-    }
-    Ok(u32::try_from(offset).expect("a batch is spilled long before"))
+    u32::try_from(offset).expect("a batch is spilled long before")
 }
 
 /// The record [`push_encoded`] put at `offset`.
@@ -275,6 +282,7 @@ pub struct SortingCollection {
     runs: Vec<(u32, Written)>,
     /// The last batch spilled, still being written on its own thread while the next one fills.
     writing: Option<std::thread::JoinHandle<io::Result<Written>>>,
+    editor: Editor,
 }
 
 /// A run on disk, and what all its names begin with.
@@ -286,6 +294,7 @@ impl SortingCollection {
             order,
             max_records_in_ram: max_records_in_ram.max(1),
             tmp_dir,
+            editor: Editor::default(),
             arenas: Vec::new(),
             entries: Vec::new(),
             held: 0,
@@ -298,23 +307,52 @@ impl SortingCollection {
     /// as `BamWriter::write` encodes it, with a bin of 0 where `bin_zero` says its reference is
     /// too long for one.
     pub fn add(&mut self, record: &BamRecord, bin_zero: bool) -> Result<(), WriteError> {
+        let arena = self.room().map_err(WriteError::Io)?;
+        let offset = push_encoded(record, bin_zero, arena).map_err(WriteError::Encode)?;
+        self.enter(offset);
+        Ok(())
+    }
+
+    /// [`Self::add`] of the record [`Editor::write`] writes, or `false` where it writes none.
+    pub fn add_edited(
+        &mut self,
+        bytes: &[u8],
+        record: &BamRecord,
+        edits: &[TagEdit],
+    ) -> io::Result<bool> {
+        let mut editor = std::mem::take(&mut self.editor);
+        let arena = self.room()?;
+        let offset = push_before(record, arena);
+        let written = editor.write(bytes, record, edits, arena);
+        if written {
+            self.enter(offset);
+        } else {
+            arena.truncate(offset as usize);
+        }
+        self.editor = editor;
+        Ok(written)
+    }
+
+    /// The arena the next record goes in, after a spill if the batch is full.
+    fn room(&mut self) -> io::Result<&mut Vec<u8>> {
         if self.full() {
-            self.spill().map_err(WriteError::Io)?;
+            self.spill()?;
         }
         if self.arenas.is_empty() {
             self.arenas.push(Vec::new());
         }
-        let last = self.arenas.len() - 1;
-        let arena = &mut self.arenas[last];
-        let before = arena.len();
-        let offset = push_encoded(record, bin_zero, arena).map_err(WriteError::Encode)?;
-        self.held += arena.len() - before;
+        Ok(self.arenas.last_mut().expect("one was pushed"))
+    }
+
+    /// Enters the record put at `offset` of the last arena.
+    fn enter(&mut self, offset: u32) {
+        let arena = self.arenas.len() - 1;
+        self.held += self.arenas[arena].len() - offset as usize;
         self.entries.push(Entry {
             key: 0,
-            arena: last as u32,
+            arena: arena as u32,
             offset,
         });
-        Ok(())
     }
 
     fn full(&self) -> bool {
