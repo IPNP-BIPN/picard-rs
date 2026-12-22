@@ -60,15 +60,38 @@ pub fn assert_directory_is_writable(dir: &str) {
     std::process::exit(1);
 }
 
-/// `Files.isWritable`: whether this process may write `path`, which `access(2)` answers for the
-/// user it runs as, where the mode bits alone do not (a root-owned 755 directory reads as writable).
+/// `IOUtil.assertDirectoryIsReadable`, which names the directory by its absolute path.
+pub fn assert_directory_is_readable(dir: &str) {
+    let path = std::path::Path::new(dir);
+    let message = if !path.exists() {
+        "Directory does not exist"
+    } else if !path.is_dir() {
+        "Cannot read from directory because it is not a directory"
+    } else if !accessible(path, libc::R_OK) {
+        "Directory exists but is not readable"
+    } else {
+        return;
+    };
+    crate::metrics_cli::thrown(&format!(
+        "htsjdk.samtools.SAMException: {message}: {}",
+        crate::fingerprint::reference_path(dir)
+    ));
+}
+
+/// `Files.isWritable`.
 fn writable(path: &std::path::Path) -> bool {
+    accessible(path, libc::W_OK)
+}
+
+/// Whether this process may read or write `path`, which `access(2)` answers for the user it runs
+/// as, where the mode bits alone do not (a root-owned 755 directory reads as writable).
+fn accessible(path: &std::path::Path, mode: libc::c_int) -> bool {
     use std::os::unix::ffi::OsStrExt;
     let Ok(c) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
         return false;
     };
     // SAFETY: `c` is a valid NUL-terminated path for the duration of the call.
-    unsafe { libc::access(c.as_ptr(), libc::W_OK) == 0 }
+    unsafe { libc::access(c.as_ptr(), mode) == 0 }
 }
 
 /// An output directory the tool creates, removed again with everything in it if the run fails
