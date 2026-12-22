@@ -127,8 +127,10 @@ fn main() {
     }
 
     // makeItSo.
+    // A run that is not split by read group has no use for a read's own.
+    let split = levels.iter().any(|level| *level != Level::AllReads);
     let (header, records) = open_input(&input)
-        .keeping_tags(&[b"MC", b"RG"])
+        .keeping_tags(if split { &[b"MC", b"RG"] } else { &[b"MC"] })
         .into_parts();
     picard_analysis::metrics_cli::check_reference_dictionary(&input, &header, reference.as_deref());
     let mut walker = reference.as_ref().map(|_| ReferenceWalker::default());

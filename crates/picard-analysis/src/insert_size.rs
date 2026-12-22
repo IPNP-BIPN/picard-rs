@@ -7,6 +7,7 @@
 //! measurement in `docs/decisions/0001`. It is ported at full price so `CollectRnaSeqMetrics`
 //! and `CollectAlignmentSummaryMetrics` can be measured against it.
 
+use crate::alignment_summary::Tally;
 use htsjdk_bam::record::BamRecord;
 use htsjdk_metrics::file::{Histogram as OutHistogram, MetricBean, Value};
 use htsjdk_metrics::histogram::Histogram;
@@ -103,14 +104,32 @@ pub fn forward_mate_five_prime(rec: &BamRecord) -> i64 {
 
 /// `SAMUtils.getMateCigar`: reads the "MC" tag's reference length, or `None` when absent.
 pub fn mate_cigar_reference_length(rec: &BamRecord) -> Option<i32> {
-    use htsjdk_bam::tag::{Tag, TagValue};
-    let tag = Tag::new(b"MC");
-    match rec.tags.find(tag).as_deref() {
-        Some(TagValue::Str(s)) => htsjdk_bam::text_parse::parse_cigar(s)
-            .ok()
-            .map(|c| c.reference_length() as i32),
-        _ => None,
+    let tag = htsjdk_bam::tag::Tag::new(b"MC");
+    rec.tags.with_str(tag, |text| reference_length(text?))
+}
+
+/// The reference length of the CIGAR `text` spells: without the list `parse_cigar` makes for lengths
+/// and operators that follow one another, and as it answers for anything else.
+fn reference_length(text: &str) -> Option<i32> {
+    let (mut total, mut length) = (0u32, 0u32);
+    for byte in text.bytes() {
+        match byte {
+            b'0'..=b'9' if length < 10_000_000 => length = 10 * length + u32::from(byte - b'0'),
+            b'M' | b'D' | b'N' | b'=' | b'X' if length > 0 && total < 1 << 30 => {
+                total += std::mem::take(&mut length);
+            }
+            b'I' | b'S' | b'H' | b'P' if length > 0 => length = 0,
+            _ => {
+                length = 1;
+                break;
+            }
+        }
     }
+    if length > 0 || text.is_empty() {
+        let cigar = htsjdk_bam::text_parse::parse_cigar(text).ok()?;
+        return Some(cigar.reference_length() as i32);
+    }
+    Some(total as i32)
 }
 
 /// `InsertSizeMetrics`, with the column order HotSpot's `Class.getFields()` produces.
@@ -246,6 +265,8 @@ impl Default for Options {
 pub struct InsertSizeMetricsCollector {
     options: Options,
     histograms: [Histogram; 3],
+    /// What `histograms` have yet to be given.
+    tallies: [Tally; 3],
     sample: Option<String>,
     library: Option<String>,
     read_group: Option<String>,
@@ -280,6 +301,7 @@ impl InsertSizeMetricsCollector {
                 mk(PairOrientation::Rf),
                 mk(PairOrientation::Tandem),
             ],
+            tallies: Default::default(),
             sample,
             library,
             read_group,
@@ -304,9 +326,9 @@ impl InsertSizeMetricsCollector {
         {
             return;
         }
-        let insert_size = rec.inferred_insert_size.unsigned_abs() as f64;
-        let orientation = pair_orientation(rec);
-        self.histograms[orientation as usize].increment(insert_size);
+        let insert_size = i64::from(rec.inferred_insert_size.unsigned_abs());
+        let orientation = pair_orientation(rec) as usize;
+        self.tallies[orientation].increment(&mut self.histograms[orientation], insert_size);
     }
 
     /// `PerUnitInsertSizeMetricsCollector.addMetricsToFile`.
@@ -314,6 +336,9 @@ impl InsertSizeMetricsCollector {
     /// Returns one metric and one histogram per orientation that clears `MINIMUM_PCT`, in
     /// `EnumMap` order.
     pub fn finish(mut self) -> Vec<(InsertSizeMetrics, OutHistogram)> {
+        for (histogram, tally) in self.histograms.iter_mut().zip(&mut self.tallies) {
+            tally.add_to(histogram);
+        }
         let total_inserts: f64 = self.histograms.iter().map(|h| h.count()).sum();
         if total_inserts == 0.0 {
             return Vec::new();
@@ -500,21 +525,12 @@ impl Distributors {
         header: &htsjdk_bam::header::SamHeader,
         record: &BamRecord,
     ) -> Result<(), String> {
-        let group = match record
-            .tags
-            .find(htsjdk_bam::tag::Tag::new(b"RG"))
-            .as_deref()
-        {
-            Some(htsjdk_bam::tag::TagValue::Str(id)) => {
-                header.read_groups.iter().find(|g| g.id == *id)
-            }
-            _ => None,
-        };
         for (level, collectors) in self.levels.iter_mut() {
             if *level == "ALL_READS" {
                 collectors[0].1.accept(record);
                 continue;
             }
+            let group = crate::metrics_cli::read_group(header, record);
             let tag = match *level {
                 "SAMPLE" => "SM",
                 "LIBRARY" => "LB",
@@ -689,6 +705,30 @@ mod tests {
 
     /// Only the second read of a pair is counted. Counting both would double every number and
     /// leave the shape, the median and every width intact, so it would look right.
+    #[test]
+    fn a_reference_length_is_that_of_the_parsed_cigar() {
+        for text in [
+            "150M",
+            "3S47M2I98M",
+            "10M1000N140M",
+            "5H5S20M3D1P20=2X",
+            "",
+            "*",
+            "0M",
+            "M",
+            "12",
+            "10M5",
+            "10Q",
+            "3S",
+            "268435455M268435455M",
+            "99999999999M",
+        ] {
+            let parsed = htsjdk_bam::text_parse::parse_cigar(text).ok();
+            let parsed = parsed.map(|cigar| cigar.reference_length() as i32);
+            assert_eq!(reference_length(text), parsed, "{text}");
+        }
+    }
+
     #[test]
     fn only_the_second_read_of_a_pair_is_counted() {
         let records = pair(1000, 300, PairOrientation::Fr, 0);

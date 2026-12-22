@@ -82,8 +82,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .and_then(|v| v.parse().ok())
         .unwrap_or(0);
 
+    // A run that is not split by read group has no use for a read's own.
+    let split = levels.iter().any(|level| level != "ALL_READS");
     let (header, records) = picard_analysis::bam_stream::Input::open(&input)?
-        .keeping_tags(&[b"MC", b"RG"])
+        .keeping_tags(if split { &[b"MC", b"RG"] } else { &[b"MC"] })
         .into_parts();
     picard_analysis::metrics_cli::check_reference_dictionary(
         &input,

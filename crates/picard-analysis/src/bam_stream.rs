@@ -25,7 +25,6 @@ use htsjdk_bam::record::BamRecord;
 use htsjdk_bam::sam_file::read_sam_with;
 use htsjdk_bam::text_parse::{ParseError, ValidationStringency};
 use htsjdk_bgzf::BgzfError;
-use std::ffi::CStr;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read};
 use std::num::NonZeroUsize;
@@ -674,7 +673,7 @@ fn decode_over(
         let value = tags.get(at + 3..)?;
         let ty = tags[at + 2];
         let size = match ty {
-            b'Z' => CStr::from_bytes_until_nul(value).ok()?.count_bytes() + 1,
+            b'Z' => nul_at(value)? + 1,
             b'B' => {
                 let each = width(*value.first()?)?;
                 let count = i32::from_le_bytes(value.get(1..5)?.try_into().ok()?);
@@ -694,6 +693,22 @@ fn decode_over(
         at = end;
     }
     decode_fields(scratch, record, fixed, name, cigar, packed, quals).map(|()| total)
+}
+
+/// Where the first NUL is, a word at a time: the texts of a record are short.
+fn nul_at(bytes: &[u8]) -> Option<usize> {
+    const ONES: u64 = u64::from_le_bytes([0x01; 8]);
+    let (words, rest) = bytes.as_chunks::<8>();
+    for (i, word) in words.iter().enumerate() {
+        let word = u64::from_le_bytes(*word);
+        // The top bit of each zero byte, and maybe of bytes after the first.
+        let zeros = word.wrapping_sub(ONES) & !word & (ONES << 7);
+        if zeros != 0 {
+            return Some(8 * i + zeros.trailing_zeros() as usize / 8);
+        }
+    }
+    let at = rest.iter().position(|&b| b == 0)?;
+    Some(bytes.len() - rest.len() + at)
 }
 
 /// The fixed fields' size, with the length before them.
@@ -1973,6 +1988,21 @@ mod tests {
 
     /// Only the kept tags decode, as the whole decode gives them, over whatever the record held; a
     /// block holding what only the whole decode answers for is left to it.
+    #[test]
+    fn the_first_nul_is_found_wherever_it_is() {
+        for length in 0..20 {
+            // 0x01 after a NUL is what the borrow would flag, and 0x80 has the top bit of its own.
+            for filler in [1, 0x80, 0xFF] {
+                let mut bytes = vec![filler; length];
+                assert_eq!(nul_at(&bytes), None);
+                for at in (0..length).rev() {
+                    bytes[at] = 0;
+                    assert_eq!(nul_at(&bytes), Some(at));
+                }
+            }
+        }
+    }
+
     #[test]
     fn a_record_decodes_over_another_as_it_does_whole() {
         use htsjdk_bam::header::ReadGroup;

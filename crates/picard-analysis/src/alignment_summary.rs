@@ -431,13 +431,13 @@ fn get_cycle(is_negative_strand: bool, read_length: usize, read_base_index: usiz
 /// same sum of ones, and these go up for every read and every bad base, where the tree's lookup is
 /// the most expensive thing the collector does.
 #[derive(Default)]
-struct Tally(Vec<u64>);
+pub(crate) struct Tally(Vec<u64>);
 
 impl Tally {
     /// Past this, an id goes to the histogram straight away rather than growing the table.
     const LARGEST: usize = 1 << 16;
 
-    fn increment(&mut self, histogram: &mut Histogram, id: i64) {
+    pub(crate) fn increment(&mut self, histogram: &mut Histogram, id: i64) {
         match usize::try_from(id) {
             Ok(id) if id < Self::LARGEST => {
                 if id >= self.0.len() {
@@ -449,7 +449,7 @@ impl Tally {
         }
     }
 
-    fn add_to(&mut self, histogram: &mut Histogram) {
+    pub(crate) fn add_to(&mut self, histogram: &mut Histogram) {
         for (id, &count) in self.0.iter().enumerate() {
             if count > 0 {
                 histogram.increment_by(id as f64, count as f64);

@@ -70,7 +70,11 @@ fn main() {
         }
     }
 
-    let (header, records) = open_input(&input).keeping_tags(&[b"RG"]).into_parts();
+    // A run that is not split by read group has no use for a read's own.
+    let split = levels.iter().any(|level| *level != Level::AllReads);
+    let (header, records) = open_input(&input)
+        .keeping_tags(if split { &[b"RG"] } else { &[] })
+        .into_parts();
     picard_analysis::metrics_cli::check_reference_dictionary(&input, &header, Some(&reference));
     let contigs = Reference::open(&reference).unwrap_or_else(|e| fail(&format!("{e:?}")));
     check_coordinate_sorted(&input, &header, assume_sorted);

@@ -25,7 +25,7 @@
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::mpsc::sync_channel;
+use std::sync::mpsc::{channel, sync_channel};
 use std::sync::Arc;
 
 use htsjdk_bam::header::SamHeader;
@@ -490,7 +490,16 @@ fn main() {
         .collect();
 
     // makeItSo's shared refusal: the sort check.
-    let (header, records) = open_input(&input).into_parts();
+    // The tags the collectors here look at. A run that is not split by read group has no use for a
+    // read's own.
+    let split = levels.iter().any(|level| level != "ALL_READS");
+    let (header, records) = open_input(&input)
+        .keeping_tags(if split {
+            &[b"RG", b"XN", b"MC", b"MQ", b"SA", b"OQ"]
+        } else {
+            &[b"XN", b"MC", b"MQ", b"SA", b"OQ"]
+        })
+        .into_parts();
     picard_analysis::metrics_cli::check_reference_dictionary(&input, &header, reference.as_deref());
     check_coordinate_sorted(&input, &header, assume_sorted);
 
@@ -556,9 +565,12 @@ fn main() {
     std::thread::scope(|scope| {
         let header = &header;
         let mut senders = Vec::new();
+        // The records every collector is done with, for the next ones to be read over.
+        let (give_back, given_back) = channel::<Vec<BamRecord>>();
         for state in states {
             let (sender, batches) = sync_channel::<Batch>(4);
             senders.push(sender);
+            let give_back = give_back.clone();
             scope.spawn(move || {
                 for batch in batches {
                     let bases = batch.1.as_ref().map(Piece::stretch);
@@ -568,6 +580,9 @@ fn main() {
                         {
                             *state = Err(failure);
                         }
+                    }
+                    if let Some((records, _)) = Arc::into_inner(batch) {
+                        let _ = give_back.send(records);
                     }
                 }
             });
@@ -593,7 +608,10 @@ fn main() {
         let mut batch: Vec<BamRecord> = Vec::with_capacity(BATCH);
         let mut walker = ReferenceWalker::default();
         let mut count = 0i64;
-        for record in records {
+        let mut records = records.lend();
+        let mut spares: Vec<BamRecord> = Vec::new();
+        while records.advance() {
+            let record = records.head();
             if reference.is_some() && record.reference_index != -1 {
                 // A refusal of the pass leaves no program's files, as if none had run.
                 if walker.rewinds(record.reference_index) {
@@ -622,6 +640,11 @@ fn main() {
             count += 1;
             let last = (stop_after > 0 && count >= stop_after)
                 || (!any_use_no_ref_reads && record.reference_index == -1);
+            if spares.is_empty() {
+                spares = given_back.try_recv().unwrap_or_default();
+            }
+            let mut record = spares.pop().unwrap_or_default();
+            std::mem::swap(&mut record, records.current().record);
             batch.push(record);
             if batch.len() == BATCH {
                 send(std::mem::replace(&mut batch, Vec::with_capacity(BATCH)));

@@ -106,8 +106,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Picard streams, and so does this: the input is checked whole first, so that a damaged
     // file is refused as reading it whole refused it, and its records are then decoded as the
     // collectors take them.
+    // A run that is not split by read group has no use for a read's own.
+    let split = levels.iter().any(|level| level != "ALL_READS");
     let (header, records) = picard_analysis::bam_stream::Input::open(&input)?
-        .keeping_tags(&[b"RG", b"XN", b"MC", b"MQ", b"SA"])
+        .keeping_tags(if split {
+            &[b"RG", b"XN", b"MC", b"MQ", b"SA"]
+        } else {
+            &[b"XN", b"MC", b"MQ", b"SA"]
+        })
         .into_parts();
     picard_analysis::metrics_cli::check_reference_dictionary(&input, &header, reference.as_deref());
     t = phase("check_input", t);
