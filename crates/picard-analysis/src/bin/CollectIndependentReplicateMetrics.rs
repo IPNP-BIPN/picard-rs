@@ -32,6 +32,7 @@ use picard_analysis::duplicate_set::{duplicate_sets, PlaceSpool};
 use picard_analysis::mark_duplicates::{base_quality_score, Options, Record as SetRecord, Span};
 use picard_analysis::metrics_cli::string_tag;
 use picard_analysis::metrics_cli::{absolute, fail, open_input, thrown, Args};
+use picard_analysis::vcf_io::fields;
 
 const TOOL: &str = "CollectIndependentReplicateMetrics";
 
@@ -329,26 +330,29 @@ impl Vcf {
             .lines()
             .filter(|line| !line.starts_with('#') && !line.is_empty())
             .map(|line| {
-                let f: Vec<&str> = line.split('\t').collect();
+                let f: Vec<&str> = fields(line, b'\t').collect();
                 let start: i32 = f[1].parse().unwrap_or(0);
                 let reference = f[3].to_string();
                 let mut alleles = vec![reference.clone()];
                 if f[4] != "." {
-                    alleles.extend(f[4].split(',').map(str::to_string));
+                    alleles.extend(fields(f[4], b',').map(str::to_string));
                 }
                 let snp = alleles.len() > 1
                     && alleles.iter().all(|a| {
                         a.len() == 1 && a.bytes().all(|b| b.is_ascii_alphabetic()) && a != "*"
                     });
                 let filtered = !(f[6] == "PASS" || f[6] == ".");
-                let keys: Vec<&str> = f.get(8).map(|k| k.split(':').collect()).unwrap_or_default();
+                let keys: Vec<&str> = f
+                    .get(8)
+                    .map(|k| fields(k, b':').collect())
+                    .unwrap_or_default();
                 let gt_at = keys.iter().position(|k| *k == "GT");
                 let gq_at = keys.iter().position(|k| *k == "GQ");
                 let genotypes = f
                     .iter()
                     .skip(9)
                     .map(|column| {
-                        let values: Vec<&str> = column.split(':').collect();
+                        let values: Vec<&str> = fields(column, b':').collect();
                         let gt = gt_at
                             .and_then(|i| values.get(i))
                             .map(|gt| {

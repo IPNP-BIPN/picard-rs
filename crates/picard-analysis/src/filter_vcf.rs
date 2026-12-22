@@ -18,6 +18,7 @@
 //! with `<`, so at the default thresholds of 0 a genotype without GQ is `LowGQ` and one without DP
 //! is `LowDP`. A no-call usually has neither and is filtered twice.
 
+use crate::vcf_io::{cut, fields};
 use htsjdk_vcf::header::{Cardinality, HeaderLine, LineType, VcfHeader};
 use htsjdk_vcf::variant::{Genotype, Value, VariantContext};
 
@@ -170,7 +171,7 @@ pub fn filter_record(vc: &mut VariantContext, t: &Thresholds) -> Result<(), Stri
 /// [`filter_record`] on a record's [`Record::raw`](crate::vcf_io::Record::raw) line, whose text is
 /// what the encoder writes: the line it would write for the record filtered.
 pub fn filter_line(line: &str, t: &Thresholds) -> Result<String, String> {
-    let mut columns = line.split('\t');
+    let mut columns = fields(line, b'\t');
     let mut out = String::with_capacity(line.len() + 32);
     for column in columns.by_ref().take(6) {
         out.push_str(column);
@@ -178,19 +179,17 @@ pub fn filter_line(line: &str, t: &Thresholds) -> Result<String, String> {
     }
     let info = columns.nth(1).unwrap_or(".");
     let number = |key: &str, default: f64| {
-        let value = info
-            .split(';')
-            .find_map(|field| match field.split_once('=') {
-                Some((k, value)) => (k == key).then_some(Some(value)),
-                None => (field == key).then_some(None),
-            });
+        let value = fields(info, b';').find_map(|field| match cut(field, b'=') {
+            Some((k, value)) => (k == key).then_some(Some(value)),
+            None => (field == key).then_some(None),
+        });
         match value {
             None => Some(default),
             Some(value) => value?.trim().parse::<f64>().ok(),
         }
     };
     let format = columns.next();
-    let place = |key: &str| format?.split(':').position(|k| k == key);
+    let place = |key: &str| fields(format?, b':').position(|k| k == key);
     let (ad, dp, gq) = (place("AD"), place("DP"), place("GQ"));
     let samples: Vec<&str> = columns.collect();
     // The values are known to be numbers, or `.` for none.
@@ -200,14 +199,14 @@ pub fn filter_line(line: &str, t: &Thresholds) -> Result<String, String> {
         .iter()
         .map(|sample| {
             values.clear();
-            values.extend(sample.split(':'));
+            values.extend(fields(sample, b':'));
             Call {
                 alleles: values[0]
                     .split(['/', '|'])
                     .map(|allele| allele.parse().unwrap_or(NO_CALL))
                     .collect(),
                 ad: ad.and_then(|at| values.get(at)).and_then(|depths| {
-                    let depths = depths.split(',').map(|depth| depth.parse().ok());
+                    let depths = fields(depths, b',').map(|depth| depth.parse().ok());
                     depths.collect()
                 }),
                 dp: whole(dp.and_then(|at| values.get(at))),
@@ -239,8 +238,7 @@ pub fn filter_line(line: &str, t: &Thresholds) -> Result<String, String> {
     }
     // FT goes where it sorts among the keys after GT. A sample's values end at its last known
     // one, so one that stops short of FT is filled up to it.
-    let at = 1 + format
-        .split(':')
+    let at = 1 + fields(format, b':')
         .skip(1)
         .take_while(|key| *key < "FT")
         .count();
@@ -250,7 +248,7 @@ pub fn filter_line(line: &str, t: &Thresholds) -> Result<String, String> {
         .zip(std::iter::once("FT").chain(filters))
     {
         out.push('\t');
-        let mut values = column.split(':');
+        let mut values = fields(column, b':');
         for i in 0..at {
             if i > 0 {
                 out.push(':');

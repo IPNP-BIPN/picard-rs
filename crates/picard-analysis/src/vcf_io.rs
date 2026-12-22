@@ -1411,19 +1411,50 @@ fn finish_record(variant: VariantContext, lazy: bool, line: &str) -> Record {
     }
 }
 
+/// `str::split_once` at an ASCII character. std's calls `memchr` and then `memcmp` for each one it
+/// finds, which costs more than the few bytes between two of them; this looks at eight at a time.
+pub fn cut(text: &str, by: u8) -> Option<(&str, &str)> {
+    const ONES: u64 = u64::from_ne_bytes([1; 8]);
+    let (eights, rest) = text.as_bytes().as_chunks::<8>();
+    let in_eight = |eight: &[u8; 8]| {
+        let differ = u64::from_le_bytes(*eight) ^ (ONES * u64::from(by));
+        // The lowest high bit left is that of the first byte that does not differ.
+        let found = differ.wrapping_sub(ONES) & !differ & (ONES << 7);
+        (found != 0).then_some(found.trailing_zeros() as usize / 8)
+    };
+    let at = (eights.iter().enumerate())
+        .find_map(|(n, eight)| Some(8 * n + in_eight(eight)?))
+        .or_else(|| Some(8 * eights.len() + rest.iter().position(|&byte| byte == by)?))?;
+    Some((&text[..at], &text[at + 1..]))
+}
+
+/// `str::split` at an ASCII character, as [`cut`] finds it.
+pub fn fields(text: &str, by: u8) -> impl Iterator<Item = &str> {
+    let mut rest = Some(text);
+    std::iter::from_fn(move || {
+        let text = rest?;
+        let (field, after) = match cut(text, by) {
+            Some((field, after)) => (field, Some(after)),
+            None => (text, None),
+        };
+        rest = after;
+        Some(field)
+    })
+}
+
 /// What `%.2f` with `.00` trimmed prints for the double nearest `text`, when `text` is digits
 /// with no leading zero and at most two decimals, 15 significant digits in all: the text padded
 /// to two decimals, or without them when they are zero. That double is within 0.5 ulp of the
 /// text, far inside the 0.005 that rounding to two places forgives. `None` for any other text.
 fn plain_qual(text: &str) -> Option<std::borrow::Cow<'_, str>> {
-    let (whole, decimals) = text.split_once('.').unwrap_or((text, ""));
+    let (whole, decimals) = cut(text, b'.').unwrap_or((text, ""));
     let digits = |part: &str| part.bytes().all(|b| b.is_ascii_digit());
     let plain = !whole.is_empty()
         && digits(whole)
         && digits(decimals)
         && (whole == "0" || !whole.starts_with('0'))
         && decimals.len() <= 2
-        && (decimals.is_empty() == !text.contains('.'))
+        && (decimals.is_empty() == (whole.len() == text.len()))
         && whole.trim_start_matches('0').len() + decimals.len() <= 15;
     if !plain {
         return None;
@@ -1440,14 +1471,20 @@ fn plain_qual(text: &str) -> Option<std::borrow::Cow<'_, str>> {
 /// A record line as the raw path reads it: the line the encoder would write for it, and its fixed
 /// site columns. `None` for a line the grammar does not prove, which takes the full decode.
 pub fn raw_record(line: &str, header: &VcfHeader, types: &RawTypes) -> Option<Record> {
-    use htsjdk_vcf::record_parse::{column_count, split_condensed_borrowed};
     let line = without_terminator(line);
     if line.starts_with('#') {
         return None;
     }
-    let max_tokens = column_count(header).min(NUM_STANDARD_FIELDS + 1);
-    let parts = split_condensed_borrowed(line, '\t', max_tokens, true);
-    let (variant, mut raw) = raw_sites(line, &parts, header, types)?;
+    // The site columns, then the genotypes in one; INFO is the last where there are none.
+    let expected = NUM_STANDARD_FIELDS + usize::from(!header.samples.is_empty());
+    let mut parts = [""; NUM_STANDARD_FIELDS + 1];
+    let mut rest = line;
+    for part in &mut parts[..expected - 1] {
+        (*part, rest) = cut(rest, b'\t')?;
+    }
+    parts[expected - 1] = rest;
+    let parts = &parts[..expected];
+    let (variant, mut raw) = raw_sites(line, parts, types)?;
     if let Some(block) = parts.get(NUM_STANDARD_FIELDS) {
         let alleles = variant.alleles.len();
         if types.parsed && !genotypes_as_encoded(block, alleles, header.samples.len(), types) {
@@ -1460,7 +1497,7 @@ pub fn raw_record(line: &str, header: &VcfHeader, types: &RawTypes) -> Option<Re
                 raw.push_str(block);
             }
             Some(columns) => {
-                let read: Vec<&str> = block.split('\t').collect();
+                let read: Vec<&str> = fields(block, b'\t').collect();
                 for &column in columns {
                     raw.push('\t');
                     raw.push_str(read[column]);
@@ -1497,10 +1534,10 @@ fn genotypes_as_encoded(block: &str, alleles: usize, samples: usize, types: &Raw
     if block.contains('%') {
         return false;
     }
-    let mut columns = block.split('\t');
+    let mut columns = fields(block, b'\t');
     let mut keys = [""; 32];
     let mut count = 0;
-    for key in columns.next().unwrap_or_default().split(':') {
+    for key in fields(columns.next().unwrap_or_default(), b':') {
         let ascending = match count {
             0 => key == "GT",
             1 => !key.is_empty(),
@@ -1522,12 +1559,16 @@ fn genotypes_as_encoded(block: &str, alleles: usize, samples: usize, types: &Raw
     for column in columns {
         read += 1;
         let mut last = "";
-        for (at, value) in column.split(':').enumerate() {
+        for (at, value) in fields(column, b':').enumerate() {
             let written_back = match keys[..count].get(at) {
                 None => false,
                 Some(&"GT") => {
-                    let separator = if value.contains('|') { '|' } else { '/' };
-                    value.split(separator).all(|index| {
+                    let separator = if cut(value, b'|').is_some() {
+                        b'|'
+                    } else {
+                        b'/'
+                    };
+                    fields(value, separator).all(|index| {
                         index == "."
                             || (whole(index) && index.parse().is_ok_and(|i: usize| i < alleles))
                     })
@@ -1538,7 +1579,7 @@ fn genotypes_as_encoded(block: &str, alleles: usize, samples: usize, types: &Raw
                 }
                 Some(&"DP") => whole(value),
                 Some(&"GQ") => whole(value) && value.len() <= 2,
-                Some(&("AD" | "PL")) => value.split(',').all(whole),
+                Some(&("AD" | "PL")) => fields(value, b',').all(whole),
                 Some(_) => !value.is_empty(),
             };
             if !written_back {
@@ -1682,26 +1723,14 @@ impl RawTypes {
 /// (it becomes `.` too). Inside the grammar the codec cannot refuse the line either: the
 /// alleles are bases with no repeat, POS and END are integers, nothing is empty, so the error
 /// it would have raised is never skipped. The context carries no INFO attributes.
-fn raw_sites(
-    line: &str,
-    parts: &[&str],
-    header: &VcfHeader,
-    types: &RawTypes,
-) -> Option<(VariantContext, String)> {
+fn raw_sites(line: &str, parts: &[&str], types: &RawTypes) -> Option<(VariantContext, String)> {
     use htsjdk_vcf::allele::Allele;
     use htsjdk_vcf::encoder::format_qual_value;
     use htsjdk_vcf::variant::NO_LOG10_PERROR;
 
-    let expected = if header.samples.is_empty() {
-        NUM_STANDARD_FIELDS
-    } else {
-        NUM_STANDARD_FIELDS + 1
-    };
-    if parts.len() != expected
-        || parts[..NUM_STANDARD_FIELDS]
-            .iter()
-            .any(|part| part.is_empty())
-        || !std::ptr::eq(parts[0].as_ptr(), line.as_ptr())
+    if parts[..NUM_STANDARD_FIELDS]
+        .iter()
+        .any(|part| part.is_empty())
     {
         return None;
     }
@@ -1726,7 +1755,7 @@ fn raw_sites(
     }
     let mut alleles = vec![Allele::from_str(reference, true).ok()?];
     if alts != "." {
-        for alt in alts.split(',') {
+        for alt in fields(alts, b',') {
             if alt.is_empty()
                 || !bases(alt)
                 || alt == reference
@@ -1765,7 +1794,7 @@ fn raw_sites(
         "PASS" => Some(Vec::new()),
         "0" => return None,
         listed => {
-            let filters: Vec<&str> = listed.split(';').collect();
+            let filters: Vec<&str> = fields(listed, b';').collect();
             let declared = types.declared.as_ref();
             if filters.iter().any(|f| f.is_empty())
                 || !filters.windows(2).all(|w| w[0] <= w[1])
@@ -1779,16 +1808,15 @@ fn raw_sites(
     // INFO, and the END it may carry.
     // `parseInfo` refuses whitespace in INFO, so such a line is left for the codec to refuse. A
     // tab is a sites-only line's ninth column folded into INFO; a space is the line's own.
-    if info.contains(['\t', ' ']) {
+    if crate::base_class::any(info.as_bytes(), |b| {
+        (b == b'\t') | (b == b' ') | (b == b'%')
+    }) {
         return None;
     }
     if info != "." {
-        if info.contains('%') {
-            return None;
-        }
         let mut previous: Option<&str> = None;
-        for field in info.split(';') {
-            let (key, value) = match field.split_once('=') {
+        for field in fields(info, b';') {
+            let (key, value) = match cut(field, b'=') {
                 Some((key, value)) => (key, Some(value)),
                 None => (field, None),
             };
@@ -2558,6 +2586,18 @@ mod tests {
         ##FORMAT=<ID=GQ,Number=1,Type=Integer,Description=\"Genotype quality\">\n\
         ##FORMAT=<ID=DP,Number=1,Type=Integer,Description=\"Depth\">\n\
         ##contig=<ID=chr1,length=2000>\n";
+
+    #[test]
+    fn a_text_is_cut_where_std_cuts_it() {
+        let text = "AC=2;;DB;AF=0.5,0.25;caf\u{e9};:\u{3b}\u{bb}END=12345678;ANN=x|y=z;";
+        for from in text.char_indices().map(|(at, _)| at) {
+            for by in [';', '=', ',', ':', '|', '\t'] {
+                let text = &text[from..];
+                assert_eq!(cut(text, by as u8), text.split_once(by));
+                assert!(fields(text, by as u8).eq(text.split(by)));
+            }
+        }
+    }
 
     fn file(samples: &str) -> String {
         format!(
