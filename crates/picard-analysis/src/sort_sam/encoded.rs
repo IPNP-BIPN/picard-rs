@@ -28,6 +28,7 @@ use rayon::prelude::*;
 
 use super::{carry, SortOrder};
 use crate::bam_edit::{Editor, TagEdit};
+use crate::bam_stream::{AsRead, BatchReader};
 
 const READ_PAIRED: u16 = 0x1;
 const READ_UNMAPPED: u16 = 0x4;
@@ -246,6 +247,16 @@ impl EncodedBatch {
     pub fn push(&mut self, record: &BamRecord, bin_zero: bool) -> Result<(), EncodeError> {
         let offset = push_encoded(record, bin_zero, &mut self.bytes)?;
         self.offsets.push(offset);
+        Ok(())
+    }
+
+    /// [`Self::push`] of a record lent with its bytes, or whole.
+    fn push_read(&mut self, read: &AsRead, lengths: &[i32]) -> Result<(), EncodeError> {
+        let Some(bytes) = read.bytes else {
+            return self.push(read.record, bin_zero(lengths, read.record.reference_index));
+        };
+        self.offsets.push(push_before(read.record, &mut self.bytes));
+        self.bytes.extend_from_slice(bytes);
         Ok(())
     }
 
@@ -811,20 +822,13 @@ pub fn read_in_parallel(
         return Ok(None);
     };
     let lengths: Vec<i32> = header.sequences.iter().map(|s| s.length).collect();
-    let encode = |raw: &Vec<u8>| {
+    let to_bam = !lengths.iter().copied().any(too_long_for_a_bin);
+    // The order by name reads `HI`.
+    let reader = BatchReader::new(validator, &[b"HI"], to_bam);
+    let encode = |mut raw: Vec<u8>| {
         let mut batch = EncodedBatch::with_capacity(raw.len());
-        let mut at = 0;
-        while let Ok(Some((record, used))) = BamRecord::decode(&raw[at..]) {
-            at += used;
-            if !validator.passes(&record) {
-                return None;
-            }
-            batch
-                .push(&record, bin_zero(&lengths, record.reference_index))
-                .ok()?;
-        }
-        // A batch holds whole records only, so anything left did not decode.
-        (at == raw.len()).then_some(batch)
+        reader.read(&mut raw, |read| batch.push_read(read, &lengths).ok())?;
+        Some(batch)
     };
     let mut sorting = SortingCollection::new(sort_order, max_records_in_ram, tmp_dir.into());
     let threads = rayon::current_num_threads();
@@ -844,7 +848,7 @@ pub fn read_in_parallel(
             header.set_sort_order(sort_order.name());
             return Ok(Some((header, sorting)));
         }
-        let Some(encoded) = raw.par_iter().map(encode).collect::<Option<Vec<_>>>() else {
+        let Some(encoded) = raw.into_par_iter().map(encode).collect::<Option<Vec<_>>>() else {
             return Ok(None);
         };
         for batch in encoded {

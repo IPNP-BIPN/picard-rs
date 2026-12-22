@@ -457,20 +457,10 @@ fn decode_batch(mut raw: Vec<u8>, how: &Decoding, mut batch: Batch) -> (Batch, b
         }
         let decoded = &mut records[count];
         let record = &mut decoded.record;
-        let light = how
-            .over
-            .then(|| decode_over(&raw[at..], how, &mut scratch, record))
-            .flatten()
-            // One that goes without its bytes is written from the record, which takes all of it.
-            .filter(|used| !how.encoded || settle_bytes(&mut raw[at..at + used], record));
-        decoded.raw = light.filter(|_| how.encoded).map(|used| (at, at + used));
-        let Some(used) = light.or_else(|| {
-            let (whole, used) = BamRecord::decode(&raw[at..]).ok()??;
-            *record = whole;
-            Some(used)
-        }) else {
+        let Some((used, with_bytes)) = decode_next(&mut raw, at, how, &mut scratch, record) else {
             break;
         };
+        decoded.raw = with_bytes.then_some((at, at + used));
         decoded.passes = how.validator.passes(record);
         count += 1;
         at += used;
@@ -484,6 +474,70 @@ fn decode_batch(mut raw: Vec<u8>, how: &Decoding, mut batch: Batch) -> (Batch, b
         raw
     });
     (batch, whole)
+}
+
+/// The record of `raw` at `at`, decoded over `record`: how long it is, and whether it can go with
+/// its bytes. `None` for one that does not decode.
+fn decode_next(
+    raw: &mut [u8],
+    at: usize,
+    how: &Decoding,
+    scratch: &mut Vec<u8>,
+    record: &mut BamRecord,
+) -> Option<(usize, bool)> {
+    let light = how
+        .over
+        .then(|| decode_over(&raw[at..], how, scratch, record))
+        .flatten()
+        // One that goes without its bytes is written from the record, which takes all of it.
+        .filter(|used| !how.encoded || settle_bytes(&mut raw[at..at + used], record));
+    if let Some(used) = light {
+        return Some((used, how.encoded));
+    }
+    let (whole, used) = BamRecord::decode(&raw[at..]).ok()??;
+    *record = whole;
+    Some((used, false))
+}
+
+/// Reads the records of [`Batches`], on any thread, as [`Records::lend_encoded`] lends them.
+pub struct BatchReader(Decoding);
+
+impl BatchReader {
+    pub fn new(
+        validator: Validator,
+        keep: &'static [&'static [u8; 2]],
+        to_bam: bool,
+    ) -> BatchReader {
+        BatchReader(Decoding {
+            validator,
+            keep: Some(keep),
+            over: to_bam,
+            encoded: to_bam,
+            used: Used::default(),
+        })
+    }
+
+    /// Gives `each` the records of a batch in turn, until it answers `None`. `None` also where one
+    /// does not decode, or does not pass validation in silence.
+    pub fn read(
+        &self,
+        raw: &mut [u8],
+        mut each: impl FnMut(&mut AsRead) -> Option<()>,
+    ) -> Option<()> {
+        let (mut at, mut scratch, mut record) = (0, Vec::new(), BamRecord::default());
+        while at < raw.len() {
+            let (used, with_bytes) = decode_next(raw, at, &self.0, &mut scratch, &mut record)?;
+            if !self.0.validator.passes(&record) {
+                return None;
+            }
+            each(&mut AsRead {
+                record: &mut record,
+                bytes: with_bytes.then(|| &raw[at..at + used]),
+            })?;
+            at += used;
+        }
+        Some(())
+    }
 }
 
 /// Whether `bytes`, which [`decode_over`] read `record` from, are what encoding the record read
