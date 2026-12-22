@@ -7,8 +7,9 @@
 //! base totals from the template reads. The rows are in barcode order (a `TreeMap`), then the lane.
 
 use htsjdk_metrics::file::{MetricBean, MetricsFile, Value};
+use picard_analysis::barcode_extractor::column_of;
 use picard_analysis::illumina_files::{parse_read_structure, SegmentKind};
-use picard_analysis::illumina_reader::{has_barcode_files, matched_barcodes, Run};
+use picard_analysis::illumina_reader::{matched_barcodes, Run};
 use picard_analysis::metrics_cli::{thrown, Args};
 use std::collections::BTreeMap;
 
@@ -154,7 +155,7 @@ fn main() {
         let text = std::fs::read_to_string(path).unwrap_or_else(|e| thrown(&format!("{e}")));
         let mut lines = text.lines();
         let header: Vec<&str> = lines.next().unwrap_or("").split('\t').collect();
-        let col = |n: &str| header.iter().position(|h| *h == n);
+        let col = |n: &str| column_of(&header, n);
         for line in lines.filter(|l| !l.trim().is_empty()) {
             let fields: Vec<&str> = line.split('\t').collect();
             let name = col("barcode_name")
@@ -181,29 +182,18 @@ fn main() {
         }
     }
     let with_barcodes = declared.is_some() && !counts.is_empty();
-    // A lane the run does not have has no filter files, and the provider factory finds no format
-    // for the one data type it asks of them before anything looks for tiles.
-    let lane_dir = basecalls.join(format!("L{lane:03}"));
-    let has_filters = std::fs::read_dir(&lane_dir)
-        .map(|entries| {
-            entries
-                .flatten()
-                .any(|e| e.file_name().to_string_lossy().ends_with(".filter"))
-        })
-        .unwrap_or(false);
-    if !has_filters {
-        thrown("picard.PicardException: Could not find a format with available files for the following data types: PF");
-    }
-    if with_barcodes && !has_barcode_files(&barcodes_dir, lane) {
-        thrown("picard.PicardException: Could not find a format with available files for the following data types: Barcodes");
-    }
     let unmatched = "N".repeat(barcode_length);
-    let run = Run::new(&basecalls, lane);
-    let tiles = run.available_tiles().unwrap_or_else(|e| thrown(&e));
-    for &tile in &tiles {
+    let mut wanted = vec!["PF", "Position"];
+    if with_barcodes {
+        wanted.push("Barcodes");
+    }
+    let run = Run::new(&basecalls, lane, &wanted, &barcodes_dir).unwrap_or_else(|e| thrown(&e));
+    for &tile in &run.tiles {
         let clusters = run.clusters(tile, &[], 2).unwrap_or_else(|e| thrown(&e));
         let matched = if with_barcodes {
-            matched_barcodes(&barcodes_dir, lane, tile).unwrap_or_default()
+            matched_barcodes(&barcodes_dir, lane, tile)
+                .unwrap_or_else(|e| thrown(&e))
+                .unwrap_or_default()
         } else {
             Vec::new()
         };
