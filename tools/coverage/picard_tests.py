@@ -21,8 +21,9 @@ tool runs it chained (`before`, by the reference jar). A row whose reference doe
 test expects of it (`expected_exit`, `unexpected_exit`, `expects_exception`; zero against non-zero)
 did not run what the test ran, and is `unreproduced`, never matched.
 
-Every file a run writes is compared as `run_array.read_output` reads it, but for three kinds. A BAM
-index is compared by what it answers: its virtual offsets are resolved in the BAM beside it, whose
+Every file a run writes is compared as `run_array.read_output` reads it, a BAM's `@PG` lines
+included (both sides are given the same words at the same paths), but for three kinds. A BAM index
+is compared by what it answers: its virtual offsets are resolved in the BAM beside it, whose
 blocks the two sides deflate with other libraries (htsjdk-rs decision 0056). A PDF is compared by
 its pages, since the port draws them with scripts of its own (docs/plots.md). A Tribble index's
 time stamp is masked. A row that differs is run once more by the reference with HotSpot's
@@ -313,14 +314,14 @@ def snapshot(directory):
     return {p: (p.lstat().st_size, p.lstat().st_mtime_ns) for p in directory.rglob("*") if p.is_symlink() or p.is_file()}
 
 
-def written(directory, before, strip_pg):
+def written(directory, before):
     """Every file the run wrote or rewrote, by its path under the output directory; a test's outputs
     have the names it chose, so none is named in advance."""
     names = sorted(str(p.relative_to(directory)) for p, stamp in snapshot(directory).items() if before.get(p) != stamp)
-    return "".join(f"== {name}\n{content(directory, name, strip_pg)}\n" for name in names)
+    return "".join(f"== {name}\n{content(directory, name)}\n" for name in names)
 
 
-def content(directory, name, strip_pg):
+def content(directory, name):
     """One file as `run_array.read_output` reads it, but for the kinds the module's text names."""
     path = directory / name
     if path.is_symlink():
@@ -335,7 +336,7 @@ def content(directory, name, strip_pg):
             return bam_index(raw, block_starts(bam.read_bytes()))
     if raw[:5] == b"%PDF-":
         return pdf_pages(raw)
-    return run_array.read_output(directory, strip_pg, name)
+    return run_array.read_output(directory, output_name=name)
 
 
 def tribble_index(raw):
@@ -412,7 +413,7 @@ def side_answer(start, row, out_dir, entry):
     if entry.get("output") == "stdout":
         text = result.stdout
     else:
-        text = written(out_dir, before, bool(entry.get("strip_program_records")))
+        text = written(out_dir, before)
         if entry.get("output") == "stderr":
             text = run_array.stream_answer(result, "stderr") + text
         elif result.stdout:  # a tool given no output file prints its answer (ValidateSamFile's report)
