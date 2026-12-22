@@ -169,6 +169,7 @@ use htsjdk_bam::record::BamRecord;
 use htsjdk_bam::tag::{Tag, TagValue};
 use htsjdk_metrics::file::{Histogram, MetricBean, Value};
 
+use crate::base_class::ByteCounts;
 use crate::flow_based::{FlowArguments, FlowBasedRead, FlowReadGroupInfo, KnownQualities};
 use crate::series_stats::SeriesStats;
 
@@ -214,7 +215,7 @@ pub struct FlowCollector {
     arguments: FlowArguments,
     metrics: Metrics,
     /// How many flows have each quality.
-    qualities: [i64; MAX_QUAL as usize + 1],
+    qualities: ByteCounts<256>,
     flow_quality_stats: Vec<SeriesStats>,
     /// `FlowBasedKeyCodec.readGroupInfo`, filled on first use of each read group.
     infos: HashMap<String, (FlowReadGroupInfo, KnownQualities)>,
@@ -233,7 +234,7 @@ impl FlowCollector {
             include_histogram,
             arguments,
             metrics: Metrics::default(),
-            qualities: [0; MAX_QUAL as usize + 1],
+            qualities: ByteCounts::default(),
             flow_quality_stats: Vec::new(),
             infos: HashMap::new(),
         }
@@ -297,7 +298,7 @@ impl FlowCollector {
         }
         let flow_order = info
             .flow_order
-            .as_deref()
+            .as_ref()
             .ok_or_else(|| "java.lang.NullPointerException".to_string())?;
         let tp = match tp {
             None => {
@@ -318,9 +319,7 @@ impl FlowCollector {
 
         self.metrics.pf_reads += 1;
         self.metrics.pf_flows += read.key().len() as i64;
-        for &qual in &quals {
-            self.qualities[usize::from(qual)] += 1;
-        }
+        self.qualities.add(&quals);
         if !self.include_histogram {
             return Ok(());
         }
@@ -341,7 +340,10 @@ impl FlowCollector {
 
     /// `finish` and `addMetricsToFile`: the equivalent yield is divided by twenty here.
     pub fn finish(mut self) -> (Metrics, Vec<Histogram>) {
-        for (qual, &flows) in (0i64..).zip(&self.qualities) {
+        let qualities: Vec<i64> = (0..=MAX_QUAL as usize)
+            .map(|qual| self.qualities.of(qual))
+            .collect();
+        for (qual, &flows) in (0i64..).zip(&qualities) {
             self.metrics.pf_q20_equivalent_yield += qual * flows;
             self.metrics.pf_q20_flows += if qual >= 20 { flows } else { 0 };
             self.metrics.pf_q30_flows += if qual >= 30 { flows } else { 0 };
@@ -352,7 +354,7 @@ impl FlowCollector {
             histograms.push(integer_histogram(
                 "QUAL_COUNT",
                 (0..)
-                    .zip(&self.qualities)
+                    .zip(&qualities)
                     .filter(|(_, &flows)| flows != 0)
                     .map(|(qual, &flows)| (qual, flows as f64))
                     .collect(),

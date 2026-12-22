@@ -11,6 +11,7 @@
 //! Ported from `picard.flow.FlowBasedRead`, `FlowBasedKeyCodec.baseArrayToKey`,
 //! `FlowReadGroupInfo` and `FlowBasedArgumentCollection` in Picard 3.4.0.
 
+use crate::base_class::{any, fastq_to_phred};
 use htsjdk_bam::header::ReadGroup;
 use htsjdk_bam::record::BamRecord;
 
@@ -22,7 +23,7 @@ const MINIMAL_CALL_PROB: f64 = 0.1;
 /// `FlowReadGroupInfo`.
 #[derive(Debug, Clone)]
 pub struct FlowReadGroupInfo {
-    pub flow_order: Option<String>,
+    pub flow_order: Option<FlowOrder>,
     pub max_class: i32,
     pub is_flow_platform: bool,
 }
@@ -43,7 +44,7 @@ impl FlowReadGroupInfo {
         } else {
             0
         };
-        let flow_order = group.attributes.get("FO").map(str::to_string);
+        let flow_order = group.attributes.get("FO").map(FlowOrder::new);
         if platform == Some("ULTIMA") && flow_order.is_none() {
             return Err(format!(
                 "java.lang.RuntimeException: Malformed Ultima read group identified, aborting: {}",
@@ -69,39 +70,58 @@ fn group_text(group: &ReadGroup) -> String {
     text
 }
 
-/// `FlowBasedKeyCodec.baseArrayToKey`.
-pub fn base_array_to_key(bases: &[u8], flow_order: &str) -> Result<Vec<i32>, String> {
-    let order = flow_order.as_bytes();
-    let period = order.len();
-    let mut result = Vec::new();
-    let mut loc = 0usize;
-    let mut flow_number = 0usize;
-    let mut period_guard = 0usize;
-    while loc < bases.len() {
-        let flow_base = order[flow_number % period];
-        if bases[loc] != flow_base && bases[loc] != b'N' {
-            result.push(0);
-            period_guard += 1;
-            if period_guard > period {
+/// The order the bases flow in, over and over.
+#[derive(Debug, Clone)]
+pub struct FlowOrder {
+    order: String,
+    /// For each flow of the order, by the base of a read that comes next: how many flows on the one
+    /// that takes it is, and which flow of the order that is.
+    next: Vec<[(u32, u32); 256]>,
+}
+
+/// More flows on than any.
+const NEVER: u32 = u32::MAX;
+
+impl FlowOrder {
+    pub fn new(order: &str) -> Self {
+        let bases = order.as_bytes();
+        let next_from = |flow: usize| {
+            let mut next = [(NEVER, 0); 256];
+            for on in (0..bases.len()).rev() {
+                let at = (flow + on) % bases.len();
+                next[usize::from(bases[at])] = (on as u32, at as u32);
+            }
+            next[usize::from(b'N')] = (0, flow as u32);
+            next
+        };
+        FlowOrder {
+            order: order.to_string(),
+            next: (0..bases.len()).map(next_from).collect(),
+        }
+    }
+
+    /// `FlowBasedKeyCodec.baseArrayToKey`.
+    pub fn key(&self, bases: &[u8]) -> Result<Vec<i32>, String> {
+        let mut key = vec![0; bases.len() * self.next.len()];
+        let (mut flow, mut at) = (0, 0);
+        for &base in bases {
+            let (on, next) = self.next[at as usize][usize::from(base)];
+            if on == NEVER {
                 return Err(format!(
                     "picard.PicardException: baseArrayToKey periodGuard tripped, on {}, flowOrder: \
-                     {flow_order} This probably indicates the presence of a base (value) in the \
+                     {} This probably indicates the presence of a base (value) in the \
                      sequence that is not included in the provided flow order",
-                    String::from_utf8_lossy(bases)
+                    String::from_utf8_lossy(bases),
+                    self.order
                 ));
             }
-        } else {
-            let mut count = 0;
-            while loc < bases.len() && (bases[loc] == flow_base || bases[loc] == b'N') {
-                loc += 1;
-                count += 1;
-            }
-            result.push(count);
-            period_guard = 0;
+            flow += on as usize;
+            at = next;
+            key[flow] += 1;
         }
-        flow_number += 1;
+        key.truncate(if bases.is_empty() { 0 } else { flow + 1 });
+        Ok(key)
     }
-    Ok(result)
 }
 
 /// `FlowBasedArgumentCollection`.
@@ -148,6 +168,8 @@ pub struct KnownQualities {
     /// By best quality, then the calls up to the longest, then the scores. [`UNKNOWN`] at first.
     known: Vec<u8>,
     row: Vec<f64>,
+    /// Where in `known` a flow without a base is, by the base of the read that comes next.
+    around: Vec<usize>,
 }
 
 /// More than any flow's quality.
@@ -172,16 +194,16 @@ impl<'a> FlowBasedRead<'a> {
     /// call.
     pub fn new(
         record: &'a BamRecord,
-        flow_order: &str,
+        flow_order: &FlowOrder,
         max_hmer: i32,
         arguments: &FlowArguments,
         tp: &'a [i8],
         t0: Option<&str>,
     ) -> Result<Self, String> {
         let qualities = &record.base_qualities;
-        let best_quality = match qualities.iter().max() {
-            None | Some(0) => 40,
-            Some(&q) => q,
+        let best_quality = match qualities.iter().fold(0, |best, &quality| quality.max(best)) {
+            0 => 40,
+            best => best,
         };
         // `estimateFillingValue`: the error probability of the best quality.
         let total_min_error_probability = if arguments.filling_value == 0.0 {
@@ -189,22 +211,19 @@ impl<'a> FlowBasedRead<'a> {
         } else {
             arguments.filling_value
         };
-        let key = base_array_to_key(&record.read_bases, flow_order)?;
+        let key = flow_order.key(&record.read_bases)?;
 
         // `SAMUtils.fastqToPhred(getStringAttribute("t0"))`: null when the tag is absent.
         let mut scores = None;
         if let Some(text) = t0 {
-            let mut phred = Vec::with_capacity(text.len());
-            for c in text.chars() {
-                let code = c as u32;
-                if !(33..=126).contains(&code) {
-                    return Err(format!(
-                        "java.lang.IllegalArgumentException: Invalid fastq character: {c}"
-                    ));
-                }
-                phred.push((code - 33) as u8);
+            if any(text.as_bytes(), |byte| !(33..=126).contains(&byte)) {
+                let refused = text.chars().find(|c| !('!'..='~').contains(c));
+                return Err(format!(
+                    "java.lang.IllegalArgumentException: Invalid fastq character: {}",
+                    refused.expect("one of them")
+                ));
             }
-            scores = (!arguments.ignore_t0_tag).then_some(phred);
+            scores = (!arguments.ignore_t0_tag).then(|| fastq_to_phred(text));
         }
         if let Some(scores) = &mut scores {
             if scores.len() != tp.len() {
@@ -311,9 +330,37 @@ impl<'a> FlowBasedRead<'a> {
             known.row = vec![0.0; calls];
         }
         let known_here = usize::from(self.best_quality) * (calls + SCORES);
-        let mut result = Vec::with_capacity(self.key.len());
+        let KnownQualities { known, row, around } = known;
+        around.clear();
+        around.resize(self.qualities.len() + 1, 0);
+        if let Some(t0) = &self.t0 {
+            for (around, two) in around[1..].iter_mut().zip(t0.windows(2)) {
+                *around = calls + usize::from(two[0].max(two[1]));
+            }
+        }
+        // The first base from here on whose `tp` says something, or that has none.
+        let odd_from = |at: usize| {
+            let tp = &self.tp[..self.tp.len().min(self.qualities.len())];
+            let odd = tp.iter().skip(at).position(|&shift| shift != 0);
+            let none = (self.tp.len() < self.qualities.len()).then_some(tp.len());
+            odd.map(|odd| at + odd).or(none).unwrap_or(usize::MAX)
+        };
+        let mut odd = odd_from(0);
+        let mut result = vec![0; self.key.len()];
         let mut at = 0usize;
-        for (flow, &call) in self.key.iter().enumerate() {
+        for ((flow, &call), result) in self.key.iter().enumerate().zip(&mut result) {
+            let next = at + call as usize;
+            let what = match (call, around.get(at)) {
+                (0, Some(&what)) => what,
+                (0, None) => (self.score_around(at)).map_or(0, |score| calls + usize::from(score)),
+                _ => call.min(self.max_hmer) as usize,
+            };
+            let quality = known[known_here + what];
+            if odd >= next && quality != UNKNOWN && !self.spread.contains(&(flow as i64)) {
+                *result = quality;
+                at = next;
+                continue;
+            }
             let end = self.qualities.len();
             let bases = at.min(end)..end.min(at + call as usize);
             if bases.end > self.tp.len() {
@@ -329,27 +376,20 @@ impl<'a> FlowBasedRead<'a> {
                 self.tp[bases]
                     .iter()
                     .all(|&shift| shift == 0)
-                    .then(|| call.min(self.max_hmer) as usize)
+                    .then_some(what)
             } else {
-                Some(match self.score_around(at) {
-                    Some(score) => calls + usize::from(score),
-                    None => 0,
-                })
+                Some(what)
             };
-            result.push(match depends_on {
-                Some(what) if known.known[known_here + what] != UNKNOWN => {
-                    known.known[known_here + what]
-                }
-                _ => {
-                    self.fill_row(flow, at, &mut known.row);
-                    let quality = quality_of(&known.row, call.min(self.max_hmer) as usize);
-                    if let Some(what) = depends_on {
-                        known.known[known_here + what] = quality;
-                    }
-                    quality
-                }
-            });
-            at += call as usize;
+            self.fill_row(flow, at, row);
+            let quality = quality_of(row, call.min(self.max_hmer) as usize);
+            if let Some(what) = depends_on {
+                known[known_here + what] = quality;
+            }
+            *result = quality;
+            at = next;
+            if odd < at {
+                odd = odd_from(at);
+            }
         }
         Ok(result)
     }
@@ -390,7 +430,7 @@ mod tests {
     fn a_key_counts_each_flows_homopolymer() {
         // TGCA flows over TTGAAA: two Ts, a G, no C, three As.
         assert_eq!(
-            base_array_to_key(b"TTGAAA", "TGCA").unwrap(),
+            FlowOrder::new("TGCA").key(b"TTGAAA").unwrap(),
             vec![2, 1, 0, 3]
         );
     }
@@ -418,8 +458,9 @@ mod tests {
                 .map(|_| ['!', '+', ':', 'I'][any(4) as usize])
                 .collect();
             let t0 = (n % 3 != 0).then_some(t0.as_str());
-            let read = FlowBasedRead::new(&record, "TGCA", 12, &FlowArguments::default(), &tp, t0)
-                .unwrap();
+            let order = FlowOrder::new("TGCA");
+            let arguments = FlowArguments::default();
+            let read = FlowBasedRead::new(&record, &order, 12, &arguments, &tp, t0).unwrap();
             assert_eq!(
                 read.flow_qualities(&mut known),
                 read.flow_qualities(&mut KnownQualities::default()),
@@ -434,7 +475,18 @@ mod tests {
     }
 
     #[test]
+    fn a_base_that_does_not_flow_is_refused() {
+        let order = FlowOrder::new("TGCATG");
+        assert_eq!(order.key(b"NATT").unwrap(), vec![1, 0, 0, 1, 2]);
+        assert_eq!(order.key(b"").unwrap(), Vec::<i32>::new());
+        assert!(order
+            .key(b"TGt")
+            .unwrap_err()
+            .contains("on TGt, flowOrder: TGCATG This"));
+    }
+
+    #[test]
     fn an_n_joins_the_run_it_is_in() {
-        assert_eq!(base_array_to_key(b"TNG", "TGCA").unwrap(), vec![2, 1]);
+        assert_eq!(FlowOrder::new("TGCA").key(b"TNG").unwrap(), vec![2, 1]);
     }
 }
