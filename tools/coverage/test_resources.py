@@ -1459,7 +1459,7 @@ def snapshot(directory):
     return {p: (p.stat().st_size, p.stat().st_mtime_ns) for p in directory.rglob("*") if p.is_file()}
 
 
-def written(directory, before, strip_pg, back=lambda text: text):
+def written(directory, before, back=lambda text: text):
     """Every file the invocation wrote or rewrote, by its path under the output directory, read as
     `run_array.read_output` reads one; a test's outputs have the names it chose, so none is named
     in advance, and a file an earlier invocation of the same test wrote is not this one's answer."""
@@ -1470,7 +1470,7 @@ def written(directory, before, strip_pg, back=lambda text: text):
         if raw[:4] == b"TIDX":
             answer = tribble_index(raw, back)
         else:
-            answer = run_array.read_output(directory, strip_pg, name)
+            answer = run_array.read_output(directory, name, back)
         out += f"== {name}\n{answer}\n"
     return out
 
@@ -1534,11 +1534,11 @@ def side_answer(run, invocation, out_dir, entry):
         text = run_array.stream_answer(result, on_stdout)
     else:
         # A tool given no output file prints its answer (ValidateSamFile's report) on stdout.
-        text = written(out_dir, before, bool(entry.get("strip_program_records")), back)
+        text = written(out_dir, before, back)
         text += f"== <stdout>\n{result.stdout}\n" if result.stdout else ""
     with ANSWER:  # `canonical` reads a module-wide list of prefixes
         run_array.EXTRA_PREFIXES[:] = entry.get("strip_line_prefixes", [])
-        answer = run_array.outcome(result.returncode, back(text), error, invocation["tool"],
+        answer = run_array.outcome(result.returncode, back(text), error,
                                    bool(entry.get("exit_code_is_a_result")))
     return result.returncode, answer
 

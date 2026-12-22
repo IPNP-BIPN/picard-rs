@@ -110,10 +110,9 @@ none of them surprises you:
 
 - **Both syntaxes are read**, `NAME=value` and the newer `--INPUT x` / `-I x`, in one command line.
   Picard reads one or the other, chosen by `-Dpicard.useLegacyParser`; GATK's bundled Picard tools
-  use the newer one. A `Boolean` option alone (`--CREATE_INDEX`) is true. One difference remains: where a
-  tool writes its own command line into an output (a metrics file's header, a BAM's `@PG`), the
-  port writes it in `NAME=value` form whichever syntax was typed, while Picard writes it in the
-  form of the parser it used.
+  use the newer one. A `Boolean` option alone (`--CREATE_INDEX`) is true. Where a
+  tool writes its own command line into an output (a metrics file's header, a BAM's `@PG`), it is
+  written in the form Picard gives it for the syntax typed.
 - **`MAX_RECORDS_IN_RAM` and `TMP_DIR` take effect only in the tools that sort to disk**:
   `SortSam`, `MergeBamAlignment` and `LiftoverVcf` spill to the first `TMP_DIR` (default `$TMPDIR`)
   after `MAX_RECORDS_IN_RAM` records, and `GtcToVcf` uses `TMP_DIR`. The other tools keep their
@@ -128,8 +127,6 @@ none of them surprises you:
 - **A chart that R cannot draw is skipped, not refused.** Picard 3.5.0 refuses a chart argument
   when R is missing; the port writes the metrics and warns. The charts are ggplot2 rewrites of
   Picard's scripts: same series, axes and pages, not the same pixels.
-- **Headers**: metrics files carry placeholder command-line and date lines, and no tool adds its
-  own `@PG` record (see [Getting the same bytes as Picard](#getting-the-same-bytes-as-picard)).
 - An unknown or misspelled argument is refused with Picard's own message, usage and exit status.
   Any other error prints `Error: ...` on stderr and exits with status 1.
 

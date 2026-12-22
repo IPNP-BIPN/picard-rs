@@ -1,8 +1,12 @@
+import java.lang.reflect.Method;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
 
+import joptsimple.OptionParser;
+import joptsimple.OptionSpec;
 import org.broadinstitute.barclay.argparser.Argument;
+import org.broadinstitute.barclay.argparser.CommandLineArgumentParser;
 import org.broadinstitute.barclay.argparser.LegacyCommandLineArgumentParser;
 import org.broadinstitute.barclay.argparser.NamedArgumentDefinition;
 
@@ -17,7 +21,11 @@ import org.broadinstitute.barclay.argparser.NamedArgumentDefinition;
  *
  * A command line with a `-` word is parsed by Barclay's own parser, which declares a different
  * set: `help`, `version` and `arguments_file`, and the flow arguments of a collection the legacy
- * parser never sees. Its full and short names are the `barclay` rows.
+ * parser never sees. The `named` rows are its arguments, in the order it sets their values, which
+ * is the order it refuses them in: `propagateParsedValues` walks jopt's `OptionSet.asMap()`, a
+ * `HashMap`. Each holds what a refusal prints of the argument (jopt's name for it, its short and
+ * annotated names, its long name, its class, an enum's `getOptionsAsDisplayString`) and what
+ * decides one: whether it is a flag, a collection or a primitive, and its range.
  *
  * What the legacy parser checks of a value before the tool runs is the `option` rows: whether the
  * option is a collection (a single value set twice is refused), whether it is optional (`null`
@@ -30,7 +38,9 @@ import org.broadinstitute.barclay.argparser.NamedArgumentDefinition;
  * mutex partner, or a required one not given (a collection: left empty) with none of its partners
  * given. The partners are the annotation's own list, in its order, because the message prints it.
  *
- * Rows: `legacy <tool> <key> <long name>`, `barclay <tool> <name>`,
+ * Rows: `legacy <tool> <key> <long name>`,
+ * `named <tool> <jopt name> <short> <annotated> <long name> <field, upper-cased> <flag>
+ * <collection> <primitive> <class> <min> <max> <allowed values, escaped>`,
  * `option <tool> <long name> <collection> <optional> <type> <enum constants>`,
  * `validate <tool> <full name> <collection> <optional> <starts empty> <mutex,...>`, and
  * `positional <tool> <min> <max>` for a tool that takes positional words.
@@ -40,7 +50,8 @@ public class CommandLineDeclarationsDump {
         System.out.println("# CommandLineDeclarationsDump: the names Picard's two parsers accept, per tool");
         for (final Map.Entry<String, Class<?>> entry : Declarations.tools().entrySet()) {
             final String tool = entry.getKey();
-            final List<NamedArgumentDefinition> named = Declarations.barclay(entry.getValue()).getNamedArgumentDefinitions();
+            final CommandLineArgumentParser barclay = Declarations.barclay(entry.getValue());
+            final List<NamedArgumentDefinition> named = barclay.getNamedArgumentDefinitions();
             final LegacyCommandLineArgumentParser parser = Declarations.legacy(entry.getValue());
             final Map<String, Object> map = (Map<String, Object>) Declarations.read(parser, "optionMap");
             for (final Map.Entry<String, Object> option : new TreeMap<>(map).entrySet()) {
@@ -64,11 +75,15 @@ public class CommandLineDeclarationsDump {
                 System.out.println("option\t" + tool + "\t" + option.getKey() + "\t" + Declarations.read(definition, "isCollection")
                     + "\t" + Declarations.read(definition, "optional") + "\t" + type.getName() + "\t" + constants);
             }
-            for (final NamedArgumentDefinition definition : named) {
-                System.out.println("barclay\t" + tool + "\t" + definition.getFullName());
-                if (!definition.getShortName().isEmpty()) {
-                    System.out.println("barclay\t" + tool + "\t" + definition.getShortName());
-                }
+            for (final OptionSpec<?> spec : ((OptionParser) call(CommandLineArgumentParser.class, barclay, "getOptionParser")).parse().asMap().keySet()) {
+                final NamedArgumentDefinition definition = barclay.getNamedArgumentDefinitionByAlias(spec.options().get(0));
+                final Class<?> type = definition.getUnderlyingFieldClass();
+                final Object allowed = type.isEnum() ? call(definition.getClass().getSuperclass(), definition, "getOptionsAsDisplayString") : "";
+                System.out.println(String.join("\t", "named", tool, String.join("/", spec.options()), definition.getShortName(),
+                    definition.getFullName(), definition.getLongName(), definition.getUnderlyingField().getName().toUpperCase(),
+                    "" + definition.isFlag(), "" + definition.isCollection(),
+                    "" + definition.getUnderlyingField().getType().isPrimitive(), type.getSimpleName(),
+                    "" + definition.getMinValue(), "" + definition.getMaxValue(), CommandLineDump.escape((String) allowed)));
             }
             for (final NamedArgumentDefinition definition : named) {
                 final Argument annotation = definition.getUnderlyingField().getAnnotation(Argument.class);
@@ -87,5 +102,11 @@ public class CommandLineDeclarationsDump {
                     + "\t" + Declarations.read(parser, "maxPositionalArguments"));
             }
         }
+    }
+    /** A method of Barclay's that nothing public calls. */
+    static Object call(final Class<?> owner, final Object on, final String name) throws Exception {
+        final Method method = owner.getDeclaredMethod(name);
+        method.setAccessible(true);
+        return method.invoke(on);
     }
 }

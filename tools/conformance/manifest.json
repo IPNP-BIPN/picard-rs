@@ -167,7 +167,6 @@
         "port": "DownsampleSam",
         "t": 2,
         "status": "measured",
-        "strip_program_records": true,
         "output_name": "output.txt,metrics.txt"
       },
       {
@@ -218,15 +217,13 @@
         "port": "IntervalListTools",
         "t": 2,
         "status": "measured",
-        "strip_program_records": true,
         "output_name": "@all"
       },
       {
         "tool": "PositionBasedDownsampleSam",
         "port": "PositionBasedDownsampleSam",
         "t": 2,
-        "status": "measured",
-        "strip_program_records": true
+        "status": "measured"
       },
       {
         "tool": "ValidateSamFile",
@@ -246,7 +243,6 @@
         "port": "MarkDuplicates",
         "t": 2,
         "status": "measured",
-        "strip_program_records": true,
         "output_name": "output.txt,metrics.txt,metrics_b.txt"
       },
       {
@@ -294,7 +290,6 @@
         "port": "MarkDuplicatesWithMateCigar",
         "t": 2,
         "status": "measured",
-        "strip_program_records": true,
         "output_name": "output.txt,metrics.txt,metrics_b.txt"
       },
       {
@@ -302,7 +297,6 @@
         "port": "SimpleMarkDuplicatesWithMateCigar",
         "t": 2,
         "status": "measured",
-        "strip_program_records": true,
         "output_name": "output.txt,metrics.txt,metrics_b.txt"
       },
       {
@@ -669,7 +663,6 @@
         "port": "UmiAwareMarkDuplicatesWithMateCigar",
         "t": 2,
         "status": "measured",
-        "strip_program_records": true,
         "output_name": "output.txt,umi_metrics.txt,umi_metrics_b.txt,metrics.txt,metrics_b.txt"
       },
       {
@@ -3543,7 +3536,7 @@
           }
         ]
       },
-      "expect_rows": 1859,
+      "expect_rows": 2075,
       "expect_contains": [
         "MarkDuplicates INPUT=[/work/hl/in.bam] OUTPUT=/work/hl/md.bam METRICS_FILE=/work/hl/md.metrics    MAX_SEQUENCES_FOR_DISK_READ_ENDS_MAP=50000",
         "@PG\\tID:bwa.6\\tVN:9\\tCL:marked by hand\\tPN:MD\\tPP:samtools",
@@ -3556,7 +3549,7 @@
         {
           "dump": "HeaderLinesDump",
           "golden": "crates/picard-analysis/tests/data/header_lines.txt.gz",
-          "why": "From the pinned container on a real x86-64 runner, published as the golden-pending artefact of run 38938155720 on PR 365, and identical to the local smoke run but for the Started on values. 54 tools' option tables, 216 command lines Picard parsed and recorded, and 12 real runs: the @PG lines and every read's PG tag of the seven tools that stamp one, and their metrics headers."
+          "why": "From the pinned container under amd64 emulation; its 1,859 older rows are those of the real x86-64 runner of run 38938155720 on PR 365 but for the Started on values. 54 tools' option tables, 216 command lines Picard parsed and recorded, the same 216 typed in the new syntax, of which its parser refuses 69, and 12 real runs: the @PG lines and every read's PG tag of the seven tools that stamp one, and their metrics headers."
         }
       ]
     },

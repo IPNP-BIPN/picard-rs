@@ -64,8 +64,6 @@ RUN_FRAME = re.compile(
 # tools/reports/limits.json, with its proof, names it. The summary line prints those that fired.
 NORMALISATIONS = {
     "bgzf-content": ("decode", "a BGZF file compared as the bytes it inflates to (decisions 0001, 0029)"),
-    "program-records": ("mask", "the @PG lines of a BAM's or an interval list's header"),
-    "metrics-command-line": ("mask", "a metrics file's `# <tool> <command line>` line"),
     "start-time": ("mask", "a metrics file's `# Started on` line"),
     "line-prefixes": ("mask", "the lines the manifest's strip_line_prefixes names (`##fileDate=`)"),
     "error-log-time": ("mask", "the time stamp of an htsjdk `Log` line"),
@@ -295,7 +293,7 @@ def fresh_directory(workdir, stem):
     return made
 
 
-def run_oracle(tool, row_args, workdir, on_stdout=False, strip_pg=False, output_name="output.txt",
+def run_oracle(tool, row_args, workdir, on_stdout=False, output_name="output.txt",
                fixtures=None, row=0):
     """Run one row in the container. Returns (exit code, output text, stdout tail).
 
@@ -344,7 +342,7 @@ def run_oracle(tool, row_args, workdir, on_stdout=False, strip_pg=False, output_
         side="reference",
         container=container,
     )
-    text = stream_answer(result, on_stdout) if on_stdout else read_output(out_dir, strip_pg, output_name)
+    text = stream_answer(result, on_stdout) if on_stdout else read_output(out_dir, output_name)
     # The refusal's line is read only for a refusal: an accepted row compares its output, and reading
     # its log anyway would report the masks of a line nothing compares.
     return result.returncode, text, first_error(result.stderr or result.stdout) if result.returncode else ""
@@ -377,7 +375,7 @@ def stream_answer(result, on_stdout):
     return "\n".join(kept) + "\n" if kept else ""
 
 
-def read_output(out_dir, strip_program_records=False, output_name="output.txt"):
+def read_output(out_dir, output_name="output.txt", back=None):
     """The row's output file, as text where it is text and as a digest where it is not.
 
     A record-transform writes a BAM, which is gzip, so reading it as UTF-8 throws on its second
@@ -418,11 +416,11 @@ def read_output(out_dir, strip_program_records=False, output_name="output.txt"):
         if not names:
             return ""
         return "".join(
-            f"== {name}\n{read_output(out_dir, strip_program_records, name)}\n" for name in names
+            f"== {name}\n{read_output(out_dir, name, back)}\n" for name in names
         )
     if "," in output_name:
         parts = [
-            (name, read_output(out_dir, strip_program_records, name))
+            (name, read_output(out_dir, name, back))
             for name in output_name.split(",")
         ]
         if all(not text for _, text in parts):
@@ -437,15 +435,6 @@ def read_output(out_dir, strip_program_records=False, output_name="output.txt"):
     except UnicodeDecodeError:
         pass
     else:
-        # A text output can carry the same provenance a BAM header does. `IntervalListTools`
-        # stamps an `@PG` line holding the command line it was given, mount points and all, into
-        # an interval list, and no second implementation reproduces that. The same flag removes it
-        # from the same place for the same reason, and removes nothing else: every other line,
-        # `@HD`, `@SQ`, `@CO` and every interval, is compared as it was written.
-        if strip_program_records:
-            text = noted("program-records", text, "".join(
-                line + "\n" for line in text.splitlines() if not line.startswith("@PG\t")
-            ))
         return text
     payload, kind = decompressed(raw)
     if kind == "BGZF-CONTENT":
@@ -459,31 +448,22 @@ def read_output(out_dir, strip_program_records=False, output_name="output.txt"):
             f"BYTES sha256={hashlib.sha256(raw).hexdigest()} bytes={len(raw)} "
             f"{kind} sha256={hashlib.sha256(payload).hexdigest()} bytes={len(payload)}"
         )
-    if strip_program_records:
-        payload = noted("program-records", payload, without_program_records(payload))
+    if back:
+        payload = with_header(payload, back)
     return f"{kind} sha256={hashlib.sha256(payload).hexdigest()} bytes={len(payload)}"
 
 
-def without_program_records(payload):
-    """A BAM's bytes with the `@PG` lines removed from its header text.
+def with_header(payload, back):
+    """A BAM's bytes with `back` applied to its header's text, its length prefix rewritten to match.
 
-    A tool that stamps its own provenance writes a `CL:` holding the command line it was given --
-    temporary directories, argument order, the reference's version string. None of that is
-    reproducible by a second implementation and none of it is the tool's answer, which is why the
-    metrics suites canonicalize the same thing out of their text headers.
-
-    This is the binary equivalent, and it is deliberately narrow: only the `@PG` LINES go, the
-    header's length prefix is rewritten to match, and every other byte -- `@HD`, `@SQ`, `@RG`, and
-    every record -- is hashed as it was. A tool whose `@PG` this hides a real difference in would
-    have to differ in nothing else at all.
+    A tool that stamps an `@PG` writes the command line it was given, and the port was given host
+    paths: this undoes the runner's own rewrite in a BAM, as `run_port` does in a text output.
     """
     if len(payload) < 12 or payload[:4] != b"BAM\x01":
         return payload
     length = int.from_bytes(payload[4:8], "little")
-    text = payload[8 : 8 + length].decode("utf-8", errors="replace")
-    kept = "".join(line + "\n" for line in text.splitlines() if not line.startswith("@PG"))
-    encoded = kept.encode("utf-8")
-    return payload[:4] + len(encoded).to_bytes(4, "little") + encoded + payload[8 + length :]
+    text = back(payload[8 : 8 + length].decode("utf-8", "surrogateescape")).encode("utf-8", "surrogateescape")
+    return payload[:4] + len(text).to_bytes(4, "little") + text + payload[8 + length :]
 
 
 def decompressed(raw):
@@ -539,7 +519,7 @@ def first_error(text):
     return " ".join(line.strip() for line in tail.split("\n"))[:400] if tail else ""
 
 
-def run_port(binary, row_args, workdir, on_stdout=False, strip_pg=False, output_name="output.txt",
+def run_port(binary, row_args, workdir, on_stdout=False, output_name="output.txt",
              fixtures=None, tool=None, row=0):
     """Run the port binary on the same row, with the fixture paths rewritten to the host."""
     out_dir = fresh_directory(workdir, "port")
@@ -549,6 +529,9 @@ def run_port(binary, row_args, workdir, on_stdout=False, strip_pg=False, output_
 
     def host(value):
         return value.replace("/work/fixtures", str(fixtures)).replace("/work/out", str(out_dir))
+
+    def back(text):
+        return text.replace(str(fixtures), "/work/fixtures").replace(str(out_dir), "/work/out")
 
     writable, stdin_spec = tool_extras(tool) if tool else ([], None)
     stdin_name = stdin_file(stdin_spec, row) if stdin_spec else None
@@ -562,15 +545,11 @@ def run_port(binary, row_args, workdir, on_stdout=False, strip_pg=False, output_
             copy = private / Path(value).name
             shutil.copyfile(host(value), copy)
             copy.chmod(0o644)
-            value = f"/work/out/inputs/{copy.name}"
-        elements = value.split() if name in lists else [value]
-        for element in elements:
-            rewritten.append(f"{name}={host(element)}")
+            pair = f"{name}=/work/out/inputs/{copy.name}"
+        rewritten.append(pair)
 
-    # The current binaries take `NAME=value` (the legacy form) and were written for the benchmark;
-    # the Barclay command line is a later slice. Passing both forms keeps this working when it
-    # lands, without pretending the binary understands more than it does.
-    argv = [str(binary)] + [a.lstrip("-") for a in rewritten] + [host(p) for p in positional]
+    # The words the reference was given, but for the two mount points.
+    argv = [str(binary)] + [host(word) for word in as_cli(rewritten, lists) + positional]
     # The reference saw the container's paths, and a tool that keys a hash table on a path it was
     # given (the fingerprint tools key theirs on the file's URI) iterates that table in an order
     # the path decides. The port is told which host directory stands for which container one, so
@@ -578,17 +557,11 @@ def run_port(binary, row_args, workdir, on_stdout=False, strip_pg=False, output_
     # output below, handed to the port instead of applied after it.
     env = dict(os.environ)
     env["PICARD_RS_PATH_MAP"] = f"{fixtures}=/work/fixtures;{out_dir}=/work/out"
-    # The reference was given this command line as `--NAME value`, which Barclay's parser reads; the
-    # port reads the `NAME=value` it stands for, which Picard would hand its legacy parser. The two
-    # disagree on what is required (Barclay requires ViewSam's defaulted ALIGNMENT_STATUS), so the
-    # port is told which parser the reference used.
-    env["PICARD_RS_BARCLAY_SYNTAX"] = "1"
     result = run_captured(argv, stdin_bytes, env)
     # The mount points are mapped back BEFORE the message is read, not after: `first_error` caps
     # what it returns, and a host path is longer than the container path it stands for, so mapping
     # afterwards left a message that had been truncated mid-path.
-    raw = (result.stderr or result.stdout)
-    raw = raw.replace(str(fixtures), "/work/fixtures").replace(str(out_dir), "/work/out")
+    raw = back(result.stderr or result.stdout)
     message = first_error(raw) if result.returncode else ""
     # The port ran against host paths because that is where the fixtures were mounted, so a
     # refusal that names its input names a path the reference could never print. MergeSamFiles is
@@ -596,9 +569,8 @@ def run_port(binary, row_args, workdir, on_stdout=False, strip_pg=False, output_
     # and without this the row could not match however right the port was. Mapping the two mount
     # points back is the inverse of the rewrite above, not a canonicalization of the message: any
     # other difference in it still fails the row.
-    message = message.replace(str(fixtures), "/work/fixtures")
-    message = message.replace(str(out_dir), "/work/out")
-    text = stream_answer(result, on_stdout) if on_stdout else read_output(out_dir, strip_pg, output_name)
+    message = back(message)
+    text = stream_answer(result, on_stdout) if on_stdout else read_output(out_dir, output_name, back)
     # The same inverse on the OUTPUT, for the same reason and no other: a tool that writes a path it
     # was given writes the one it was given. `CreateSequenceDictionary` puts the reference's own
     # `file:` URI in every `@SQ` line's `UR`, so the port's rows differed from the reference's on
@@ -606,8 +578,7 @@ def run_port(binary, row_args, workdir, on_stdout=False, strip_pg=False, output_
     # canonicalization of the tool's answer: it is the inverse of what the runner did on the way in,
     # and any other difference in the text still fails the row.
     if isinstance(text, str):
-        text = text.replace(str(fixtures), "/work/fixtures")
-        text = text.replace(str(out_dir), "/work/out")
+        text = back(text)
     return result.returncode, text, message
 
 
@@ -621,11 +592,11 @@ def unordered(answer):
     return noted("hashset-order", answer, UNORDERED.sub(lambda m: m[1] + ", ".join(sorted(m[2].split(", "))), answer))
 
 
-def outcome(code, text, error, tool, exit_code_is_a_result=False):
-    return unordered(answered(code, text, error, tool, exit_code_is_a_result))
+def outcome(code, text, error, exit_code_is_a_result=False):
+    return unordered(answered(code, text, error, exit_code_is_a_result))
 
 
-def answered(code, text, error, tool, exit_code_is_a_result=False):
+def answered(code, text, error, exit_code_is_a_result=False):
     """One row's result, as the thing that will be compared: output, or rejection.
 
     `exit_code_is_a_result` is for a tool whose non-zero exit is an ANSWER rather than a refusal.
@@ -635,7 +606,7 @@ def answered(code, text, error, tool, exit_code_is_a_result=False):
     a genuine refusal still writes nothing, and falls back to the message.
     """
     if code != 0 and exit_code_is_a_result and text:
-        return f"EXIT={code} {canonical(text, tool)}"
+        return f"EXIT={code} {canonical(text)}"
     if code != 0:
         return f"EXIT={code} {error}"
     if not text:
@@ -644,7 +615,7 @@ def answered(code, text, error, tool, exit_code_is_a_result=False):
     # header prefix through a hash that has none.
     if text.startswith("BINARY sha256=") or text.startswith("BGZF-CONTENT sha256="):
         return text
-    return canonical(text, tool)
+    return canonical(text)
 
 
 # Lines a tool stamps with the wall clock, declared per tool in the manifest
@@ -653,11 +624,10 @@ def answered(code, text, error, tool, exit_code_is_a_result=False):
 EXTRA_PREFIXES = []
 
 
-def canonical(text, tool):
-    """Strip the two lines every metrics file carries that no two runs can share."""
+def canonical(text):
+    """Strip the lines that hold the clock, which no two runs can share."""
     payload = "\\n".join(text.split("\n"))
-    for rule, prefixes in (("metrics-command-line", [f"# {tool}"]), ("start-time", ["# Started on:"]),
-                           ("line-prefixes", EXTRA_PREFIXES)):
+    for rule, prefixes in (("start-time", ["# Started on:"]), ("line-prefixes", EXTRA_PREFIXES)):
         if prefixes:
             stripped = [{"rule": "strip_line_prefixes", "prefixes": list(prefixes)}]
             payload = noted(rule, payload, comparator.canonicalize("output", payload, stripped))
@@ -671,12 +641,6 @@ def main(argv):
     ap.add_argument("--port", help="path to the port binary; omit to run the oracle alone")
     ap.add_argument("--dump", help="write the corpus here (default tools/coverage/corpus/<tool>.txt)")
     ap.add_argument("--limit", type=int, help="run only the first N rows")
-    ap.add_argument(
-        "--strip-program-records",
-        action="store_true",
-        help="hash a BAM output with its @PG lines removed, for a tool that stamps its own "
-        "provenance with the command line it was given",
-    )
     ap.add_argument(
         "--exit-code-is-a-result",
         action="store_true",
@@ -766,7 +730,6 @@ def main(argv):
                     row_args,
                     workdir,
                     "stderr" if args.stderr else args.stdout,
-                    args.strip_program_records,
                     args.output_name,
                     fixtures,
                     row["row"],
@@ -777,7 +740,6 @@ def main(argv):
                         row_args,
                         workdir,
                         "stderr" if args.stderr else args.stdout,
-                        args.strip_program_records,
                         args.output_name,
                         fixtures,
                         args.tool,
@@ -805,16 +767,12 @@ def main(argv):
                 "labels": row["labels"],
                 "arguments": row_args,
                 "oracle_exit": code,
-                "oracle_output": outcome(
-                    code, text, tail, args.tool, args.exit_code_is_a_result
-                ),
+                "oracle_output": outcome(code, text, tail, args.exit_code_is_a_result),
                 "oracle_error": "" if code == 0 else tail,
             }
             if args.port:
                 entry["port_exit"] = p_code
-                entry["port_output"] = outcome(
-                    p_code, p_text, p_tail, args.tool, args.exit_code_is_a_result
-                )
+                entry["port_output"] = outcome(p_code, p_text, p_tail, args.exit_code_is_a_result)
                 entry["port_error"] = "" if p_code == 0 else p_tail
                 # Reproducing a rejection is reproducing the tool: a row both sides reject with
                 # the same message is a match, not a skipped case.

@@ -8,9 +8,10 @@
 //!
 //! # Which command line
 //!
-//! picard-rs takes `NAME=value`, which is what `CommandLineSyntaxTranslater.isLegacyPicardStyle`
-//! recognises, so the parser Picard uses for the same command line is Barclay's
-//! `LegacyCommandLineArgumentParser`, and the line is the one its `checkNumArguments` builds:
+//! The one of the parser Picard reads the same words with. `--NAME value` goes to Barclay's own
+//! ([`barclay_command_line`]). `NAME=value`, which `CommandLineSyntaxTranslater.isLegacyPicardStyle`
+//! recognises, goes to Barclay's `LegacyCommandLineArgumentParser`, whose line is the one its
+//! `checkNumArguments` builds:
 //!
 //! * the tool's simple name;
 //! * every positional argument, ` <value>`;
@@ -31,8 +32,22 @@
 
 use crate::tool_options::{Kind, Order, ToolOptions, TOOLS};
 
-/// `CommandLineProgram.getVersion()` under the legacy parser: the jar's implementation version.
+/// The jar's implementation version, which is what the legacy parser's `getVersion()` returns.
 pub const PICARD_VERSION: &str = "3.5.0";
+
+/// `CommandLineProgram.getVersion()`: Barclay's parser puts `Version:` before the jar's version.
+pub fn version() -> String {
+    let prefix = if barclay_syntax() { "Version:" } else { "" };
+    format!("{prefix}{PICARD_VERSION}")
+}
+
+/// Whether Picard would hand this process's command line to Barclay's parser rather than to the
+/// legacy one (`CommandLineSyntaxTranslater.isLegacyPicardStyle`: a word holds a `=` and none opens
+/// with `-`).
+fn barclay_syntax() -> bool {
+    let given = crate::remote::given_args().unwrap_or_else(|| std::env::args().skip(1).collect());
+    given.iter().any(|word| word.starts_with('-')) || !given.iter().any(|word| word.contains('='))
+}
 
 /// What one option holds once the command line is parsed.
 #[derive(Clone, Debug)]
@@ -256,6 +271,42 @@ pub fn legacy_command_line(options: &ToolOptions, args: &[String]) -> String {
     line
 }
 
+/// Barclay's `CommandLineArgumentParser.getCommandLine()` for the same words: the same two groups in
+/// the same order, each value as `--NAME value` under the field's own name and a collection as one
+/// pair per element, with the parser's own flags where `CommandLineProgram` declares them. An
+/// option set to `null` prints nothing, and the join still puts a space for it.
+pub fn barclay_command_line(options: &ToolOptions, args: &[String]) -> String {
+    let (positional, values) = parse(options, args);
+    let (mut set, mut unset) = (Vec::new(), Vec::new());
+    for (option, value) in options.options.iter().zip(values) {
+        if option.name == "USE_JDK_DEFLATER" {
+            unset.push("--help false --version false --showHidden false".to_string());
+        }
+        let (group, elements) = match value {
+            Some(Value::Scalar(value)) => (&mut set, value.into_iter().collect()),
+            Some(Value::List(list)) => (&mut set, ordered(option.order, option.constants, &list)),
+            None if option.default == "null" => continue,
+            None if option.collection => (&mut unset, default_elements(option.default)),
+            None => {
+                let heap = heap_dependent_default(options.name, option.name);
+                (
+                    &mut unset,
+                    vec![heap.unwrap_or_else(|| option.default.to_string())],
+                )
+            }
+        };
+        let name = crate::argument_check::barclay_name(options.name, option.name);
+        let pairs: Vec<String> = elements.iter().map(|e| format!("--{name} {e}")).collect();
+        group.push(pairs.join(" "));
+    }
+    [vec![options.name.to_string()], positional, set, unset]
+        .iter()
+        .map(|group| group.join(" "))
+        .filter(|group| !group.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// `PairedReadSequence.getSizeInBytes()`: EstimateLibraryComplexity's guess at one pair's footprint,
 /// `16 + 4 + 2*4 + 1 + 2*(24 + 8 + NUMBER_BASES_IN_READ) + 2 + 2*(24 + 8) + 8 + 4` with 150 bases.
 const PAIRED_READ_SEQUENCE_BYTES: i64 = 471;
@@ -270,9 +321,8 @@ pub fn library_complexity_records_in_ram(max_memory: i64) -> i64 {
 /// A default no table can hold, because the reference computes it from its own JVM.
 ///
 /// Only one tool here has one: EstimateLibraryComplexity's `MAX_RECORDS_IN_RAM`, which follows
-/// `Runtime.maxMemory()`. Without a `-Xmx` the JVM's heap is a quarter of physical memory
-/// (`MaxRAMPercentage=25`), which is what this takes `maxMemory` to be; a Picard run with another
-/// heap prints another number.
+/// `Runtime.maxMemory()`. This takes it to be [`default_heap`]; a Picard run with another heap prints
+/// another number.
 fn heap_dependent_default(tool: &str, option: &str) -> Option<String> {
     if tool != "EstimateLibraryComplexity" || option != "MAX_RECORDS_IN_RAM" {
         return None;
@@ -280,7 +330,17 @@ fn heap_dependent_default(tool: &str, option: &str) -> Option<String> {
     Some(library_complexity_records_in_ram(default_max_memory()?).to_string())
 }
 
-/// `Runtime.maxMemory()` without a `-Xmx`: a quarter of physical memory.
+/// The heap HotSpot 17 gives itself without a `-Xmx`: a quarter of the memory, at most what compressed
+/// pointers reach above the first 2 GiB, in whole G1 regions and no less than 2 MiB at a time.
+fn default_heap(memory: i64) -> i64 {
+    const MIB: i64 = 1 << 20;
+    let heap = (memory / 4).min(30_688 * MIB);
+    let region = ((heap / 2048) as u64).next_power_of_two() as i64;
+    let unit = region.clamp(2 * MIB, 32 * MIB);
+    (heap + unit - 1) / unit * unit
+}
+
+/// `Runtime.maxMemory()` without a `-Xmx`, from physical memory.
 pub fn default_max_memory() -> Option<i64> {
     // SAFETY: `sysconf` only reads system configuration.
     let (pages, page_size) = unsafe {
@@ -293,7 +353,7 @@ pub fn default_max_memory() -> Option<i64> {
         return None;
     }
     // `c_long` is 64 bits on every target the release builds.
-    Some(pages * page_size / 4)
+    Some(default_heap(pages * page_size))
 }
 
 /// [`default_max_memory`] as a container-aware JVM sees it: a quarter of the cgroup's memory
@@ -340,7 +400,11 @@ pub fn command_line(tool: &str) -> String {
     };
     let options = tool_options(tool)
         .unwrap_or_else(|| panic!("no option declarations for {tool} in tool_options"));
-    legacy_command_line(options, &args)
+    if barclay_syntax() {
+        barclay_command_line(options, &args)
+    } else {
+        legacy_command_line(options, &args)
+    }
 }
 
 /// `java.util.Date.toString()`: `EEE MMM dd HH:mm:ss zzz yyyy`, in English whatever the locale, in
@@ -559,7 +623,7 @@ pub fn pg_record(
     let mut pg = htsjdk_bam::header::ProgramRecord::new(&id);
     pg.attributes.set("PN", tool);
     pg.attributes.set("CL", &command_line(tool));
-    pg.attributes.set("VN", PICARD_VERSION);
+    pg.attributes.set("VN", &version());
     pg
 }
 
@@ -618,10 +682,7 @@ pub fn chained_pg_ids(
 ) -> Option<Vec<(Option<String>, String)>> {
     let record_id = group.record_id.as_ref()?;
     let mut generator = PgIdGenerator::new(header);
-    let version = group
-        .version
-        .clone()
-        .unwrap_or_else(|| PICARD_VERSION.to_string());
+    let version = group.version.clone().unwrap_or_else(version);
     let command_line = group
         .command_line
         .clone()
@@ -687,6 +748,22 @@ mod tests {
             library_complexity_records_in_ram(2 * 1024 * 1024 * 1024),
             2_279_706
         );
+    }
+
+    #[test]
+    fn the_default_heap_is_the_one_the_jvm_prints() {
+        // `java -XX:+PrintFlagsFinal`, OpenJDK 17.0.19, in containers of the first four's memory and
+        // under `-XX:MaxRAM` for the last two.
+        for (memory, heap) in [
+            (3_221_225_472, 805_306_368),
+            (16_765_681_664, 4_192_206_848),
+            (22_021_144_576, 5_507_121_152),
+            (34_606_153_728, 8_657_043_456),
+            (119 << 30, 31_943_819_264),
+            (256 << 30, 32_178_700_288),
+        ] {
+            assert_eq!(default_heap(memory), heap, "{memory}");
+        }
     }
 
     #[test]

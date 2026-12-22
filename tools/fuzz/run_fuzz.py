@@ -129,7 +129,6 @@ def both_sides(tool, args, port, workdir, fixtures, entry):
     """(reference, port) outcomes of one case, each `exit code + canonical answer`, exactly as
     run_array.py's `main` computes and compares a row."""
     on_stdout = "stderr" if entry.get("output") == "stderr" else entry.get("output") == "stdout"
-    strip_pg = bool(entry.get("strip_program_records"))
     output_name = entry.get("output_name") or "output.txt"
     exit_is_result = bool(entry.get("exit_code_is_a_result"))
     run_array.EXTRA_PREFIXES[:] = entry.get("strip_line_prefixes", [])
@@ -139,14 +138,14 @@ def both_sides(tool, args, port, workdir, fixtures, entry):
             code, text, error = run()
         except run_array.RowTimeout as hung:
             return f"TIMEOUT: the {hung} ran past {run_array.ROW_TIMEOUT} s"
-        return f"{code}\t{run_array.outcome(code, text, error, tool, exit_is_result)}"
+        return f"{code}\t{run_array.outcome(code, text, error, exit_is_result)}"
 
     reference = side(lambda: run_array.run_oracle(
-        tool, args, workdir, on_stdout, strip_pg, output_name, fixtures))
+        tool, args, workdir, on_stdout, output_name, fixtures))
     if port is None:
         return reference, None
     ours = side(lambda: run_array.run_port(
-        port, args, workdir, on_stdout, strip_pg, output_name, fixtures, tool))
+        port, args, workdir, on_stdout, output_name, fixtures, tool))
     return reference, ours
 
 

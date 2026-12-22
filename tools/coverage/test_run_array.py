@@ -23,14 +23,14 @@ assert run_array.first_error(RAN) == (
 assert run_array.first_error("INPUT= is required\n") == "INPUT= is required"
 # The data types IlluminaDataProviderFactory has no file for are a HashSet's, compared as a set.
 assert run_array.outcome(1, "", "picard.PicardException: Could not find a format with available "
-                         "files for the following data types: QualityScores, PF, BaseCalls", "T") == (
+                         "files for the following data types: QualityScores, PF, BaseCalls") == (
     "EXIT=1 picard.PicardException: Could not find a format with available files for the "
     "following data types: BaseCalls, PF, QualityScores")
 
 # Every rewrite is declared, and the ones the texts above went through were noted.
 import re  # noqa: E402
 source = (Path(__file__).parent / "run_array.py").read_text()
-used = set(re.findall(r'note(?:d)?\("([a-z-]+)"', source)) | {"metrics-command-line", "start-time", "line-prefixes"}
+used = set(re.findall(r'note(?:d)?\("([a-z-]+)"', source)) | {"start-time", "line-prefixes"}
 assert used == set(run_array.NORMALISATIONS), used ^ set(run_array.NORMALISATIONS)
 assert {"run-frame", "error-log-time", "hashset-order"} <= run_array.FIRED, run_array.FIRED
 try:
@@ -39,9 +39,14 @@ try:
 except KeyError:
     pass
 run_array.FIRED.clear()
-assert run_array.canonical("# T --INPUT x\n# Started on: now\nA\n", "T") == "A\\n"
-assert run_array.FIRED == {"metrics-command-line", "start-time"}, run_array.FIRED
+assert run_array.canonical("# T --INPUT x\n# Started on: now\nA\n") == "# T --INPUT x\\nA\\n"
+assert run_array.FIRED == {"start-time"}, run_array.FIRED
 run_array.FIRED.clear()
-run_array.canonical("A\n", "T")
+run_array.canonical("A\n")
 assert run_array.FIRED == set(), run_array.FIRED
+
+# A BAM's header is compared with the paths the runner rewrote mapped back, and nothing else moved.
+bam = b"BAM\x01" + (15).to_bytes(4, "little") + b"@PG\tCL:/host/x\n" + b"records"
+assert run_array.with_header(bam, lambda text: text.replace("/host", "/w")) == (
+    b"BAM\x01" + (12).to_bytes(4, "little") + b"@PG\tCL:/w/x\n" + b"records")
 print("run_array answers read as expected")

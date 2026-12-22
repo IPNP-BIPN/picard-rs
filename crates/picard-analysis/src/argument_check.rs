@@ -30,17 +30,39 @@ use std::sync::{Mutex, OnceLock};
 static DECLARATIONS: &[u8] = include_bytes!("../tests/data/command_line_declarations.txt.gz");
 static PROBES: &[u8] = include_bytes!("../tests/data/command_line.txt.gz");
 
-/// Names the legacy parser refuses that the covering arrays pass in `NAME=value` form all the same.
-/// The flow arguments of `CollectQualityYieldMetricsFlow` are in a collection only Barclay's parser
-/// sees, and the runner strips the dashes off every argument it hands a port, so refusing them
-/// would refuse rows the reference ran.
-const ARRAY_ONLY: &[(&str, &str)] = &[
+/// The options of Picard 3.5.0 whose two parsers do not agree on a name, by tool, legacy name and
+/// Barclay's. The legacy one is the field's, upper-cased; Barclay's is the annotation's `fullName`,
+/// or the field's as it is spelled. The binaries read the legacy one.
+const BARCLAY_NAMES: &[(&str, &str, &str)] = &[
+    (
+        "CollectInsertSizeMetrics",
+        "HISTOGRAM_FILE",
+        "Histogram_FILE",
+    ),
     (
         "CollectQualityYieldMetricsFlow",
-        "FLOW-FILL-EMPTY-BINS-VALUE",
+        "FILLINGVALUE",
+        "flow-fill-empty-bins-value",
     ),
-    ("CollectQualityYieldMetricsFlow", "FLOW-IGNORE-T0-TAG"),
+    (
+        "CollectQualityYieldMetricsFlow",
+        "IGNORET0TAG",
+        "flow-ignore-t0-tag",
+    ),
+    ("SortGff", "NRECORDSINMEMORY", "nRecordsInMemory"),
 ];
+
+/// Barclay's name of `tool`'s option `full`.
+pub fn barclay_name<'a>(tool: &str, full: &'a str) -> &'a str {
+    let row = BARCLAY_NAMES.iter().find(|n| (n.0, n.1) == (tool, full));
+    row.map_or(full, |n| n.2)
+}
+
+/// The legacy parser's name of what `tool` calls `name` in Barclay's syntax.
+pub fn legacy_name<'a>(tool: &str, name: &'a str) -> &'a str {
+    let row = BARCLAY_NAMES.iter().find(|n| (n.0, n.2) == (tool, name));
+    row.map_or(name, |n| n.1)
+}
 
 const SYNTAX_TRANSITION_URL: &str =
     "https://github.com/broadinstitute/picard/wiki/Command-Line-Syntax-Transition-For-Users-(Pre-Transition)";
@@ -70,12 +92,7 @@ pub fn check(tool: &str) {
     crate::args::set_tool(tool);
     // The words as typed: the banner prints them so, `i=x` and not `-INPUT x`.
     let args: Vec<String> = std::env::args().skip(1).collect();
-    // The runner hands the port `NAME=value` for a command line the reference was given as
-    // `--NAME value`, and says so: the two parsers disagree on what is required.
-    let barclay_syntax = std::env::var_os("PICARD_RS_BARCLAY_SYNTAX").is_some();
-    if let Some(answer) =
-        answer(tool, &args).or_else(|| barclay_syntax.then(|| missing(tool, &args)).flatten())
-    {
+    if let Some(answer) = answer(tool, &args) {
         print!("{}", answer.stdout);
         eprint!("{}", answer.stderr);
         std::process::exit(answer.exit);
@@ -121,20 +138,16 @@ pub fn declared(tool: &str) -> Option<Declared> {
         }
     }
     // The dump's `barclay` rows hold an empty full name wherever `@Argument` names none, which is
-    // nearly everywhere: Barclay then takes the field's name, which is the legacy parser's full
-    // name. So the full names are the legacy rows' fourth field.
+    // nearly everywhere: Barclay then takes the field's name, which is nearly always the legacy
+    // parser's full name. So the full names are the legacy rows' fourth field.
     for line in gunzip(DECLARATIONS).lines() {
         let fields: Vec<&str> = line.splitn(4, '\t').collect();
         if fields.len() == 4 && fields[0] == "legacy" && fields[1] == tool {
-            declared.barclay.insert(fields[3].to_string());
+            let name = barclay_name(tool, fields[3]);
+            declared.barclay.insert(name.to_string());
         }
     }
     declared.barclay.remove("");
-    for (owner, name) in ARRAY_ONLY {
-        if *owner == tool {
-            declared.legacy.insert(name.to_string());
-        }
-    }
     found.then_some(declared)
 }
 
@@ -275,10 +288,9 @@ pub fn answer(tool: &str, args: &[String]) -> Option<Answer> {
     if legacy_words(args) && !dashed {
         return legacy(tool, &declared, args);
     }
-    if !dashed {
-        // No `-` word and no `NAME=value`: Barclay's parser, and only bare words are left for it to
-        // refuse.
-        let word = args.first().filter(|_| !declared.positional)?;
+    // No `-` word and no `NAME=value`: Barclay's parser, which refuses a bare word unless the tool
+    // takes them.
+    if let Some(word) = args.first().filter(|_| !dashed && !declared.positional) {
         let recorded = probe(tool, "word")?;
         let message = "picard_rs_probe";
         let (before, after) = recorded.stderr.rsplit_once(message)?;
@@ -288,8 +300,7 @@ pub fn answer(tool: &str, args: &[String]) -> Option<Answer> {
             stderr: format!("{before}{word}{after}"),
         });
     }
-    barclay(tool, &declared, args)
-        .or_else(|| validate(tool, &crate::args::from_barclay(tool, args)))
+    barclay(tool, &declared, args).or_else(|| missing(tool, &crate::args::from_barclay(tool, args)))
 }
 
 /// What `LegacyCommandLineArgumentParser.parseOption` checks of one option's value, from the
@@ -547,12 +558,9 @@ fn barclay_refusal(tool: &str, message: &str) -> Answer {
         })
 }
 
-/// Barclay's refusal of a `NAME=value` line left short of what it requires, read as the
-/// `--NAME value` line it stands for: `CommandLineArgumentParser`'s positional count, then
-/// `validate`. The legacy parser Picard hands a `NAME=value` line runs `ViewSam INPUT=x`, which
-/// Barclay refuses (ALIGNMENT_STATUS is required), so `check` asks this only when the runner says
-/// (`PICARD_RS_BARCLAY_SYNTAX`) that the reference was given the line in Barclay's syntax.
-pub fn missing(tool: &str, args: &[String]) -> Option<Answer> {
+/// Barclay's refusal of a line left short of what it requires, its words as `NAME=value`:
+/// `CommandLineArgumentParser`'s positional count, then `validate`.
+fn missing(tool: &str, args: &[String]) -> Option<Answer> {
     // An options file holds words this cannot see, so it does not count them.
     if args.iter().any(|a| {
         a.split_once('=')

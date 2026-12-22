@@ -45,8 +45,8 @@ pub fn raw() -> Vec<String> {
 const BARCLAY_COMMON: [&str; 5] = ["h", "help", "version", "showHidden", "arguments_file"];
 
 /// `--NAME value`, `-SHORT value` and `--NAME=value` words as `NAME=value` and `SHORT=value`, for
-/// the names `tool` declares. A `Boolean` option takes the next word only when it is `true` or
-/// `false`, in any case; alone it is true, as Barclay reads a flag. A word that is not a declared
+/// the names `tool` declares. A `Boolean` option takes the next word only when it is one of
+/// Barclay's `true`, `t`, `false` and `f`, in any case; alone it is true, as a flag is. A word that is not a declared
 /// option (`-h`, a name the tool lacks) is left as it is, for `argument_check` to answer.
 pub fn from_barclay(tool: &str, words: &[String]) -> Vec<String> {
     let mut out = Vec::with_capacity(words.len());
@@ -56,6 +56,7 @@ pub fn from_barclay(tool: &str, words: &[String]) -> Vec<String> {
             Some((name, value)) => (name, Some(value)),
             None => (word.trim_start_matches('-'), None),
         };
+        let name = crate::argument_check::legacy_name(tool, name);
         let full = (word.starts_with('-') && !name.is_empty())
             .then_some(name)
             .filter(|name| !BARCLAY_COMMON.contains(name))
@@ -70,14 +71,9 @@ pub fn from_barclay(tool: &str, words: &[String]) -> Vec<String> {
             continue;
         }
         let value = if crate::argument_check::is_boolean(tool, full) {
-            match words.peek() {
-                Some(next)
-                    if next.eq_ignore_ascii_case("true") || next.eq_ignore_ascii_case("false") =>
-                {
-                    words.next().cloned()
-                }
-                _ => Some("true".to_string()),
-            }
+            let typed = words.next_if(|next| strict_boolean(next).is_some());
+            let value = typed.and_then(|word| strict_boolean(word)).unwrap_or(true);
+            Some(value.to_string())
         } else {
             words.next().cloned()
         };
@@ -87,6 +83,15 @@ pub fn from_barclay(tool: &str, words: &[String]) -> Vec<String> {
         }
     }
     out
+}
+
+/// Barclay's `StrictBooleanConverter`.
+fn strict_boolean(word: &str) -> Option<bool> {
+    match word.to_ascii_lowercase().as_str() {
+        "true" | "t" => Some(true),
+        "false" | "f" => Some(false),
+        _ => None,
+    }
 }
 
 /// Each `NAME=` word, after the program, joined with the word after it: `I= x.bam` is `I=x.bam`.
@@ -225,7 +230,19 @@ mod tests {
         );
         assert_eq!(
             from_barclay("SortSam", &words("--CREATE_INDEX false --QUIET TRUE -I x")),
-            words("CREATE_INDEX=false QUIET=TRUE I=x")
+            words("CREATE_INDEX=false QUIET=true I=x")
+        );
+        // Barclay's own names, read as the ones the binaries ask for.
+        assert_eq!(
+            from_barclay(
+                "CollectQualityYieldMetricsFlow",
+                &words("--flow-ignore-t0-tag T --flow-fill-empty-bins-value 0.5")
+            ),
+            words("IGNORET0TAG=true FILLINGVALUE=0.5")
+        );
+        assert_eq!(
+            from_barclay("CollectInsertSizeMetrics", &words("--Histogram_FILE h.pdf")),
+            words("HISTOGRAM_FILE=h.pdf")
         );
         // An attached value is read as a separate one is.
         assert_eq!(
