@@ -29,6 +29,7 @@ use picard_analysis::args::arg;
 use picard_analysis::bam_edit::edit;
 use picard_analysis::clean_sam::cleaned;
 use picard_analysis::java_writer::{self, out_of_order};
+use picard_analysis::rewrite::Thrown;
 use picard_analysis::stream_output::Output;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -68,40 +69,39 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Nothing reached the disk before every record had been read, so a reader that throws leaves
     // no file.
     let mut out = Output::create(&output, &header, false)?;
-    let mut records = records
-        .keeping_tags(&[b"MC"])
-        .lend_encoded(out.takes_encoded());
-    let mut previous: Option<BamRecord> = None;
-    while let Some(mut read) = records.next_encoded() {
+    let records = records.keeping_tags(&[b"MC"]);
+    let poured = out.pour(records, true, None::<BamRecord>, |previous, read, out| {
         // `doWork` cleans the record and then hands it to a presorted writer, which checks the
         // order: whichever of the two throws first ends the run. The records before it were
         // written, and what of them reached the disk is what the writer's buffers let through.
-        let cleaned = cleaned(read.record, &header).and_then(|cleaned| {
-            let before = previous.as_ref();
-            before
-                .and_then(|before| out_of_order(&header, before, read.record, &filename))
-                .map_or(Ok(cleaned), Err)
-        });
-        let cleaned = match cleaned {
-            Ok(cleaned) => cleaned,
-            Err(thrown) => {
-                out.abandon_unclosed()?;
-                eprintln!("Exception in thread \"main\" {thrown}");
-                std::process::exit(1);
-            }
-        };
+        let cleaned = cleaned(read.record, &header).map_err(Thrown)?;
+        let before = previous.as_ref();
+        if let Some(thrown) =
+            before.and_then(|before| out_of_order(&header, before, read.record, &filename))
+        {
+            return Err(Thrown(thrown).into());
+        }
         read.record.mapping_quality = cleaned.mapping_quality;
         let mate_cigar = cleaned.mate_cigar.map(|text| (Tag::new(b"MC"), Some(text)));
         if let Some(cigar) = cleaned.cigar {
             let mut whole = read.take_whole();
             whole.cigar = cigar;
             edit(&mut whole, mate_cigar.as_slice());
-            out.write(&whole)?;
-            previous = Some(whole);
+            out.put(&whole)?;
+            *previous = Some(whole);
         } else {
-            out.write_edited(&mut read, mate_cigar.as_slice())?;
+            out.put_edited(read, mate_cigar.as_slice())?;
             std::mem::swap(read.record, previous.get_or_insert_default());
         }
+        Ok(())
+    });
+    if let Err(e) = poured {
+        if e.is::<Thrown>() {
+            out.abandon_unclosed()?;
+            eprintln!("Exception in thread \"main\" {e}");
+            std::process::exit(1);
+        }
+        return Err(e);
     }
     // Only a coordinate-sorted file is indexed, and asking for an index on any other order is not
     // an error: `initializeBAMWriter` simply does not enable the indexer.

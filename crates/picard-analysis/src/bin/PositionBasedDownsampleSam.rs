@@ -14,11 +14,13 @@
 //! Ten rows, ten accepted, ten distinct outputs.
 
 use picard_analysis::args::arg;
+use picard_analysis::bam_stream::AsRead;
 use picard_analysis::position_based_downsample_sam::{
-    fraction_out_of_range_message, tile_extents, CircleSelector, PhysicalLocation, PG_PROGRAM_NAME,
+    fraction_out_of_range_message, widened, CircleSelector, Coord, PhysicalLocation,
+    PG_PROGRAM_NAME,
 };
-
 use picard_analysis::stream_output::Output;
+use std::collections::BTreeMap;
 
 const DUPLICATE_READ: u16 = 0x400;
 
@@ -51,7 +53,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let remove_duplicate_information = flag("REMOVE_DUPLICATE_INFORMATION=", true);
     let allow_multiple = flag("ALLOW_MULTIPLE_DOWNSAMPLING_DESPITE_WARNINGS=", false);
     let stop_after = arg(&args, "STOP_AFTER=")
-        .map(|v| v.parse::<usize>())
+        .map(|v| v.parse::<u64>())
         .transpose()?;
 
     // `customCommandLineValidation`, which Barclay prints after the usage block.
@@ -85,20 +87,36 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     };
     // `STOP_AFTER` cuts both passes, the tile extents as well as the reads kept.
-    let limit = stop_after.unwrap_or(usize::MAX);
+    let limit = stop_after.unwrap_or(u64::MAX);
 
     let opened = picard_analysis::bam_stream::Input::open(&input)?;
     let streamed = opened.streams();
     let (header, records) = opened.into_parts();
     // The first of the tool's two passes, which keeps only each tile's extent. Every record is
     // still read, as before, so one past STOP_AFTER fails the run as it did.
-    let mut records = records.keeping_tags(&[]).without_sequences().lend();
-    let located = std::iter::from_fn(|| Some(locate(&records.next_record()?.read_name)));
-    let tiles = tile_extents(
-        located
-            .enumerate()
-            .filter_map(|(index, location)| (index < limit).then_some(location)),
-    );
+    let records = records.keeping_tags(&[]).without_sequences();
+    let see = |tiles: &mut BTreeMap<i16, Coord>, read: &AsRead| {
+        if read.number < limit {
+            let location = locate(&read.record.read_name);
+            tiles.entry(location.tile).or_default().add(&location);
+        }
+    };
+    let parts = records.fold(false, BTreeMap::new, |tiles, read| {
+        see(tiles, read);
+        true
+    });
+    let tiles = parts.unwrap_or_else(|records| {
+        let (mut records, mut tiles) = (records.lend(), BTreeMap::new());
+        while let Some(read) = records.next_encoded() {
+            see(&mut tiles, &read);
+        }
+        vec![tiles]
+    });
+    let mut all: BTreeMap<i16, Coord> = BTreeMap::new();
+    for (tile, coord) in tiles.iter().flatten() {
+        all.entry(*tile).or_default().merge(coord);
+    }
+    let tiles = widened(all);
 
     // `checkProgramRecords`, before either pass: a file this tool has already downsampled is
     // refused outright unless the caller has said to go ahead anyway.
@@ -129,26 +147,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .1;
     let mut out = Output::create(&output, &header, false)?;
     let selector = CircleSelector::new(fraction);
-    let mut records = records
-        .keeping_tags(&[])
-        .without_sequences()
-        .lend_encoded(out.takes_encoded());
-    let mut index = 0;
-    while let Some(mut read) = records.next_encoded() {
-        index += 1;
-        if index > limit {
-            continue;
+    let records = records.keeping_tags(&[]).without_sequences();
+    out.pour(records, true, (), |_, read, out| {
+        if read.number >= limit {
+            return Ok(());
         }
         let location = locate(&read.record.read_name);
         let tile = tiles.get(&location.tile).copied().unwrap_or_default();
         if !selector.select(&location, &tile) {
-            continue;
+            return Ok(());
         }
         if remove_duplicate_information {
             read.record.flags &= !DUPLICATE_READ;
         }
-        out.write_as_read(&mut read)?;
-    }
+        out.put_as_read(read)
+    })?;
     // `cram_output::write`: a CRAM takes `CREATE_INDEX` from the command line, a BAM no index.
     out.finish_create_index()?;
     Ok(())

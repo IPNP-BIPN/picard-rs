@@ -19,6 +19,7 @@ use htsjdk_metrics::file::MetricsFile;
 use picard_analysis::args::arg;
 use picard_analysis::downsample_sam::{keep_flags, Strategy, DEFAULT_SEED};
 use picard_analysis::quality_yield::{Options, QualityYieldMetricsCollector};
+use picard_analysis::single_pass_driver::Tally;
 use picard_analysis::stream_output::Output;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -96,23 +97,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut collector = metrics_file
         .as_ref()
         .map(|_| QualityYieldMetricsCollector::new(Options::default()));
-    let mut index = 0;
-    let mut records = records
-        .keeping_tags(&[])
-        .without_sequences()
-        .lend_encoded(out.takes_encoded());
-    while let Some(mut read) = records.next_encoded() {
+    let records = match collector {
+        // The metrics are of the bases, and of the qualities they first had.
+        Some(_) => records.keeping_tags(&[b"OQ"]),
+        None => records.keeping_tags(&[]).without_sequences(),
+    };
+    let parts = out.pour(records, true, collector.clone(), |collector, read, out| {
         let kept = match &keep {
-            Some(keep) => keep[index],
+            Some(keep) => keep[read.number as usize],
             None => keeps(&read.record.read_name),
         };
-        index += 1;
         if kept {
-            out.write_as_read(&mut read)?;
-            if let Some(collector) = &mut collector {
+            out.put_as_read(read)?;
+            if let Some(collector) = collector {
                 collector.accept(read.record);
             }
         }
+        Ok(())
+    })?;
+    if let Some(collector) = &mut collector {
+        parts
+            .into_iter()
+            .flatten()
+            .for_each(|part| collector.merge(part));
     }
     // `cram_output::write`: a CRAM takes `CREATE_INDEX` from the command line, a BAM no index.
     out.finish_create_index()?;

@@ -58,12 +58,12 @@ pub fn main() -> Result<(), Box<dyn std::error::Error>> {
     let contigs = Reference::open(&reference).map_err(|e| format!("{e:?}"))?;
     // The FASTA's contig for each sequence of the header, by name.
     let named = contigs.places_of(header.sequences.iter().map(|s| &s.name[..]));
-    let mut contigs = contigs.spots();
+    let contigs = contigs.spots();
 
     // A BAM whatever the name, as the whole-file writer wrote it, and no file when a record fails.
     let mut out = Output::create(&output, &header, false)?;
-    let mut records = records.keeping_tags(&[]).lend_encoded(out.takes_encoded());
-    while let Some(mut read) = records.next_encoded() {
+    let records = records.keeping_tags(&[]);
+    out.pour(records, true, contigs, |contigs, read, out| {
         let record = &*read.record;
         let mut tags = Vec::new();
         if record.reference_index >= 0 {
@@ -76,8 +76,8 @@ pub fn main() -> Result<(), Box<dyn std::error::Error>> {
                 })?;
             tags = fixed_tags(record, reference_bases, options);
         }
-        out.write_edited(&mut read, &tags)?;
-    }
+        out.put_edited(read, &tags)
+    })?;
     // `cram_output::write`: a CRAM takes `CREATE_INDEX` from the command line, a BAM no index.
     out.finish_create_index()?;
     Ok(())

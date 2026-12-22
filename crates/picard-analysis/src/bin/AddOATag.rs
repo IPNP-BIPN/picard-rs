@@ -64,17 +64,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // written before every record had been tagged and encoded, so a failure leaves no file.
     let mut out = Output::create(&output, &header, false)?;
     let names: Vec<String> = header.sequences.iter().map(|s| s.name.clone()).collect();
-    let mut records = records
-        .keeping_tags(&[b"NM", b"OA"])
-        .without_sequences()
-        .lend_encoded(out.takes_encoded());
-    while let Some(mut read) = records.next_encoded() {
+    let records = records.keeping_tags(&[b"NM", b"OA"]).without_sequences();
+    out.pour(records, true, (), |_, read, out| {
         let record = &*read.record;
         let wanted = (intervals.as_ref()).is_none_or(|within| overlaps(record, &names, within));
         let tag = wanted.then(|| oa_tag(record, &names));
         let tag = tag.map(|(tag, value)| (tag, Some(value)));
-        out.write_edited(&mut read, tag.as_slice())?;
-    }
+        out.put_edited(read, tag.as_slice())
+    })?;
     out.finish(create_index, create_index)?;
     phase("write_file", t);
     Ok(())
