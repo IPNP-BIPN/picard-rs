@@ -22,6 +22,8 @@ use htsjdk_bgzf::BgzfWriter;
 use std::fs::File;
 use std::io::{self, BufWriter, Write};
 
+use crate::bam_stream::Records;
+
 const READ_PAIRED: u16 = 0x1;
 const READ_NEGATIVE_STRAND: u16 = 0x10;
 const FIRST_OF_PAIR: u16 = 0x40;
@@ -163,7 +165,7 @@ impl Outputs {
         let sink = match File::create(&path) {
             Ok(file) => {
                 crate::stream_output::track(&path);
-                let file = BufWriter::with_capacity(crate::java_writer::BUFFER_SIZE, file);
+                let file = BufWriter::with_capacity(1 << 18, file);
                 if path.ends_with(".gz") {
                     Sink::Gzip(Box::new(crate::output::bgzf_writer(file)))
                 } else {
@@ -176,11 +178,11 @@ impl Outputs {
         self.files.len() - 1
     }
 
-    fn write(&mut self, index: usize, text: &str) {
+    fn write(&mut self, index: usize, text: &[u8]) {
         let sink = &mut self.files[index].1;
         let written = match sink {
-            Sink::Text(out) => out.write_all(text.as_bytes()),
-            Sink::Gzip(out) => out.write_all(text.as_bytes()),
+            Sink::Text(out) => out.write_all(text),
+            Sink::Gzip(out) => out.write_all(text),
             Sink::Failed(_) => Ok(()),
         };
         if let Err(e) = written {
@@ -348,10 +350,60 @@ fn quality_trim_point(quals: &[i32], trim_qual: i32) -> i32 {
     trim_point
 }
 
+/// Appends one read's FASTQ block to `out`.
+fn push_block(
+    out: &mut Vec<u8>,
+    rec: &BamRecord,
+    mate: Option<u8>,
+    opts: &Options,
+    bases_to_trim: i32,
+    max_bases: Option<i32>,
+) -> Result<(), String> {
+    // A read written as it is, or turned round, which is most runs.
+    let as_it_is = opts.clipping_attribute.is_none()
+        && opts.quality.is_none()
+        && bases_to_trim <= 0
+        && max_bases.is_none_or(|max| max as usize >= rec.read_bases.len().max(1))
+        && !rec.read_bases.is_empty()
+        && !rec.base_qualities.is_empty()
+        && rec.read_bases.is_ascii()
+        && rec.base_qualities.iter().all(|&quality| quality <= 93);
+    if !as_it_is {
+        let block = fastq_block(rec, mate, opts, bases_to_trim, max_bases)?;
+        out.extend_from_slice(block.as_bytes());
+        return Ok(());
+    }
+    push_name(out, rec, mate);
+    let turned = opts.re_reverse && rec.flags & READ_NEGATIVE_STRAND != 0;
+    let bases = out.len();
+    out.extend_from_slice(&rec.read_bases);
+    if turned {
+        reverse_complement(&mut out[bases..]);
+    }
+    out.extend_from_slice(b"\n+\n");
+    let qualities = out.len();
+    out.extend(rec.base_qualities.iter().map(|&quality| quality + 33));
+    if turned {
+        out[qualities..].reverse();
+    }
+    out.push(b'\n');
+    Ok(())
+}
+
+/// The first line of a block.
+fn push_name(out: &mut Vec<u8>, rec: &BamRecord, mate: Option<u8>) {
+    out.push(b'@');
+    out.extend_from_slice(rec.read_name.as_bytes());
+    if let Some(mate) = mate {
+        out.extend_from_slice(&[b'/', b'0' + mate]);
+    }
+    out.push(b'\n');
+}
+
 /// `writeRecord`: one read's FASTQ block.
 fn fastq_block(
     rec: &BamRecord,
-    mate: Option<u32>,
+    mate: Option<u8>,
     opts: &Options,
     bases_to_trim: i32,
     max_bases: Option<i32>,
@@ -436,52 +488,59 @@ fn fastq_block(
     }))
 }
 
-/// `writeTagRecords`: one block per tag group, for the group's file.
-fn tag_blocks(rec: &BamRecord, mate: Option<u32>, tags: &TagGroups) -> Result<Vec<String>, String> {
-    let header = match mate {
-        None => rec.read_name.clone(),
-        Some(n) => format!("{}/{n}", rec.read_name),
-    };
-    let value = |tag: &str| -> Result<String, String> {
-        let found = tag_named(tag).and_then(|t| rec.tags.find(t));
-        match found.as_deref() {
-            Some(TagValue::Str(s)) => Ok(s.clone()),
-            None => Err(format!(
-                "picard.PicardException: Record: {} does have a value for tag: {tag}",
-                rec.read_name
-            )),
-            Some(_) => Err(format!(
-                "java.lang.ClassCastException: the {tag} attribute is not a String"
-            )),
+/// `writeTagRecords`: appends a block per tag group to `out`, for the group's file, and where each
+/// ends to `ends`.
+fn push_tag_blocks(
+    out: &mut Vec<u8>,
+    ends: &mut Vec<usize>,
+    rec: &BamRecord,
+    mate: Option<u8>,
+    tags: &TagGroups,
+) -> Result<(), String> {
+    // The values of a group, joined.
+    let push_group = |out: &mut Vec<u8>, group: &str, separator: &str| {
+        for (i, tag) in group.trim().split(',').enumerate() {
+            if i != 0 {
+                out.extend_from_slice(separator.as_bytes());
+            }
+            let text = |text: Option<&str>| text.map(|text| out.extend_from_slice(text.as_bytes()));
+            let named = tag_named(tag);
+            if named
+                .and_then(|named| rec.tags.with_str(named, text))
+                .is_some()
+            {
+                continue;
+            }
+            return Err(match named.and_then(|named| rec.tags.find(named)) {
+                None => format!(
+                    "picard.PicardException: Record: {} does have a value for tag: {tag}",
+                    rec.read_name
+                ),
+                Some(_) => {
+                    format!("java.lang.ClassCastException: the {tag} attribute is not a String")
+                }
+            });
         }
+        Ok(())
     };
-    let mut blocks = Vec::new();
     for (i, group) in tags.sequence.iter().enumerate() {
         let separator = tags.separator.get(i).map(String::as_str).unwrap_or("");
-        let sequence = group
-            .trim()
-            .split(',')
-            .map(value)
-            .collect::<Result<Vec<_>, _>>()?
-            .join(separator);
-        let quality = if tags.quality.is_empty() {
-            "~".repeat(sequence.chars().count())
+        push_name(out, rec, mate);
+        let sequence = out.len();
+        push_group(out, group, separator)?;
+        let count = |bytes: &[u8]| String::from_utf8_lossy(bytes).chars().count();
+        let length = count(&out[sequence..]);
+        out.extend_from_slice(b"\n+\n");
+        if tags.quality.is_empty() {
+            out.resize(out.len() + length, b'~');
         } else {
-            tags.quality[i]
-                .trim()
-                .split(',')
-                .map(value)
-                .collect::<Result<Vec<_>, _>>()?
-                .join(&"~".repeat(separator.chars().count()))
-        };
-        blocks.push(write_record(&FastqRecord {
-            read_name: Some(header.clone()),
-            read_string: Some(sequence),
-            quality_header: Some(String::new()),
-            quality_string: Some(quality),
-        }));
+            let separator = "~".repeat(separator.chars().count());
+            push_group(out, &tags.quality[i], &separator)?;
+        }
+        out.push(b'\n');
+        ends.push(out.len());
     }
-    Ok(blocks)
+    Ok(())
 }
 
 /// `doWork`, from the writers to the `MATE_NOT_FOUND` check. `strict` is whether
@@ -489,7 +548,7 @@ fn tag_blocks(rec: &BamRecord, mate: Option<u32>, tags: &TagGroups) -> Result<Ve
 /// a mate into a failure, and only once everything has been written.
 pub fn run(
     header: &SamHeader,
-    records: impl IntoIterator<Item = BamRecord>,
+    records: Records,
     opts: &Options,
     strict: bool,
 ) -> (Outputs, Result<(), String>) {
@@ -500,7 +559,7 @@ pub fn run(
 
 fn run_into(
     header: &SamHeader,
-    records: impl IntoIterator<Item = BamRecord>,
+    records: Records,
     opts: &Options,
     strict: bool,
     out: &mut Outputs,
@@ -638,8 +697,23 @@ fn run_into(
         foldhash::HashMap::default();
     // The last read held, kept as it was read: in a queryname-sorted input its mate is the next
     // record, so it is never encoded to wait. It counts as one of `first_seen`'s.
-    let mut last_held: Option<BamRecord> = None;
-    for rec in records {
+    let (mut last_held, mut holding) = (BamRecord::default(), false);
+    // The tags read of a record: they name themselves once, for the whole run.
+    let mut keep: Vec<&'static [u8; 2]> = vec![b"RG"];
+    let groups_of_tags = opts
+        .tags
+        .iter()
+        .flat_map(|t| t.sequence.iter().chain(&t.quality));
+    let named = groups_of_tags.flat_map(|group| group.trim().split(','));
+    for tag in named.chain(opts.clipping_attribute.as_deref()) {
+        if let Ok(tag) = <[u8; 2]>::try_from(tag.as_bytes()) {
+            keep.push(Box::leak(Box::new(tag)));
+        }
+    }
+    let mut records = records.keeping_tags(keep.leak()).lend();
+    let (mut block, mut ends) = (Vec::new(), Vec::new());
+    while records.advance() {
+        let rec = records.current().record;
         if rec.flags & (SECONDARY_ALIGNMENT | SUPPLEMENTARY_ALIGNMENT) != 0
             && !opts.include_non_primary_alignments
         {
@@ -648,46 +722,41 @@ fn run_into(
         if rec.flags & READ_FAILS_VENDOR_QUALITY != 0 && !opts.include_non_pf_reads {
             continue;
         }
-        let group = read_group_of(header, &rec);
+        let group = read_group_of(header, rec);
         let slot = writers.iter().position(|(g, _)| *g == group);
+        let waited;
         let mut mate = None;
         if rec.flags & READ_PAIRED != 0 {
-            let waiting = match last_held.take() {
-                Some(held) if held.read_name == rec.read_name => Some(Err(held)),
-                held => {
-                    last_held = held;
-                    first_seen.remove(rec.read_name.as_str())
-                }
-            };
-            match waiting {
-                // Nothing is written for a read until its mate arrives, tags included.
-                None => {
-                    if let Some(earlier) = last_held.replace(rec) {
-                        let held = earlier
-                            .encode()
-                            .map(Vec::into_boxed_slice)
-                            .map_err(|_| earlier.clone());
-                        first_seen.insert(earlier.read_name.clone(), held);
+            if holding && last_held.read_name == rec.read_name {
+                holding = false;
+                mate = Some(&last_held);
+            } else if let Some(first) = first_seen.remove(rec.read_name.as_str()) {
+                waited = match first {
+                    Ok(encoded) => {
+                        BamRecord::decode(&encoded)
+                            .ok()
+                            .flatten()
+                            .expect("a record decodes from its own encoding")
+                            .0
                     }
-                    continue;
+                    Err(record) => record,
+                };
+                mate = Some(&waited);
+            } else {
+                // Nothing is written for a read until its mate arrives, tags included.
+                std::mem::swap(rec, &mut last_held);
+                if std::mem::replace(&mut holding, true) {
+                    // The record that was held.
+                    let held = rec.encode().map(Vec::into_boxed_slice);
+                    first_seen.insert(rec.read_name.clone(), held.map_err(|_| rec.clone()));
                 }
-                Some(first) => {
-                    mate = Some(match first {
-                        Ok(encoded) => {
-                            BamRecord::decode(&encoded)
-                                .ok()
-                                .flatten()
-                                .expect("a record decodes from its own encoding")
-                                .0
-                        }
-                        Err(record) => record,
-                    })
-                }
+                continue;
             }
         }
-        let (mut read1, mut read2) = (None, None);
-        if let Some(first) = &mate {
-            let rec = &rec;
+        let rec = &*rec;
+        block.clear();
+        let mut pair = None;
+        if let Some(first) = mate {
             let mates = (first.flags & FIRST_OF_PAIR != 0 && rec.flags & SECOND_OF_PAIR != 0)
                 || (rec.flags & FIRST_OF_PAIR != 0 && first.flags & SECOND_OF_PAIR != 0);
             if !mates {
@@ -705,7 +774,8 @@ fn run_into(
                 return Err("java.lang.NullPointerException: Cannot invoke \"picard.sam.SamToFastq$FastqWriters.getFirstOfPair()\" because \"fq\" is null".to_string());
             };
             let set = writers[slot].1;
-            let block = fastq_block(
+            push_block(
+                &mut block,
                 r1,
                 Some(1),
                 opts,
@@ -728,7 +798,9 @@ fn run_into(
                     index
                 }
             };
-            let block = fastq_block(
+            block.clear();
+            push_block(
+                &mut block,
                 r2,
                 Some(2),
                 opts,
@@ -736,14 +808,14 @@ fn run_into(
                 opts.read2_max_bases_to_write,
             )?;
             out.write(second, &block);
-            read1 = Some(r1);
-            read2 = Some(r2);
+            pair = Some([(r1, Some(1)), (r2, Some(2))]);
         } else {
             let Some(slot) = slot else {
                 return Err("java.lang.NullPointerException: Cannot invoke \"picard.sam.SamToFastq$FastqWriters.getUnpaired()\" because \"fq\" is null".to_string());
             };
-            let block = fastq_block(
-                &rec,
+            push_block(
+                &mut block,
+                rec,
                 None,
                 opts,
                 opts.read1_trim,
@@ -753,47 +825,25 @@ fn run_into(
         }
         // `handleAdditionalRecords`.
         if let Some(tags) = &opts.tags {
-            let Some(files) = tag_writers
-                .iter()
-                .find(|(g, _)| *g == group)
-                .map(|(_, f)| f.clone())
-            else {
+            let Some((_, files)) = tag_writers.iter().find(|(g, _)| *g == group) else {
                 continue;
             };
-            let blocks: Vec<(usize, String)> = if rec.flags & READ_PAIRED != 0 {
-                match (read1, read2) {
-                    (Some(r1), Some(r2)) => {
-                        let mut both = Vec::new();
-                        if !tags.sequence.is_empty() {
-                            for (i, b) in tag_blocks(r1, Some(1), tags)?.into_iter().enumerate() {
-                                both.push((files[i], b));
-                            }
-                            for (i, b) in tag_blocks(r2, Some(2), tags)?.into_iter().enumerate() {
-                                both.push((files[i], b));
-                            }
-                        }
-                        both
-                    }
-                    _ => Vec::new(),
-                }
-            } else if tags.sequence.is_empty() {
-                Vec::new()
-            } else {
-                tag_blocks(&rec, None, tags)?
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, b)| (files[i], b))
-                    .collect()
-            };
-            for (file, block) in blocks {
-                out.write(file, &block);
+            block.clear();
+            ends.clear();
+            for (rec, mate) in pair.as_ref().map_or(&[(rec, None)][..], |pair| pair) {
+                push_tag_blocks(&mut block, &mut ends, rec, *mate, tags)?;
+            }
+            let mut from = 0;
+            for (&end, &file) in ends.iter().zip(files.iter().cycle()) {
+                out.write(file, &block[from..end]);
+                from = end;
             }
         }
     }
-    if (!first_seen.is_empty() || last_held.is_some()) && strict {
+    let waiting = first_seen.len() + usize::from(holding);
+    if waiting != 0 && strict {
         return Err(format!(
-            "htsjdk.samtools.SAMFormatException: SAM validation error: ERROR::MATE_NOT_FOUND:Found {} unpaired mates",
-            first_seen.len() + usize::from(last_held.is_some())
+            "htsjdk.samtools.SAMFormatException: SAM validation error: ERROR::MATE_NOT_FOUND:Found {waiting} unpaired mates"
         ));
     }
     Ok(())
@@ -916,7 +966,8 @@ mod tests {
             let text: String = std::iter::once("@HD\tVN:1.6\tSO:unsorted\n".to_string())
                 .chain(names.iter().map(|(n, f)| read(n, *f)))
                 .collect();
-            read_sam_with(&text, ValidationStringency::Lenient).unwrap()
+            let (header, records) = read_sam_with(&text, ValidationStringency::Lenient).unwrap();
+            (header, Records::Decoded(records.into_iter(), None))
         };
         let mut opts = Options::new("in.sam");
         opts.fastq = Some(dir.join("1.fq").display().to_string());
@@ -947,5 +998,32 @@ mod tests {
                 .ends_with(&format!("Found {unpaired} unpaired mates")));
         }
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A read written straight is the one the general way writes, in either direction.
+    #[test]
+    fn a_block_written_straight_is_the_general_one() {
+        let opts = Options::new("in.sam");
+        for flags in [0, READ_NEGATIVE_STRAND] {
+            for (bases, qualities) in [
+                (&b"ACGTNacgtRM"[..], &[0, 93, 40][..]),
+                (b"", b""),
+                (b"A", b""),
+            ] {
+                let rec = BamRecord {
+                    read_name: "read 1".into(),
+                    flags,
+                    read_bases: bases.to_vec(),
+                    base_qualities: qualities.to_vec(),
+                    ..Default::default()
+                };
+                for mate in [None, Some(1), Some(2)] {
+                    let mut block = Vec::new();
+                    push_block(&mut block, &rec, mate, &opts, 0, None).unwrap();
+                    let general = fastq_block(&rec, mate, &opts, 0, None).unwrap();
+                    assert_eq!(block, general.as_bytes());
+                }
+            }
+        }
     }
 }
