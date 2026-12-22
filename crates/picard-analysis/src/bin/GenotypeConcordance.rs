@@ -444,7 +444,8 @@ struct OutputVcf {
     path: String,
     /// Built once, not once per record: building one collects every id the header declares.
     encoder: VcfEncoder<'static>,
-    bgzf: htsjdk_bgzf::BgzfWriter<Vec<u8>>,
+    line: String,
+    bgzf: htsjdk_bgzf::BgzfWriter<std::fs::File>,
     index: TabixIndexCreator,
     /// The CALL file's dictionary, which `setReferenceDictionary` hands the index creator. It
     /// only sizes the bins it allocates, so a contig it lacks is a zero here.
@@ -481,7 +482,8 @@ impl OutputVcf {
                 OUTPUT_VCF_TRUTH_SAMPLE_NAME.to_string(),
             ],
         };
-        let mut bgzf = picard_analysis::output::bgzf_writer(Vec::new());
+        let path = format!("{output}{OUTPUT_VCF_FILE_EXTENSION}");
+        let mut bgzf = picard_analysis::output::bgzf_writer(std::fs::File::create(&path)?);
         bgzf.write_all(header.write().as_bytes())?;
         let lengths = dictionary(call)
             .into_iter()
@@ -491,8 +493,9 @@ impl OutputVcf {
         // encoder if a run ever writes more than one OUTPUT_VCF.
         let header: &'static VcfHeader = Box::leak(Box::new(header));
         Ok(Self {
-            path: format!("{output}{OUTPUT_VCF_FILE_EXTENSION}"),
+            path,
             encoder: VcfEncoder::new(header).with_missing_fields(MissingFields::Allow),
+            line: String::new(),
             bgzf,
             index: TabixIndexCreator::new(TabixFormat::VCF),
             lengths,
@@ -506,23 +509,23 @@ impl OutputVcf {
     #[allow(clippy::too_many_arguments)]
     fn add(
         &mut self,
-        truth: Option<(&VariantContext, &SiteView, VariantType)>,
-        call: Option<(&VariantContext, &SiteView, VariantType)>,
+        truth: Option<(&mut VariantContext, &SiteView, VariantType)>,
+        call: Option<(&mut VariantContext, &SiteView, VariantType)>,
         states: (TruthState, CallState),
         scheme: &[(CallState, [Cell; 11])],
         missing_sites_hom_ref: bool,
         ignore_filter_status: bool,
     ) -> Result<(), Box<dyn std::error::Error>> {
         // "Don't write symbolic alleles to output VCF", tested on the sample's own sub-context.
-        let symbolic = |side: &Option<(&VariantContext, &SiteView, VariantType)>| {
-            side.is_some_and(|(_, _, kind)| kind == VariantType::Symbolic)
+        let symbolic = |side: &Option<(&mut VariantContext, &SiteView, VariantType)>| {
+            (side.as_ref()).is_some_and(|(_, _, kind)| *kind == VariantType::Symbolic)
         };
         if symbolic(&truth) || symbolic(&call) {
             return Ok(());
         }
         let alleles = match normalize_alleles(
-            truth.map(|(_, view, _)| view),
-            call.map(|(_, view, _)| view),
+            truth.as_ref().map(|(_, view, _)| *view),
+            call.as_ref().map(|(_, view, _)| *view),
             ignore_filter_status,
         ) {
             Ok(alleles) => alleles,
@@ -533,35 +536,42 @@ impl OutputVcf {
         }
 
         // The call's record when there is one, else the truth's: position and quality.
-        let (initial, _, _) = call.or(truth).expect("a pair has at least one side");
-        let site_alleles = alleles
-            .site_alleles()
-            .iter()
-            .map(|(bases, is_ref)| allele(bases, *is_ref))
-            .collect::<Vec<_>>();
+        let (initial, _, _) = (call.as_ref().or(truth.as_ref())).expect("at least one side");
+        // Each made once: those of the genotypes are among them.
+        let all: Vec<(&str, Allele)> = (alleles.as_list().into_iter())
+            .map(|(bases, is_ref)| (bases, allele(bases, is_ref)))
+            .collect();
+        // Through a `LinkedHashSet` with the no-call removed, so that a no-call genotype adds nothing
+        // to the record's alleles.
+        let site_alleles = (all.iter().filter(|(_, allele)| !allele.is_no_call()))
+            .map(|(_, allele)| allele.clone())
+            .collect();
         let mut record = VariantContext::new(&initial.contig, initial.start, site_alleles);
         // `computeEndFromAlleles(allAlleles, start)`: the normalised reference's length, which a
         // splice may have made longer than either input's.
         record.stop = initial.start + alleles.all[0].len() as i64 - 1;
         record.log10_p_error = initial.log10_p_error;
 
-        let all = alleles.as_list();
+        let of_genotype = |pair: Vec<&str>| -> Vec<Allele> {
+            let made = |bases: &str| all.iter().find(|(made, _)| *made == bases);
+            pair.into_iter()
+                .map(|bases| made(bases).expect("one of all").1.clone())
+                .collect()
+        };
         record.genotypes = vec![
             genotype(
                 truth.map(|(record, _, _)| record),
                 &self.truth_sample,
                 OUTPUT_VCF_TRUTH_SAMPLE_NAME,
-                &alleles.truth_alleles(),
-                &all,
-                missing_sites_hom_ref,
+                of_genotype(alleles.truth_alleles()),
+                missing_sites_hom_ref.then_some(&all[0].1),
             ),
             genotype(
                 call.map(|(record, _, _)| record),
                 &self.call_sample,
                 OUTPUT_VCF_CALL_SAMPLE_NAME,
-                &alleles.call_alleles(),
-                &all,
-                false,
+                of_genotype(alleles.call_alleles()),
+                None,
             ),
         ]
         .into();
@@ -577,17 +587,17 @@ impl OutputVcf {
             .attributes
             .push((CONTINGENCY_STATE_TAG.to_string(), Value::Str(value)));
 
-        let line = self
-            .encoder
-            .encode(&record)
+        self.line.clear();
+        self.encoder
+            .encode_into(&record, &mut self.line)
             .map_err(|error| format!("{error:?}"))?;
+        self.line.push('\n');
         // `IndexingVariantContextWriter.add`: the position before the line is the feature's.
-        let description = record.contig.clone();
         let feature = FeatureRef {
             contig: &record.contig,
             start: record.start as i32,
             end: record.stop as i32,
-            description: &description,
+            description: &record.contig,
             sequence_length: *self.lengths.get(&record.contig).unwrap_or(&0),
         };
         if let Err(error) = self
@@ -601,8 +611,7 @@ impl OutputVcf {
             );
             std::process::exit(1);
         }
-        self.bgzf.write_all(line.as_bytes())?;
-        self.bgzf.write_all(b"\n")?;
+        self.bgzf.write_all(self.line.as_bytes())?;
         Ok(())
     }
 
@@ -610,7 +619,7 @@ impl OutputVcf {
     /// closed with its empty terminating block, and the `.tbi` is written beside it.
     fn close(mut self) -> Result<(), Box<dyn std::error::Error>> {
         let end = self.bgzf.file_pointer()? as i64;
-        std::fs::write(&self.path, self.bgzf.into_inner()?)?;
+        self.bgzf.into_inner()?;
         let index = self
             .index
             .finish(end)
@@ -626,10 +635,11 @@ impl OutputVcf {
 
 /// One side of a pair as the writer reads it: the record, its sample's view, and its type.
 fn side<'a>(
-    site: Option<&'a VariantContext>,
+    site: &'a mut Option<VariantContext>,
     view: &'a Option<(VariantType, SiteView)>,
-) -> Option<(&'a VariantContext, &'a SiteView, VariantType)> {
-    site.zip(view.as_ref())
+) -> Option<(&'a mut VariantContext, &'a SiteView, VariantType)> {
+    site.as_mut()
+        .zip(view.as_ref())
         .map(|(record, (kind, view))| (record, view, *kind))
 }
 
@@ -643,43 +653,29 @@ fn allele(bases: &str, is_ref: bool) -> Allele {
 
 /// `addToGenotypes`: the input genotype renamed and given the normalised alleles, or a no-call
 /// when that side was not read -- absent, mixed or filtered. `MISSING_SITES_HOM_REF` makes the
-/// truth's no-call a hom-ref instead, which is a second place the flag changes the answer.
+/// truth's no-call a hom-ref instead, which is a second place the flag changes the answer: its
+/// allele is then `missing`.
 fn genotype(
-    record: Option<&VariantContext>,
+    record: Option<&mut VariantContext>,
     input_sample: &str,
     sample: &str,
-    side_alleles: &[(String, bool)],
-    all: &[(String, bool)],
-    missing_sites_hom_ref: bool,
+    side_alleles: Vec<Allele>,
+    missing: Option<&Allele>,
 ) -> Genotype {
-    let alleles = |list: &[(String, bool)]| {
-        list.iter()
-            .map(|(bases, is_ref)| allele(bases, *is_ref))
-            .collect::<Vec<_>>()
-    };
     if let (Some(record), false) = (record, side_alleles.is_empty()) {
         // `new GenotypeBuilder(genotype)` copies every field; only the name and alleles change.
         // The `GT` attribute it adds when the input had none is never needed: a genotype with
         // alleles always has one.
-        let mut copy = record
-            .genotypes
-            .iter()
+        let mut own = std::mem::take(&mut record.genotypes)
+            .into_iter()
             .find(|genotype| genotype.sample_name == input_sample)
-            .cloned()
             .expect("the side's own sample");
-        copy.sample_name = sample.to_string();
-        copy.alleles = alleles(side_alleles);
-        return copy;
+        own.sample_name = sample.to_string();
+        own.alleles = side_alleles;
+        return own;
     }
-    let pair = if missing_sites_hom_ref {
-        vec![all[0].clone(), all[0].clone()]
-    } else {
-        vec![
-            (NO_CALL_STRING.to_string(), false),
-            (NO_CALL_STRING.to_string(), false),
-        ]
-    };
-    Genotype::new(sample, alleles(&pair))
+    let allele = missing.cloned().unwrap_or_else(Allele::no_call);
+    Genotype::new(sample, vec![allele.clone(), allele])
 }
 
 fn metrics_file<B: MetricBean>(beans: Vec<B>) -> String {
@@ -817,7 +813,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     loop {
         // `PairedVariantSubContextIterator`: whichever side is behind is taken alone, and a tie
         // takes both.
-        let (truth_site, call_site) = match (truth_records.peek(), call_records.peek()) {
+        let (mut truth_site, mut call_site) = match (truth_records.peek(), call_records.peek()) {
             (Some(l), Some(r)) => match key(l).cmp(&key(r)) {
                 std::cmp::Ordering::Equal => (truth_records.next(), call_records.next()),
                 std::cmp::Ordering::Less => (truth_records.next(), None),
@@ -827,10 +823,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             (None, Some(_)) => (None, call_records.next()),
             (None, None) => break,
         };
-        let (truth_site, call_site) = (truth_site.as_ref(), call_site.as_ref());
-
-        let truth_view = truth_site.and_then(|record| sub_context(record, &truth_sample));
-        let call_view = call_site.and_then(|record| sub_context(record, &call_sample));
+        let truth_view = truth_site
+            .as_ref()
+            .and_then(|record| sub_context(record, &truth_sample));
+        let call_view = call_site
+            .as_ref()
+            .and_then(|record| sub_context(record, &call_sample));
         let truth_type = truth_view
             .as_ref()
             .map_or(VariantType::NoVariation, |(kind, _)| *kind);
@@ -874,8 +872,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         if let Some(writer) = vcf_writer.as_mut() {
             after_reading(writer.add(
-                side(truth_site, &truth_view),
-                side(call_site, &call_view),
+                side(&mut truth_site, &truth_view),
+                side(&mut call_site, &call_view),
                 (truth_state, call_state),
                 scheme,
                 missing_sites_hom_ref,
