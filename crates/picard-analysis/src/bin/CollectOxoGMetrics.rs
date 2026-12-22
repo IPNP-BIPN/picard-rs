@@ -109,15 +109,6 @@ struct Calculator {
     counts: Counts,
 }
 
-/// `SequenceUtil.reverseComplement`, which upper-cases as it complements.
-fn reverse_complement(bases: &[u8]) -> Vec<u8> {
-    bases
-        .iter()
-        .rev()
-        .map(|b| htsjdk_bam::sequence::complement(b.to_ascii_uppercase()))
-        .collect()
-}
-
 /// The library a record's read group names, or the NullPointerException a record without one
 /// raises in `computeAlleleFraction`.
 fn library_of(group: Option<&htsjdk_bam::header::ReadGroup>) -> &str {
@@ -138,17 +129,93 @@ const CHUNK: usize = 64;
 /// their complements over a `G`.
 const COUNTED: [(u8, bool); 4] = [(b'A', false), (b'C', false), (b'T', true), (b'G', true)];
 
-/// A run of loci, what `computeAlleleFraction` asks of each counted as the reads go by.
+/// A run of loci, what `computeAlleleFraction` asks of each counted as the reads go by. The sets of
+/// loci have a bit for each.
 struct Chunk {
-    /// The place in the calculators of each locus that may be a site, and whether its reference
-    /// base is a `G`.
-    places: [Option<(u32, bool)>; CHUNK],
-    /// Whether a read aligns a base there.
-    covered: [bool; CHUNK],
-    /// By library, then by locus: the reads of each of [`COUNTED`] that are controls and those
-    /// that may be oxidated.
-    counts: Vec<[[u32; CHUNK]; 8]>,
+    /// The loci that may be sites, those of them over a `G`, and the place of each in the
+    /// calculators.
+    sites: u64,
+    over_g: u64,
+    places: [u32; CHUNK],
+    /// The loci a read aligns a base to.
+    covered: u64,
+    /// By library.
+    counts: Vec<Counted>,
     faults: Vec<(usize, Fault)>,
+}
+
+/// By locus, the reads of each of [`COUNTED`] that are controls and those that may be oxidated.
+#[derive(Clone)]
+struct Counted {
+    /// A byte each, so that the compiler counts sixteen loci at a time.
+    few: [[u8; CHUNK]; 8],
+    /// How many reads those are of.
+    reads: u8,
+    /// Those of the reads before, where there are more than a byte counts.
+    more: Option<Box<[[u32; CHUNK]; 8]>>,
+}
+
+impl Counted {
+    /// Counts a read's `letters`, 0 where it has none to count.
+    fn add(&mut self, letters: &[u8; CHUNK], oxidated: [usize; 2]) {
+        if self.reads == u8::MAX {
+            let more = self.more.get_or_insert_with(|| Box::new([[0; CHUNK]; 8]));
+            for (more, few) in more.iter_mut().zip(&mut self.few) {
+                for (more, few) in more.iter_mut().zip(few) {
+                    *more += u32::from(std::mem::take(few));
+                }
+            }
+            self.reads = 0;
+        }
+        self.reads += 1;
+        for (which, &(counted, over_g)) in COUNTED.iter().enumerate() {
+            let few = &mut self.few[2 * which + oxidated[usize::from(over_g)]];
+            for (n, &letter) in few.iter_mut().zip(letters) {
+                *n += u8::from(letter == counted);
+            }
+        }
+    }
+
+    fn at(&self, which: usize, locus: usize) -> i64 {
+        let more = self.more.as_ref().map_or(0, |more| more[which][locus]);
+        i64::from(more) + i64::from(self.few[which][locus])
+    }
+}
+
+/// The set of `length` loci from `first`.
+fn loci(first: usize, length: usize) -> u64 {
+    (u64::MAX >> (CHUNK - length)) << first
+}
+
+/// The place of each context spelled with `A`, `C`, `G` and `T` alone, two bits a base.
+struct Codes(Vec<Option<u32>>);
+
+impl Codes {
+    /// `None` for contexts too long for a table of all.
+    fn new<'a>(size: usize, contexts: impl Iterator<Item = &'a str>) -> Option<Codes> {
+        let mut places = (size <= 9).then(|| vec![None; 1 << (2 * size)])?;
+        for (place, context) in contexts.enumerate() {
+            if let Some(code) = Codes::of(context.bytes()) {
+                places[code] = Some(place as u32);
+            }
+        }
+        Some(Codes(places))
+    }
+
+    fn of(bases: impl Iterator<Item = u8>) -> Option<usize> {
+        let mut code = 0;
+        for base in bases {
+            let base = match base {
+                b'A' => 0,
+                b'C' => 1,
+                b'G' => 2,
+                b'T' => 3,
+                _ => return None,
+            };
+            code = code << 2 | base;
+        }
+        Some(code)
+    }
 }
 
 /// What a read lacks that `computeAlleleFraction` needs of it, which fails the run only where its
@@ -319,53 +386,74 @@ fn main() {
                 .and_then(|(_, list)| list.iter().position(|c| c.library == library))
         })
         .collect();
-    // The place in `calculators` of a locus, unless something keeps it from being a site.
-    let place = |(sequence, position): (i32, i32),
-                 reference: &mut Spots,
-                 context: &mut Vec<u8>|
-     -> Option<(u32, bool)> {
-        if let Some(m) = &mask {
-            if !m.get(sequence, position) {
-                return None;
+    let names = calculators.iter().map(|(context, _)| context.as_str());
+    let codes = Codes::new(size as usize, names);
+    // The place in `calculators` of a locus over a `C` or a `G`, unless something keeps it from being
+    // a site.
+    let place =
+        |(sequence, position): (i32, i32), window: &[u8], context: &mut Vec<u8>| -> Option<u32> {
+            if let Some(m) = &mask {
+                if !m.get(sequence, position) {
+                    return None;
+                }
             }
-        }
-        let (sequence, pos) = (sequence as usize, position as usize);
-        if pos <= context_size || pos > reference.length(sequence).checked_sub(context_size)? {
-            return None;
-        }
-        let index = pos - 1;
-        let window = reference
-            .get(sequence, index - context_size..index + context_size + 1)
-            .expect("bases of the contig");
-        let base = window[context_size].to_ascii_uppercase();
-        if base != b'C' && base != b'G' {
-            return None;
-        }
-        if let Some(db) = &db_snp {
-            if db.is_db_snp_site(&contigs.names()[sequence], position) {
-                return None;
+            if let Some(db) = &db_snp {
+                if db.is_db_snp_site(&contigs.names()[sequence as usize], position) {
+                    return None;
+                }
             }
-        }
-        if base == b'C' {
+            let over_c = window[context_size] == b'C';
+            let complement = htsjdk_bam::sequence::complement;
+            let code = match over_c {
+                true => Codes::of(window.iter().copied()),
+                false => Codes::of(window.iter().rev().map(|&base| complement(base))),
+            };
+            if let (Some(codes), Some(code)) = (&codes, code) {
+                return codes.0[code];
+            }
             context.clear();
-            context.extend(window.iter().map(|b| b.to_ascii_uppercase()));
-        } else {
-            *context = reverse_complement(window);
-        }
-        // A window that is not ASCII is looked up as the String it decodes to.
-        let found = if context.is_ascii() {
-            context_index.get(context.as_slice())
-        } else {
-            context_index.get(String::from_utf8_lossy(&context[..]).as_bytes())
+            match over_c {
+                true => context.extend_from_slice(window),
+                false => context.extend(window.iter().rev().map(|&base| complement(base))),
+            }
+            // A window that is not ASCII is looked up as the String it decodes to.
+            let found = if context.is_ascii() {
+                context_index.get(context.as_slice())
+            } else {
+                context_index.get(String::from_utf8_lossy(&context[..]).as_bytes())
+            };
+            found.map(|&found| found as u32)
         };
-        found.map(|&found| (found as u32, base == b'G'))
+    // The loci from `first` that may be sites, those of them over a `G`, and their places.
+    let places = |(sequence, first): (i32, i32), reference: &mut Spots, context: &mut Vec<u8>| {
+        let (mut sites, mut over_g, mut places) = (0u64, 0u64, [0; CHUNK]);
+        // Those with a context on either side, from 0.
+        let (first, length) = (i64::from(first) - 1, reference.length(sequence as usize));
+        let from = first.max(context_size as i64) as usize;
+        let to = (first + CHUNK as i64).min(length as i64 - context_size as i64);
+        if to > from as i64 {
+            let window = from - context_size..to as usize + context_size;
+            let bases = reference.get(sequence as usize, window);
+            let bases = bases.expect("bases of the contig").to_ascii_uppercase();
+            for (window, index) in bases.windows(2 * context_size + 1).zip(from..) {
+                let base = window[context_size];
+                if base != b'C' && base != b'G' {
+                    continue;
+                }
+                let locus = (index as i64 - first) as usize;
+                if let Some(place) = place((sequence, index as i32 + 1), window, context) {
+                    sites |= 1 << locus;
+                    over_g |= u64::from(base == b'G') << locus;
+                    places[locus] = place;
+                }
+            }
+        }
+        (sites, over_g, places)
     };
-    // One locus, counted into `calculators`: whether it was a site.
+    // One site, counted into `calculators`.
     let libraries = calculators.first().map_or(0, |(_, list)| list.len());
     let count = |calculators: &mut Vec<(String, Vec<Calculator>)>, chunk: &Chunk, i: usize| {
-        let Some((found, over_g)) = chunk.places[i].filter(|_| chunk.covered[i]) else {
-            return false;
-        };
+        let over_g = chunk.over_g >> i & 1 == 1;
         let faults = || chunk.faults.iter().filter(|(at, _)| *at == i);
         match faults().find(|fault| fault.1 != Fault::BaseLater) {
             Some((_, Fault::Quality)) => panic!("a quality for every aligned base"),
@@ -376,13 +464,13 @@ fn main() {
             None => assert!(faults().next().is_none(), "a base for every aligned base"),
         }
         // computeAlleleFraction, every library's calculator at once.
-        let calculators = &mut calculators[found as usize].1;
+        let calculators = &mut calculators[chunk.places[i] as usize].1;
         for (calculator, counts) in calculators.iter_mut().zip(&chunk.counts) {
             let first = 4 * usize::from(over_g);
-            let counts: [u32; 4] = std::array::from_fn(|which| counts[first + which][i]);
+            let counts: [i64; 4] = std::array::from_fn(|which| counts.at(first + which, i));
             if counts != [0; 4] {
                 calculator.sites += 1;
-                let [control_a, oxidated_a, control_c, oxidated_c] = counts.map(i64::from);
+                let [control_a, oxidated_a, control_c, oxidated_c] = counts;
                 let c = &mut calculator.counts;
                 if over_g {
                     c.ref_g_control_a += control_a;
@@ -397,7 +485,6 @@ fn main() {
                 }
             }
         }
-        true
     };
     // A quality is compared as the signed byte it is in Java; none reaches more than 127.
     let lowest_counted = i8::try_from(minimum_quality.max(i64::from(i8::MIN))).ok();
@@ -421,18 +508,24 @@ fn main() {
                 if (sequence, first) >= until {
                     break;
                 }
-                for i in 0..CHUNK {
-                    if (sequence, first + i as i32) >= until {
-                        return false;
+                let chunk = entry.get_mut();
+                // The loci of it before `until`.
+                let done = match i64::from(until.1) - i64::from(first) {
+                    left if sequence == until.0 && left < CHUNK as i64 => loci(0, left as usize),
+                    _ => u64::MAX,
+                };
+                let mut left = chunk.covered & chunk.sites & done;
+                while left != 0 {
+                    count(calculators, chunk, left.trailing_zeros() as usize);
+                    *sites += 1;
+                    if *sites >= stop_after {
+                        return true;
                     }
-                    let chunk = entry.get_mut();
-                    if count(calculators, chunk, i) {
-                        *sites += 1;
-                        if *sites >= stop_after {
-                            return true;
-                        }
-                    }
-                    chunk.covered[i] = false;
+                    left &= left - 1;
+                }
+                if done != u64::MAX {
+                    chunk.covered &= !done;
+                    return false;
                 }
                 entry.remove();
             }
@@ -501,16 +594,24 @@ fn main() {
                     let offset = (block.read_start + i - 1) as usize;
                     i += length as i32;
                     let sequence = record.reference_index;
-                    let chunk = chunks.entry((sequence, key)).or_insert_with(|| Chunk {
-                        places: std::array::from_fn(|i| {
-                            let position = key * CHUNK as i32 + i as i32;
-                            place((sequence, position), &mut reference, &mut context)
-                        }),
-                        covered: [false; CHUNK],
-                        counts: vec![[[0; CHUNK]; 8]; libraries],
-                        faults: Vec::new(),
+                    let chunk = chunks.entry((sequence, key)).or_insert_with(|| {
+                        let start = (sequence, key * CHUNK as i32);
+                        let (sites, over_g, places) = places(start, &mut reference, &mut context);
+                        let none = Counted {
+                            few: [[0; CHUNK]; 8],
+                            reads: 0,
+                            more: None,
+                        };
+                        Chunk {
+                            sites,
+                            over_g,
+                            places,
+                            covered: 0,
+                            counts: vec![none; libraries],
+                            faults: Vec::new(),
+                        }
                     });
-                    chunk.covered[first..first + length].fill(true);
+                    chunk.covered |= loci(first, length);
                     // The bases that have all that is asked of them, then those that lack something.
                     let whole = match library {
                         Some(Some(_)) => covered.saturating_sub(offset).min(length),
@@ -533,18 +634,15 @@ fn main() {
                     else {
                         continue;
                     };
-                    // Each base in its own pass, which the compiler turns into vectors.
-                    for (which, &(counted, over_g)) in COUNTED.iter().enumerate() {
-                        let which = 2 * which + oxidated[usize::from(over_g)];
-                        let counts = &mut chunk.counts[library][which][first..first + whole];
-                        let bases = bases[offset..offset + whole].iter();
-                        for (n, (&base, &quality)) in counts
-                            .iter_mut()
-                            .zip(bases.zip(&read[offset..offset + whole]))
-                        {
-                            *n += u32::from((base == counted) & (quality as i8 >= minimum));
-                        }
+                    let mut letters = [0; CHUNK];
+                    let bases = bases[offset..offset + whole].iter();
+                    for (letter, (&base, &quality)) in letters[first..]
+                        .iter_mut()
+                        .zip(bases.zip(&read[offset..offset + whole]))
+                    {
+                        *letter = if quality as i8 >= minimum { base } else { 0 };
                     }
+                    chunk.counts[library].add(&letters, oxidated);
                 }
             }
         }
