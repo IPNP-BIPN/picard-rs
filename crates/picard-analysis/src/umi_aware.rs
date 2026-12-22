@@ -45,7 +45,8 @@ use crate::mark_duplicates::{Options, Record, ScoringStrategy, Tally};
 
 /// `UmiUtil.ALLOWED_UMI`: `^[ATCGNatcgn-]*$`.
 fn allowed_umi(umi: &str) -> bool {
-    umi.bytes().all(|b| b"ATCGNatcgn-".contains(&b))
+    (umi.bytes())
+        .all(|b| matches!(b | 0x20, b'a' | b't' | b'c' | b'g' | b'n') && b >= b'A' || b == b'-')
 }
 
 /// What `getStrand` can say of a read.
@@ -205,9 +206,9 @@ fn integer_hash_order(first_seen: &[usize]) -> Vec<usize> {
 }
 
 /// `UmiMetrics.effectiveNumberOfBases`: Shannon entropy over a `Histogram`'s bins, in base four.
-fn effective_number_of_bases(histogram: &BTreeMap<String, f64>) -> f64 {
-    let total: f64 = histogram.values().sum();
-    let entropy = kahan_sum(histogram.values().map(|value| {
+fn effective_number_of_bases(histogram: &[f64]) -> f64 {
+    let total: f64 = histogram.iter().sum();
+    let entropy = kahan_sum(histogram.iter().map(|value| {
         let p = value / total;
         -p * jmath::math::log(p)
     }));
@@ -228,8 +229,8 @@ pub struct UmiMetrics {
     pub inferred_umi_entropy: f64,
     pub umi_base_qualities: f64,
     pub pct_umi_with_n: f64,
-    observed_umis: BTreeMap<String, f64>,
-    inferred_umis: BTreeMap<String, f64>,
+    /// How often each UMI was observed, and how often it was inferred.
+    umis: foldhash::HashMap<String, [i64; 2]>,
     observed_umi_bases: i64,
     observed_umi_with_ns: i64,
     total_observed_umis_without_ns: i64,
@@ -245,12 +246,20 @@ impl UmiMetrics {
 
     /// `calculateDerivedFields`.
     fn calculate_derived_fields(&mut self) {
-        self.observed_unique_umis = self.observed_umis.len() as i64;
-        self.inferred_unique_umis = self.inferred_umis.len() as i64;
+        // In the order of the `TreeMap` of a `Histogram`, which the sums are taken in.
+        let mut umis: Vec<(String, [i64; 2])> =
+            std::mem::take(&mut self.umis).into_iter().collect();
+        umis.sort_unstable();
+        let [observed, inferred] = [0, 1].map(|which| -> Vec<f64> {
+            let counts = umis.iter().map(|(_, counts)| counts[which]);
+            counts.filter(|&n| n > 0).map(|n| n as f64).collect()
+        });
+        self.observed_unique_umis = observed.len() as i64;
+        self.inferred_unique_umis = inferred.len() as i64;
         self.pct_umi_with_n = self.observed_umi_with_ns as f64
             / (self.observed_umi_with_ns as f64 + self.total_observed_umis_without_ns as f64);
-        self.observed_umi_entropy = effective_number_of_bases(&self.observed_umis);
-        self.inferred_umi_entropy = effective_number_of_bases(&self.inferred_umis);
+        self.observed_umi_entropy = effective_number_of_bases(&observed);
+        self.inferred_umi_entropy = effective_number_of_bases(&inferred);
         self.umi_base_qualities = f64::from(
             htsjdk_bam::quality_util::phred_score_from_error_probability(
                 self.observed_base_errors as f64 / self.observed_umi_bases as f64,
@@ -259,16 +268,17 @@ impl UmiMetrics {
     }
 
     fn add_umi_observation(&mut self, observed: &str, inferred: &str) {
-        for (umis, umi) in [
-            (&mut self.observed_umis, observed),
-            (&mut self.inferred_umis, inferred),
-        ] {
-            match umis.get_mut(umi) {
-                Some(count) => *count += 1.0,
-                None => {
-                    umis.insert(umi.to_string(), 1.0);
-                }
+        let mut count = |umi: &str, by: [i64; 2]| match self.umis.get_mut(umi) {
+            Some(counts) => *counts = [counts[0] + by[0], counts[1] + by[1]],
+            None => {
+                self.umis.insert(umi.to_string(), by);
             }
+        };
+        if observed == inferred {
+            count(observed, [1, 1]);
+        } else {
+            count(observed, [1, 0]);
+            count(inferred, [0, 1]);
         }
         self.observed_umi_bases += observed.len() as i64;
         self.total_observed_umis_without_ns += 1;
