@@ -20,7 +20,8 @@ use picard_analysis::combine_genotyping_array_vcfs::{
 use picard_analysis::fingerprint::reference_path;
 use picard_analysis::metrics_cli::{thrown, Args};
 use picard_analysis::vcf_io::{
-    die, header_dictionary, is_compressed_vcf, unroll_paths, Record, VcfReader, VcfWriter,
+    allele_indices, chromosome_counts, cut, die, fields, header_dictionary, is_compressed_vcf,
+    raw_columns, unroll_paths, with_info, Record, VcfReader, VcfWriter,
 };
 
 /// `sampleSpecificHeaders` at 3.4.0.
@@ -118,6 +119,70 @@ fn agrees(first: &VariantContext, other: &VariantContext) -> bool {
         && first.alleles == other.alleles
         && first.attributes.len() == other.attributes.len()
         && (first.attributes.iter().zip(&other.attributes)).all(attributes)
+}
+
+/// The line [`merge`]'s record is written as, off the inputs' own lines where they plainly agree;
+/// `None` where only the records can tell. `order` has each output sample's input, and its place
+/// among that input's samples.
+fn merged_line(step: &[Record], order: &[(usize, usize)]) -> Option<String> {
+    let lines: Vec<([&str; 9], Vec<&str>)> = (step.iter())
+        .map(|record| {
+            let (columns, samples) = raw_columns(record.raw.as_deref()?)?;
+            Some((columns, fields(samples, b'\t').collect()))
+        })
+        .collect::<Option<_>>()?;
+    let [contig, start, id, reference, alternates, .., info, format] = lines[0].0;
+    fn key(field: &str) -> &str {
+        cut(field, b'=').map_or(field, |(key, _)| key)
+    }
+    let agree = |other: &[&str; 9]| {
+        other[..5] == [contig, start, id, reference, alternates]
+            && other[8] == format
+            && fields(info, b';').count() == fields(other[7], b';').count()
+            && fields(info, b';')
+                .zip(fields(other[7], b';'))
+                .all(|(first, second)| {
+                    key(first) == key(second)
+                        && key(first) != DEPTH_KEY
+                        && (first == second || !attribute_must_agree(key(first)))
+                })
+    };
+    if alternates == "." || !lines.iter().all(|(columns, _)| agree(columns)) {
+        return None;
+    }
+    let mut qualities = lines.iter().map(|(columns, _)| columns[5]);
+    let quality = qualities.find(|quality| *quality != ".").unwrap_or(".");
+    let applied: Vec<&str> = (lines.iter().map(|(columns, _)| columns[6]))
+        .filter(|filter| *filter != ".")
+        .collect();
+    let mut filters: Vec<&str> = (applied.iter().flat_map(|filter| filter.split(';')))
+        .filter(|filter| *filter != "PASS")
+        .collect();
+    filters.sort_unstable();
+    filters.dedup();
+    let filter = match (applied.is_empty(), filters.is_empty()) {
+        (true, _) => ".".to_string(),
+        (false, true) => "PASS".to_string(),
+        (false, false) => filters.join(";"),
+    };
+    let samples = order.iter().map(|&(file, at)| lines[file].1[at]);
+    let genotypes = samples
+        .clone()
+        .map(|sample| cut(sample, b':').map_or(sample, |(gt, _)| gt));
+    let counts = chromosome_counts(
+        step[0].variant.alleles.len() - 1,
+        genotypes.flat_map(allele_indices).flatten(),
+    );
+    let info = with_info(info, &counts);
+    let mut line = [
+        contig, start, id, reference, alternates, quality, &filter, &info, format,
+    ]
+    .join("\t");
+    for sample in samples {
+        line.push('\t');
+        line.push_str(sample);
+    }
+    Some(line)
 }
 
 /// `merge`.
@@ -244,6 +309,26 @@ fn main() {
     let written = |error| format!("htsjdk.samtools.SAMException: {error}");
     let mut writer = VcfWriter::create(&output, &header, index, MissingFields::default())
         .unwrap_or_else(|e| die(&written(e)));
+    // Lines are merged as text where the output is, and has the counts' ids.
+    let mut order = Vec::new();
+    let counted = ["AC", "AF", "AN"].iter().all(|id| header.has_info_line(id));
+    if counted && !lower.ends_with(".bcf") {
+        for file in &mut files {
+            let samples = file.file.header.samples.clone();
+            file.raw_lines(&VcfHeader {
+                lines: header.lines.clone(),
+                samples,
+            });
+        }
+        let place = |name: &String| {
+            let places = files.iter().map(|file| {
+                let samples = &file.file.header.samples;
+                samples.iter().position(|sample| sample == name)
+            });
+            places.enumerate().find_map(|(file, at)| Some((file, at?)))
+        };
+        order = header.samples.iter().filter_map(place).collect();
+    }
     // The inputs are read in step, a record from each in turn, and whatever throws inside the
     // writer's try-with-resources is thrown after the writer is closed.
     let mut failure: Option<String> = None;
@@ -265,13 +350,21 @@ fn main() {
             }
             break;
         }
-        match merge(current.into_iter().flatten().collect()) {
+        let mut step: Vec<Record> = current.into_iter().flatten().collect();
+        let line = merged_line(&step, &order);
+        let merged = if line.is_some() {
+            Ok(step.swap_remove(0).variant)
+        } else {
+            let decoded = step.into_iter().zip(&files);
+            merge(decoded.map(|(record, file)| file.decoded(record)).collect())
+        };
+        match merged {
             Ok(vc) => {
                 let record = Record {
                     variant: vc,
                     lazy_genotypes: None,
                     fully_decoded: false,
-                    raw: None,
+                    raw: line,
                     calls: None,
                 };
                 if let Err(e) = writer.add(&record) {

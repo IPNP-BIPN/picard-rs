@@ -41,7 +41,7 @@ use htsjdk_vcf::header::{HeaderLine, VcfHeader};
 use htsjdk_vcf::header_parse::VcfVersion;
 use htsjdk_vcf::reader::{read_vcf, GenotypeParsing, ReadFailure, VcfFile};
 use htsjdk_vcf::record_parse::{split_condensed, NUM_STANDARD_FIELDS};
-use htsjdk_vcf::variant::{Genotype, VariantContext};
+use htsjdk_vcf::variant::{format_vcf_double, Genotype, VariantContext};
 
 /// One record as the codec hands it over: decoded, plus the block it would copy if nothing decodes
 /// it first.
@@ -1564,6 +1564,63 @@ fn are_whole(list: &str) -> bool {
     digits > 0
 }
 
+/// The columns of a [`Record::raw`] line up to FORMAT, and the samples' after it.
+pub fn raw_columns(line: &str) -> Option<([&str; 9], &str)> {
+    let mut rest = line;
+    let mut columns = [""; 9];
+    for column in &mut columns {
+        (*column, rest) = cut(rest, b'\t')?;
+    }
+    Some((columns, rest))
+}
+
+/// The INFO of a [`Record::raw`] line with `values` put in it, both in the order of their keys.
+pub fn with_info(info: &str, values: &[(&str, String)]) -> String {
+    fn put(out: &mut String, parts: [&str; 3]) {
+        if !out.is_empty() {
+            out.push(';');
+        }
+        out.extend(parts);
+    }
+    let mut out = String::with_capacity(info.len() + 64);
+    let mut values = values.iter().peekable();
+    for field in fields(info, b';').filter(|field| *field != ".") {
+        let key = cut(field, b'=').map_or(field, |(key, _)| key);
+        let mut replaced = false;
+        while let Some((new, value)) = values.next_if(|(new, _)| *new <= key) {
+            put(&mut out, [new, "=", value]);
+            replaced = *new == key;
+        }
+        if !replaced {
+            put(&mut out, [field, "", ""]);
+        }
+    }
+    for (new, value) in values {
+        put(&mut out, [new, "=", value]);
+    }
+    out
+}
+
+/// `VariantContextUtils.calculateChromosomeCounts` as the encoder writes it, over the alleles
+/// `called` by their place in a record of `alternates` alternate alleles.
+pub fn chromosome_counts(
+    alternates: usize,
+    called: impl Iterator<Item = usize>,
+) -> [(&'static str, String); 3] {
+    let mut counts = vec![0u32; alternates + 1];
+    called.for_each(|allele| counts[allele] += 1);
+    let total: u32 = counts.iter().sum();
+    let frequency = |count: &u32| f64::from(*count) / f64::from(total.max(1));
+    let list = |texts: Vec<String>| texts.join(",");
+    let alternates = &counts[1..];
+    let frequencies = alternates.iter().map(frequency).map(format_vcf_double);
+    [
+        ("AC", list(alternates.iter().map(u32::to_string).collect())),
+        ("AF", list(frequencies.collect())),
+        ("AN", total.to_string()),
+    ]
+}
+
 /// `value` in decimal, as `Display` writes it, for one written many times a record.
 pub fn push_int(out: &mut String, value: i64) {
     let mut digits = [0u8; 20];
@@ -2386,6 +2443,26 @@ impl VcfReader {
         if let Source::Text(source) = &mut self.source {
             source.raw = RawTypes::new(&self.file.header, output, !source.copied());
         }
+    }
+
+    /// `record` with its INFO and genotypes, where only its line was kept.
+    pub fn decoded(&self, record: Record) -> Record {
+        let (Some(line), Source::Text(source)) = (&record.raw, &self.source) else {
+            return record;
+        };
+        let read = decode_at(
+            &self.file,
+            &htsjdk_vcf::record_parse::InfoTypes::new(&self.file.header),
+            &source.samples,
+            source.sorted,
+            source.lazy,
+            source.genotypes.as_ref(),
+            0,
+            line.as_bytes(),
+            0,
+            None,
+        );
+        read.ok().flatten().expect("a line the grammar proved")
     }
 
     /// [`VcfReader::raw_lines`] for a tool that writes no record: the lines are checked and
@@ -3259,6 +3336,29 @@ mod tests {
             }
         }
         assert!(taken > 15_000 && refused > 5_000, "{taken} {refused}");
+    }
+
+    #[test]
+    fn values_are_put_in_info_by_their_keys() {
+        let put = |info: &str, values: &[(&str, &str)]| {
+            let values: Vec<_> = values.iter().map(|(k, v)| (*k, v.to_string())).collect();
+            with_info(info, &values)
+        };
+        let counts = [("AC", "1"), ("AF", "0.500"), ("AN", "2")];
+        assert_eq!(put(".", &counts), "AC=1;AF=0.500;AN=2");
+        assert_eq!(put("AC=0;AF=x;AN=9;DB", &counts), "AC=1;AF=0.500;AN=2;DB");
+        assert_eq!(
+            put("AA=1;AE;B=2", &counts),
+            "AA=1;AC=1;AE;AF=0.500;AN=2;B=2"
+        );
+        assert_eq!(
+            put("AC;zz=1", &[("AC", "3"), ("zzz", "4")]),
+            "AC=3;zz=1;zzz=4"
+        );
+        let counts = chromosome_counts(2, [0, 2, 2, 1].into_iter());
+        assert_eq!(with_info("AN=1", &counts), "AC=1,2;AF=0.250,0.500;AN=4");
+        let counts = chromosome_counts(1, std::iter::empty());
+        assert_eq!(with_info(".", &counts), "AC=0;AF=0.00;AN=0");
     }
 
     /// Genotypes the codec parses, because the samples are not in order: taken where the encoder
