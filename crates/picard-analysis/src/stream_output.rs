@@ -394,17 +394,17 @@ impl Output {
         }
     }
 
-    /// `getFilename()`: a BAM writer's absolute path as a URI, a SAM writer's as a path, neither
-    /// with its links resolved.
+    /// `getFilename()`: a BAM writer's absolute path as a URI, its links not resolved, and `null`
+    /// for a SAM writer, which `SAMFileWriterFactory.makeSAMWriter` makes on a stream.
     /// shortcut: the URI is not percent-encoded; encode it once a path with a space matters.
     fn writer_name(&self) -> String {
+        if matches!(self.sink, Some(Sink::Sam(..))) {
+            return "null".to_string();
+        }
         let absolute = std::path::absolute(&self.path)
             .map(|p| p.display().to_string())
             .unwrap_or_else(|_| self.path.clone());
-        match self.sink {
-            Some(Sink::Sam(..)) => absolute,
-            _ => format!("file://{absolute}"),
-        }
+        format!("file://{absolute}")
     }
 
     /// Ends a run that threw after the records written so far: the file as htsjdk's unclosed

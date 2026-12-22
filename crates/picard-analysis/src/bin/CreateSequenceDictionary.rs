@@ -168,6 +168,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
         std::process::exit(1);
     }
+    // `IOUtil.openFileForReading`.
+    if std::fs::File::open(&reference).is_err() {
+        picard_analysis::metrics_cli::thrown(&format!(
+            "htsjdk.samtools.SAMException: Error opening file: {}",
+            picard_analysis::fingerprint::reference_path(&reference)
+        ));
+    }
 
     let truncate = arg(&args, "TRUNCATE_NAMES_AT_WHITESPACE=")
         .is_none_or(|v| picard_analysis::args::is_true(&v));
@@ -184,10 +191,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // `getHtsPath().getURIString()`: the path made absolute against the working directory, its
         // links left as they are, as a `file://` URI.
         // shortcut: the URI is not percent-encoded; encode it once a path with a space matters.
-        None => {
-            std::fs::metadata(&reference)?;
-            format!("file://{}", std::path::absolute(&reference)?.display())
-        }
+        None => format!("file://{}", std::path::absolute(&reference)?.display()),
     };
 
     if !truncate {

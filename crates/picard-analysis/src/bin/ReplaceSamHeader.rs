@@ -34,7 +34,9 @@ use htsjdk_bam::header::SamHeader;
 use htsjdk_bam::text_parse::ValidationStringency;
 use picard_analysis::args::arg;
 use picard_analysis::bam_stream::Input;
-use picard_analysis::stream_output::{write_side_files, Output};
+use picard_analysis::stream_output::{
+    check_file_is_readable, check_file_is_writable, write_side_files, Output,
+};
 
 /// Read a SAM or BAM, told apart by the gzip magic as `SamReaderFactory` tells them apart: whether
 /// it is a BAM, and the input, its records not validated.
@@ -172,6 +174,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map(|value| picard_analysis::args::is_true(&value))
         .unwrap_or(false);
 
+    check_file_is_readable(&input)
+        .and_then(|()| check_file_is_readable(&header_path))
+        .and_then(|()| check_file_is_writable(&output))
+        .unwrap_or_else(|e| picard_analysis::metrics_cli::thrown(&e));
     // `doWork` reads HEADER first; a BAM INPUT then goes to `reheaderBamFile`, which asserts it is
     // writable and that its last block is a valid one, compares the sort orders on the header
     // alone, and copies the record blocks without inflating them. Anything else, and a header that

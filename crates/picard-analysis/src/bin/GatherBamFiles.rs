@@ -17,7 +17,9 @@ use htsjdk_bam::header::SamHeader;
 use htsjdk_bam::record::BamRecord;
 use htsjdk_bam::sam_file::read_sam;
 use picard_analysis::gather_bam_files::gather_bam_files_to;
-use picard_analysis::stream_output::{index_path, write_side_files, Output};
+use picard_analysis::stream_output::{
+    check_file_is_readable, check_file_is_writable, index_path, write_side_files, Output,
+};
 
 /// `IOUtil.unrollFiles(inputs, ".bam", ".sam", ".cram")`.
 fn unroll(inputs: &[String]) -> std::io::Result<Vec<String>> {
@@ -81,6 +83,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if inputs.is_empty() {
         return Err("INPUT= is required".into());
     }
+    let readable = inputs.iter().try_for_each(|f| check_file_is_readable(f));
+    readable
+        .and_then(|()| check_file_is_writable(&output))
+        .unwrap_or_else(|e| picard_analysis::metrics_cli::thrown(&e));
 
     if inputs.iter().all(|input| input.ends_with(".bam")) {
         let files: Vec<std::fs::File> = inputs

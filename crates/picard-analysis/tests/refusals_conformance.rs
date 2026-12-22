@@ -300,6 +300,42 @@ const CASES: &[Case] = &[
                stratifiers plus one (33) terms in a single directive. (What are you trying to \
                do?)\n",
     },
+    // No test of Picard's names a file that is missing to these four, which check it all the same:
+    // AddCommentsToBam.java:54, GatherBamFiles.java:102, ReplaceSamHeader.java:98-99 and, for
+    // CreateSequenceDictionary, IOUtil.java:699.
+    Case {
+        tool: env!("CARGO_BIN_EXE_AddCommentsToBam"),
+        args: &["I={}/none.sam", "O={}/o.bam", "C=x"],
+        exit: 1,
+        said: NO_FILE,
+    },
+    Case {
+        tool: env!("CARGO_BIN_EXE_GatherBamFiles"),
+        args: &["I={}/in.sam", "I={}/none.sam", "O={}/o.bam"],
+        exit: 1,
+        said: NO_FILE,
+    },
+    Case {
+        tool: env!("CARGO_BIN_EXE_ReplaceSamHeader"),
+        args: &["I={}/in.sam", "HEADER={}/none.sam", "O={}/o.sam"],
+        exit: 1,
+        said: NO_FILE,
+    },
+    Case {
+        tool: env!("CARGO_BIN_EXE_CreateSequenceDictionary"),
+        args: &["R={}/none.fasta", "O={}/none.dict"],
+        exit: 1,
+        said: "htsjdk.samtools.SAMException: Error opening file: {}/none.fasta\n",
+    },
+    // A SAM writer has no file to name: SAMFileWriterFactory.java:387, SAMFileWriterImpl.java:210.
+    Case {
+        tool: env!("CARGO_BIN_EXE_GatherBamFiles"),
+        args: &["I={}/in.sam", "I={}/m5.sam", "O={}/o.sam"],
+        exit: 1,
+        said: "java.lang.IllegalArgumentException: Alignments added out of order in \
+               SAMFileWriterImpl.addAlignment for null. Sort order is coordinate. Offending \
+               records are at [chr1:1] and [chr1:1]\n",
+    },
     // CrosscheckFingerprintsTest.testCramsWithNoReference: CrosscheckFingerprints.java:443.
     Case {
         tool: env!("CARGO_BIN_EXE_CrosscheckFingerprints"),
