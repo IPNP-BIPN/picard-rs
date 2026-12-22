@@ -118,7 +118,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Ok(())
         })?;
         out.flush()?;
-        return Ok(());
+        return Ok(picard_analysis::cram_output::write_digest(&output)?);
     }
 
     if picard_analysis::cram_output::is_cram(&output) {
@@ -152,7 +152,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(index) = index {
         std::fs::write(index_path(&output), index)?;
     }
-    Ok(())
+    Ok(picard_analysis::cram_output::write_digest(&output)?)
 }
 
 /// The input's header, sort order set, and its records in a collection, read a record at a time.

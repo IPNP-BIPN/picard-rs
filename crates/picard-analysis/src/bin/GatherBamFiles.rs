@@ -15,8 +15,9 @@ use std::io::{Read, Write};
 
 use htsjdk_bam::header::SamHeader;
 use htsjdk_bam::record::BamRecord;
-use htsjdk_bam::sam_file::{read_sam, write_sam};
+use htsjdk_bam::sam_file::read_sam;
 use picard_analysis::gather_bam_files::gather_bam_files_to;
+use picard_analysis::stream_output::{write_side_files, Output};
 
 /// `IOUtil.unrollFiles(inputs, ".bam", ".sam", ".cram")`.
 fn unroll(inputs: &[String]) -> std::io::Result<Vec<String>> {
@@ -97,23 +98,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let _ = std::fs::remove_file(&output);
             return Err(e.into());
         }
-        return Ok(());
+        return write_side_files(&output);
     }
 
     let (header, _) = read_any(&inputs[0])?;
-    let mut records = Vec::new();
+    let mut out = Output::create(&output, &header, false)?;
     for input in &inputs {
-        records.extend(read_any(input)?.1);
-    }
-    if output.ends_with(".sam") {
-        let sam = write_sam(&header, &records).ok_or("records failed to re-encode as SAM")?;
-        std::fs::write(&output, sam)?;
-    } else {
-        let mut writer = picard_analysis::output::bam_writer(Vec::new(), &header)?;
-        for record in &records {
-            writer.write(record).map_err(|e| format!("{e:?}"))?;
+        for record in read_any(input)?.1 {
+            out.write(&record)?;
         }
-        picard_analysis::cram_output::write(&output, writer.finish()?)?;
     }
-    Ok(())
+    out.finish_create_index()
 }
