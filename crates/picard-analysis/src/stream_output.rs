@@ -12,9 +12,9 @@ use std::sync::Mutex;
 use crate::build_bam_index::build_bam_index_from;
 use htsjdk_bam::header::SamHeader;
 use htsjdk_bam::record::BamRecord;
-use htsjdk_bam::writer::BamWriter;
+use htsjdk_bam::writer::WriteError;
 
-use crate::sort_sam::encoded::EncodedBamWriter;
+use crate::sort_sam::encoded::{Encoded, EncodedBamWriter};
 
 use crate::java_writer;
 
@@ -133,9 +133,8 @@ fn close(path: &str) -> Option<bool> {
 enum Sink {
     /// The text writer, and the header length that [`java_writer::sam_on_disk`] keeps.
     Sam(BufWriter<File>, SamHeader, usize),
-    Bam(BamWriter<BufWriter<File>>),
-    /// A BAM that builds its index as it writes, without waiting for the blocks in flight.
-    IndexedBam(EncodedBamWriter<BufWriter<File>>),
+    /// Its index built as it is written, where one is, without waiting for the blocks in flight.
+    Bam(EncodedBamWriter<BufWriter<File>>),
     /// Written as each container completes.
     Cram(crate::cram_output::CramFile),
 }
@@ -237,11 +236,8 @@ impl Output {
             // `SAMFileWriterFactory` builds the index while it writes, for `CREATE_INDEX` and a
             // coordinate header: its chunks end where the record ends, not where the next block
             // starts, as an index read back from the file would have them.
-            if crate::cram_output::create_index_argument() && coordinate {
-                Sink::IndexedBam(EncodedBamWriter::new(out, header, true)?)
-            } else {
-                Sink::Bam(crate::output::bam_writer(out, header)?)
-            }
+            let index = crate::cram_output::create_index_argument() && coordinate;
+            Sink::Bam(EncodedBamWriter::new(out, header, index)?)
         };
         OPEN.lock()
             .expect("not poisoned")
@@ -293,11 +289,7 @@ impl Output {
                 }
                 None => "records failed to re-encode as SAM".to_string(),
             },
-            Sink::Bam(writer) => match writer.write(record) {
-                Ok(()) => return Ok(()),
-                Err(e) => format!("{e:?}"),
-            },
-            Sink::IndexedBam(writer) => match writer.write_record(record) {
+            Sink::Bam(writer) => match writer.write_record(record) {
                 Ok(()) => return Ok(()),
                 Err(e) => format!("{e:?}"),
             },
@@ -305,6 +297,19 @@ impl Output {
         };
         self.abandon();
         Err(failed.into())
+    }
+
+    /// [`Self::write`] of the next record of a sort into this output's order, which only a BAM is
+    /// given encoded.
+    pub fn write_encoded(&mut self, record: Encoded) -> Result<(), Box<dyn std::error::Error>> {
+        let Some(Sink::Bam(writer)) = &mut self.sink else {
+            unreachable!("only a BAM's records are sorted encoded");
+        };
+        if let Err(e) = writer.write(record) {
+            self.abandon();
+            return Err(format!("{:?}", WriteError::Io(e)).into());
+        }
+        Ok(())
     }
 
     /// Ends a failed run: the file removed, or left empty when the tool had opened it first.
@@ -346,13 +351,8 @@ impl Output {
                 file.set_len((header_len + buffers) as u64)
             }
             Sink::Bam(writer) => {
-                writer.finish()?.flush()?;
-                java_writer::cut_bam_on_disk(&self.path)
-            }
-            Sink::IndexedBam(writer) => {
                 writer.finish()?.0.flush()?;
-                let finished = std::fs::read(&self.path)?;
-                std::fs::write(&self.path, java_writer::bam_on_disk(&finished))
+                java_writer::cut_bam_on_disk(&self.path)
             }
             // shortcut: the containers completed so far, all of them; `CRAMFileWriter`'s buffer
             // would hold back up to its last 128 KiB. Model it if a test reaches it.
@@ -378,21 +378,20 @@ impl Output {
         close(&self.path);
         match self.sink.take().expect("open until finished") {
             Sink::Sam(mut out, ..) => out.flush()?,
-            Sink::IndexedBam(writer) => {
+            Sink::Bam(writer) => {
                 let (mut out, index) = writer.finish()?;
                 out.flush()?;
                 if index_bam {
-                    let index = index.expect("an indexing writer");
-                    std::fs::write(index_path(&self.path), index)?;
-                }
-            }
-            Sink::Bam(writer) => {
-                writer.finish()?.flush()?;
-                if index_bam {
-                    // A tool that indexes a BAM whose header is not coordinate: read back, a
-                    // block at a time.
-                    let bam = io::BufReader::with_capacity(1 << 20, File::open(&self.path)?);
-                    let index = build_bam_index_from(bam).map_err(|e| format!("{e:?}"))?;
+                    let index = match index {
+                        Some(index) => index,
+                        // A tool that indexes a BAM whose header is not coordinate: read back, a
+                        // block at a time.
+                        None => {
+                            let bam = File::open(&self.path)?;
+                            let bam = io::BufReader::with_capacity(1 << 20, bam);
+                            build_bam_index_from(bam).map_err(|e| format!("{e:?}"))?
+                        }
+                    };
                     std::fs::write(index_path(&self.path), index)?;
                 }
             }

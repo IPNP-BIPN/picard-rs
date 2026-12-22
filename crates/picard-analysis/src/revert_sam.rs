@@ -31,7 +31,6 @@
 //! silently converted, and asking for it would be asking for a detector this crate does not have.
 
 use htsjdk_bam::cigar::Cigar;
-use htsjdk_bam::coordinate;
 use htsjdk_bam::fastq::{fastq_to_phred, phred_to_fastq};
 use htsjdk_bam::header::SamHeader;
 use htsjdk_bam::query_name;
@@ -536,21 +535,22 @@ pub fn revert_primary(mut rec: BamRecord, options: &Options) -> Option<BamRecord
 /// The order the reverted records are sorted in before they are written, or `None` when the
 /// writer takes them as they come. Sanitizing always sorts by query name, whatever the input
 /// says; otherwise the writer is presorted when the input is already in the output's order.
-pub fn sort_before_writing(header: &SamHeader, options: &Options) -> Option<RecordComparator> {
+pub fn sort_before_writing(
+    header: &SamHeader,
+    options: &Options,
+) -> Option<crate::sort_sam::SortOrder> {
+    use crate::sort_sam::SortOrder as Sort;
     if options.sanitize {
-        return Some(query_name::compare);
+        return Some(Sort::Queryname);
     }
     if header.attributes.get("SO") == Some(options.sort_order.name()) {
         return None;
     }
     Some(match options.sort_order {
-        SortOrder::Queryname => query_name::compare,
-        SortOrder::Coordinate => coordinate::compare,
+        SortOrder::Queryname => Sort::Queryname,
+        SortOrder::Coordinate => Sort::Coordinate,
     })
 }
-
-/// A record comparator, as the sort orders expose one.
-pub type RecordComparator = fn(&BamRecord, &BamRecord) -> std::cmp::Ordering;
 
 /// `RevertSam.doWork` up to the write: the bare output header and the reverted, queryname-sorted
 /// records.

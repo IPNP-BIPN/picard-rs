@@ -14,7 +14,7 @@ use picard_analysis::args::arg;
 use picard_analysis::revert_sam::{
     revert_header, revert_primary, sort_before_writing, Options, RevertError, Sanitizer, SortOrder,
 };
-use picard_analysis::sort_sam::SortingCollection;
+use picard_analysis::sort_sam::{sorting_args, Sorting};
 use picard_analysis::stream_output::Output;
 
 /// A collection argument as Barclay builds it: the default, each value appended, `null` emptying it.
@@ -256,14 +256,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let out_header = revert_header(&header, &options);
     // The writer sorts what it is not handed presorted, through a SortingCollection, and every
     // record is read before the output is created.
+    let path = output.as_deref().unwrap_or_default();
     let sorted: Box<dyn Iterator<Item = std::io::Result<BamRecord>>> =
         match sort_before_writing(&header, &options) {
-            Some(compare) => {
-                let mut sorting = SortingCollection::from_args(compare, &args)?;
+            Some(order) => {
+                // The outputs of a read group each are of one format.
+                let first = outputs.first().map_or(path, |(_, path)| path);
+                let mut sorting = Sorting::new(order, first, &out_header, sorting_args(&args)?);
                 for record in reverted {
                     sorting.add(record)?;
                 }
-                Box::new(sorting.into_sorted()?)
+                let sorted = sorting.into_sorted()?;
+                if !by_read_group && !options.sanitize {
+                    let mut out = Output::create(path, &out_header, false)?;
+                    sorted.write_to(&mut out)?;
+                    return out.finish_create_index();
+                }
+                Box::new(sorted)
             }
             None => Box::new(reverted.map(Ok)),
         };
@@ -278,7 +287,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             outs.push((Some(id.clone()), Output::create(path, &one, false)?));
         }
     } else {
-        let path = output.as_deref().unwrap_or_default();
         outs.push((None, Output::create(path, &out_header, false)?));
     }
     let mut emit = |record: BamRecord| -> Result<(), Box<dyn std::error::Error>> {

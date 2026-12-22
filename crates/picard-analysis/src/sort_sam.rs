@@ -23,7 +23,7 @@
 //! and BAM out): Picard's output with `MAX_RECORDS_IN_RAM=37` is byte-identical to its in-memory
 //! sort, because the sort is stable and the merge breaks ties by run, so where the runs end
 //! changes nothing that is written. `SortSam` sorts through [`encoded`], the same collection
-//! holding encoded records; the other tools that sort hold decoded ones here.
+//! holding encoded records, and so do the other tools for a BAM: [`Sorting`].
 
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
@@ -34,6 +34,7 @@ use std::path::{Path, PathBuf};
 use htsjdk_bam::record::BamRecord;
 use htsjdk_bam::sam_file::{read_sam, write_sam};
 use htsjdk_bam::text_parse::ParseError;
+use htsjdk_bam::writer::WriteError;
 use htsjdk_bam::{coordinate, query_name};
 
 /// The `SORT_ORDER` values this port handles.
@@ -383,13 +384,6 @@ impl SortingCollection {
         }
     }
 
-    /// [`Self::new`] at the `MAX_RECORDS_IN_RAM` and `TMP_DIR` a tool's arguments name, for a
-    /// writer that sorts what it is handed (`presorted=false`).
-    pub fn from_args(compare: Compare, args: &[String]) -> Result<Self, String> {
-        let (max_records_in_ram, tmp_dir) = sorting_args(args)?;
-        Ok(SortingCollection::new(compare, max_records_in_ram, tmp_dir))
-    }
-
     /// `add`: spill first when the buffer is already full, as htsjdk does.
     pub fn add(&mut self, record: BamRecord) -> io::Result<()> {
         if self.ram.len() == self.max_records_in_ram {
@@ -479,10 +473,7 @@ impl Iterator for Run {
             let size = i32::from_le_bytes(size) as usize;
             self.bytes.resize(4 + size, 0);
             self.reader.read_exact(&mut self.bytes[4..])?;
-            match BamRecord::decode(&self.bytes) {
-                Ok(Some((record, _))) => Ok(record),
-                other => Err(io::Error::other(format!("spilled record: {other:?}"))),
-            }
+            decoded(&self.bytes)
         })();
         Some(read)
     }
@@ -577,6 +568,105 @@ impl Iterator for Sorted {
             Sorted::Ram(records) => records.next().map(Ok),
             Sorted::Merge(merge) => merge.next(),
         }
+    }
+}
+
+/// The `SortingCollection` of a tool whose writer sorts what it is handed (`presorted=false`), or
+/// that groups its records by name before it writes them.
+pub enum Sorting {
+    /// For a BAM, the records as it holds them, and its references' lengths.
+    Encoded(encoded::SortingCollection, Vec<i32>),
+    /// For SAM text or a CRAM: BAM does not hold every record they do.
+    Decoded(SortingCollection),
+}
+
+impl Sorting {
+    /// For records to be written to `output` under `header`.
+    pub fn new(
+        order: SortOrder,
+        output: &str,
+        header: &htsjdk_bam::header::SamHeader,
+        (max_records_in_ram, tmp_dir): (usize, PathBuf),
+    ) -> Sorting {
+        if output.ends_with(".sam") || crate::cram_output::is_cram(output) {
+            let compare = order.comparator();
+            return Sorting::Decoded(SortingCollection::new(compare, max_records_in_ram, tmp_dir));
+        }
+        Sorting::Encoded(
+            encoded::SortingCollection::new(order, max_records_in_ram, tmp_dir),
+            header.sequences.iter().map(|s| s.length).collect(),
+        )
+    }
+
+    pub fn add(&mut self, record: BamRecord) -> io::Result<()> {
+        match self {
+            Sorting::Encoded(sorting, lengths) => {
+                let bin_zero = encoded::bin_zero(lengths, record.reference_index);
+                let added = sorting.add(&record, bin_zero);
+                added.map_err(|e| match e {
+                    WriteError::Io(e) => e,
+                    e => io::Error::other(format!("{e:?}")),
+                })
+            }
+            Sorting::Decoded(sorting) => sorting.add(record),
+        }
+    }
+
+    pub fn into_sorted(self) -> io::Result<SortedRecords> {
+        Ok(match self {
+            Sorting::Encoded(sorting, _) => SortedRecords::Encoded(sorting.into_sorted()?),
+            Sorting::Decoded(sorting) => SortedRecords::Decoded(sorting.into_sorted()?),
+        })
+    }
+}
+
+/// The records of a [`Sorting`], in order.
+pub enum SortedRecords {
+    Encoded(encoded::Sorted),
+    Decoded(Sorted),
+}
+
+impl SortedRecords {
+    /// Writes the records to the output they were sorted for.
+    pub fn write_to(
+        self,
+        out: &mut crate::stream_output::Output,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        match self {
+            SortedRecords::Encoded(mut sorted) => {
+                while let Some(record) = sorted.next_encoded()? {
+                    out.write_encoded(record)?;
+                }
+            }
+            SortedRecords::Decoded(sorted) => {
+                for record in sorted {
+                    out.write(&record?)?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Iterator for SortedRecords {
+    type Item = io::Result<BamRecord>;
+
+    fn next(&mut self) -> Option<io::Result<BamRecord>> {
+        match self {
+            SortedRecords::Encoded(sorted) => {
+                let encoded = sorted.next_encoded().transpose()?;
+                Some(encoded.and_then(|encoded| decoded(encoded.bytes)))
+            }
+            SortedRecords::Decoded(sorted) => sorted.next(),
+        }
+    }
+}
+
+/// A record out of the bytes a collection keeps it in.
+fn decoded(bytes: &[u8]) -> io::Result<BamRecord> {
+    match BamRecord::decode(bytes) {
+        Ok(Some((record, _))) => Ok(record),
+        other => Err(io::Error::other(format!("spilled record: {other:?}"))),
     }
 }
 

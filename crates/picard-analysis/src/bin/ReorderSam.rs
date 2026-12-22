@@ -20,7 +20,7 @@ use htsjdk_bam::text_parse::ValidationStringency;
 use picard_analysis::args::{arg, flag};
 use picard_analysis::bam_stream::{Input, Records};
 use picard_analysis::reorder_sam::{reorder_header, reorder_record, Options};
-use picard_analysis::sort_sam::SortingCollection;
+use picard_analysis::sort_sam::{sorting_args, Sorting};
 use picard_analysis::stream_output::Output;
 
 /// The text of a SAM or BAM input's header, for a dictionary read from one. Its records are read
@@ -83,8 +83,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut previous: Option<BamRecord> = None;
     let mut in_order = true;
     for record in reordered(records) {
-        if let (Some(compare), Some(previous)) = (sort, &previous) {
-            if compare(previous, &record) == std::cmp::Ordering::Greater {
+        if let (Some(order), Some(previous)) = (sort, &previous) {
+            if order.comparator()(previous, &record) == std::cmp::Ordering::Greater {
                 in_order = false;
                 break;
             }
@@ -94,8 +94,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     if !in_order {
         drop(out);
-        let compare = sort.expect("only a sorting writer finds records out of order");
-        let mut sorting = SortingCollection::from_args(compare, &args)?;
+        let order = sort.expect("only a sorting writer finds records out of order");
+        let mut sorting = Sorting::new(order, &output, &out_header, sorting_args(&args)?);
         let again = if streamed {
             Input::reopen(&input, true)?
         } else {
@@ -106,9 +106,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         let sorted = sorting.into_sorted()?;
         out = Output::create(&output, &out_header, false)?;
-        for record in sorted {
-            out.write(&record?)?;
-        }
+        sorted.write_to(&mut out)?;
     }
     out.finish_create_index()?;
     Ok(())

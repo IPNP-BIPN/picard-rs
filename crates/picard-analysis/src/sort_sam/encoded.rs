@@ -4,7 +4,8 @@
 //! The comparators read the fixed fields and the name out of those bytes, and the bytes go to the
 //! runs and to the output as they are, so a record is decoded once and encoded once, where the
 //! decoded collection in the parent module encodes it again for every run it goes to and for the
-//! output. The other tools that sort keep that collection, with its comparators on decoded records.
+//! output. The other tools that sort a BAM's records come here through [`super::Sorting`]; for a
+//! text output they keep that collection, as BAM does not hold every record that SAM does.
 
 use std::cell::RefCell;
 use std::cmp::Ordering;
@@ -138,35 +139,62 @@ fn queryname_compare(a: &Encoded, b: &Encoded) -> Ordering {
     }
 }
 
-type Compare = fn(&Encoded, &Encoded) -> Ordering;
-
 impl SortOrder {
     /// [`Self::comparator`] on records as a [`SortingCollection`] holds them.
-    fn encoded_comparator(self) -> Compare {
+    fn compare_encoded(self, a: &Encoded, b: &Encoded) -> Ordering {
         match self {
-            SortOrder::Coordinate => coordinate_compare,
-            SortOrder::Queryname => queryname_compare,
+            SortOrder::Coordinate => coordinate_compare(a, b),
+            SortOrder::Queryname => queryname_compare(a, b),
+        }
+    }
+
+    /// What [`Self::compare_encoded`] looks at first, as a number: the place, or the eight bytes of
+    /// the name after the `shared` that every name compared begins with. Records whose keys differ
+    /// compare as the keys do; most of a sort is settled on them, away from the records.
+    fn key(self, record: &Encoded, shared: usize) -> u64 {
+        match self {
+            SortOrder::Coordinate if record.reference_index() == -1 => u64::MAX,
+            SortOrder::Coordinate => {
+                let ordered = |value: i32| u64::from(value as u32 ^ 1 << 31);
+                ordered(record.reference_index()) << 32 | ordered(record.alignment_start())
+            }
+            SortOrder::Queryname => {
+                let rest = &record.read_name()[shared..];
+                let mut key = [0; 8];
+                let length = rest.len().min(8);
+                key[..length].copy_from_slice(&rest[..length]);
+                u64::from_be_bytes(key)
+            }
         }
     }
 }
 
-/// Where one record of the batch in RAM starts, in which of its arenas, with what its bytes do not
-/// carry.
+/// Where one record of the batch in RAM starts, in which of its arenas, and its [`SortOrder::key`]
+/// once the batch is sorted.
 struct Entry {
+    key: u64,
     arena: u32,
-    offset: usize,
-    hit: Option<i64>,
-    end: i32,
+    offset: u32,
 }
 
+/// What an arena holds before each record: whether it has an `HI`, that, and the alignment end.
+const BEFORE: usize = 13;
+
 /// Appends `record` to `arena` as `BamWriter::write` encodes it, with a bin of 0 where `bin_zero`
-/// says its reference is too long for one; on an error `arena` is as it was.
+/// says its reference is too long for one, after its [`BEFORE`]; on an error `arena` is as it was.
 fn push_encoded(
     record: &BamRecord,
     bin_zero: bool,
     arena: &mut Vec<u8>,
-) -> Result<Entry, EncodeError> {
+) -> Result<u32, EncodeError> {
     let offset = arena.len();
+    let hit = match record.tags.find(Tag::new(b"HI")).as_deref() {
+        Some(TagValue::Int(v)) => Some(*v),
+        _ => None,
+    };
+    arena.push(u8::from(hit.is_some()));
+    arena.extend_from_slice(&hit.unwrap_or(0).to_le_bytes());
+    arena.extend_from_slice(&record.alignment_end().to_le_bytes());
     let encoded = if bin_zero {
         record.encode_with_bin_into(0, arena)
     } else {
@@ -176,16 +204,19 @@ fn push_encoded(
         arena.truncate(offset);
         return Err(error);
     }
-    let hit = match record.tags.find(Tag::new(b"HI")).as_deref() {
-        Some(TagValue::Int(v)) => Some(*v),
-        _ => None,
-    };
-    Ok(Entry {
-        arena: 0,
-        offset,
-        hit,
-        end: record.alignment_end(),
-    })
+    Ok(u32::try_from(offset).expect("a batch is spilled long before"))
+}
+
+/// The record [`push_encoded`] put at `offset`.
+fn view_at(arena: &[u8], offset: u32) -> Encoded<'_> {
+    let (before, rest) = arena[offset as usize..].split_at(BEFORE);
+    let size = i32::from_le_bytes(rest[..4].try_into().unwrap());
+    let hit = i64::from_le_bytes(before[1..9].try_into().unwrap());
+    Encoded {
+        bytes: &rest[..4 + size as usize],
+        hit: (before[0] != 0).then_some(hit),
+        end: i32::from_le_bytes(before[9..].try_into().unwrap()),
+    }
 }
 
 /// Records encoded as [`SortingCollection::add`] encodes them, on any thread, for
@@ -193,7 +224,7 @@ fn push_encoded(
 #[derive(Default)]
 pub struct EncodedBatch {
     bytes: Vec<u8>,
-    entries: Vec<Entry>,
+    offsets: Vec<u32>,
 }
 
 impl EncodedBatch {
@@ -201,62 +232,63 @@ impl EncodedBatch {
     pub fn with_capacity(bytes: usize) -> Self {
         EncodedBatch {
             bytes: Vec::with_capacity(bytes),
-            entries: Vec::new(),
+            offsets: Vec::new(),
         }
     }
 
     pub fn push(&mut self, record: &BamRecord, bin_zero: bool) -> Result<(), EncodeError> {
-        let entry = push_encoded(record, bin_zero, &mut self.bytes)?;
-        self.entries.push(entry);
+        let offset = push_encoded(record, bin_zero, &mut self.bytes)?;
+        self.offsets.push(offset);
         Ok(())
     }
 
     /// The records from the `at`th on, moved to a batch of their own.
     fn split_off(&mut self, at: usize) -> EncodedBatch {
-        let from = self.entries[at].offset;
-        let entries = self.entries.split_off(at).into_iter();
+        let from = self.offsets[at];
+        let offsets = self.offsets.split_off(at).into_iter();
         EncodedBatch {
-            bytes: self.bytes.split_off(from),
-            entries: entries
-                .map(|entry| Entry {
-                    offset: entry.offset - from,
-                    ..entry
-                })
-                .collect(),
+            bytes: self.bytes.split_off(from as usize),
+            offsets: offsets.map(|offset| offset - from).collect(),
         }
     }
 }
+
+/// How many bytes of records a batch takes before it is spilled, if `MAX_RECORDS_IN_RAM` has not
+/// spilled it before: where the runs end changes nothing that is written, and a batch that a
+/// core's caches nearly hold sorts faster than one they do not.
+const BATCH_BYTES: usize = 32 << 20;
 
 /// htsjdk's `SortingCollection` of records, holding each as `BAMRecordCodec` encodes it rather
 /// than decoded: the bytes are written to the runs and to the output as they are, so a record is
 /// encoded once.
 pub struct SortingCollection {
-    compare: Compare,
-    /// Whether the batch in RAM may be sorted on every core.
-    parallel: bool,
+    order: SortOrder,
     max_records_in_ram: usize,
     tmp_dir: PathBuf,
     /// The bytes of the batch in RAM: one arena that [`Self::add`] appends to, or one per
     /// [`EncodedBatch`] added.
     arenas: Vec<Vec<u8>>,
     entries: Vec<Entry>,
+    /// How many bytes the batch in RAM holds.
+    held: usize,
     /// The runs on disk, in input order, each with how many merges it has been through.
-    runs: Vec<(u32, File)>,
+    runs: Vec<(u32, Written)>,
     /// The last batch spilled, still being written on its own thread while the next one fills.
-    writing: Option<std::thread::JoinHandle<io::Result<File>>>,
+    writing: Option<std::thread::JoinHandle<io::Result<Written>>>,
 }
+
+/// A run on disk, and what all its names begin with.
+type Written = (File, Vec<u8>);
 
 impl SortingCollection {
     pub fn new(order: SortOrder, max_records_in_ram: usize, tmp_dir: PathBuf) -> Self {
         SortingCollection {
-            compare: order.encoded_comparator(),
-            // The coordinate comparator is a total preorder, so every stable sort orders as the
-            // serial one does; the queryname one need not be (decision 0016).
-            parallel: order == SortOrder::Coordinate,
+            order,
             max_records_in_ram: max_records_in_ram.max(1),
             tmp_dir,
             arenas: Vec::new(),
             entries: Vec::new(),
+            held: 0,
             runs: Vec::new(),
             writing: None,
         }
@@ -266,39 +298,47 @@ impl SortingCollection {
     /// as `BamWriter::write` encodes it, with a bin of 0 where `bin_zero` says its reference is
     /// too long for one.
     pub fn add(&mut self, record: &BamRecord, bin_zero: bool) -> Result<(), WriteError> {
-        if self.entries.len() == self.max_records_in_ram {
+        if self.full() {
             self.spill().map_err(WriteError::Io)?;
         }
         if self.arenas.is_empty() {
             self.arenas.push(Vec::new());
         }
-        let arena = self.arenas.len() - 1;
-        let entry =
-            push_encoded(record, bin_zero, &mut self.arenas[arena]).map_err(WriteError::Encode)?;
+        let last = self.arenas.len() - 1;
+        let arena = &mut self.arenas[last];
+        let before = arena.len();
+        let offset = push_encoded(record, bin_zero, arena).map_err(WriteError::Encode)?;
+        self.held += arena.len() - before;
         self.entries.push(Entry {
-            arena: arena as u32,
-            ..entry
+            key: 0,
+            arena: last as u32,
+            offset,
         });
         Ok(())
+    }
+
+    fn full(&self) -> bool {
+        self.entries.len() == self.max_records_in_ram || self.held >= BATCH_BYTES
     }
 
     /// [`Self::add`] for each record of `batch`, in its order, its bytes kept where they are
     /// unless a spill falls inside it.
     pub fn add_batch(&mut self, mut batch: EncodedBatch) -> io::Result<()> {
-        while !batch.entries.is_empty() {
-            if self.entries.len() == self.max_records_in_ram {
+        while !batch.offsets.is_empty() {
+            if self.full() {
                 self.spill()?;
             }
             let room = self.max_records_in_ram - self.entries.len();
-            let rest = (batch.entries.len() > room).then(|| batch.split_off(room));
+            let rest = (batch.offsets.len() > room).then(|| batch.split_off(room));
             let arena = self.arenas.len() as u32;
+            self.held += batch.bytes.len();
             self.arenas.push(batch.bytes);
-            self.entries.extend(
-                batch
-                    .entries
-                    .into_iter()
-                    .map(|entry| Entry { arena, ..entry }),
-            );
+            self.entries
+                .extend(batch.offsets.into_iter().map(|offset| Entry {
+                    key: 0,
+                    arena,
+                    offset,
+                }));
             batch = rest.unwrap_or_default();
         }
         Ok(())
@@ -309,11 +349,6 @@ impl SortingCollection {
         self.runs.len() + self.writing.is_some() as usize
     }
 
-    /// The batch in RAM, sorted.
-    fn sort(&mut self) -> io::Result<()> {
-        sort_entries(&mut self.entries, &self.arenas, self.compare, self.parallel)
-    }
-
     /// Sorts the batch in RAM and writes it to a run, both on a thread of its own while the next
     /// batch fills.
     fn spill(&mut self) -> io::Result<()> {
@@ -322,24 +357,26 @@ impl SortingCollection {
         // shortcut: an error writing this run is answered at the next spill or at the end, after
         // more records are read; the serial write answered it before reading on.
         let arenas = std::mem::take(&mut self.arenas);
+        self.held = 0;
         let records = self.entries.len();
         let mut entries = std::mem::replace(&mut self.entries, Vec::with_capacity(records));
-        let (compare, parallel) = (self.compare, self.parallel);
+        let order = self.order;
         self.writing = Some(std::thread::spawn(move || {
-            sort_entries(&mut entries, &arenas, compare, parallel)?;
+            let shared = sort_entries(&mut entries, &arenas, order)?;
             for entry in &entries {
                 run.push(view(&arenas, entry))?;
             }
-            run.finish()
+            Ok((run.finish()?, shared))
         }));
         // The run just written joined the runs at the top of this spill.
-        let (compare, parallel, tmp_dir) = (self.compare, self.parallel, &self.tmp_dir);
+        let tmp_dir = &self.tmp_dir;
         carry(&mut self.runs, |runs| {
-            let mut merged =
-                Merge::new(compare, parallel, runs.into_iter().map(Run::file).collect())?;
+            let mut merged = Merge::of_files(order, runs)?;
             let mut run = RunWriter::create(tmp_dir)?;
-            merged.for_each(|record| run.push(record))?;
-            run.finish()
+            while let Some(record) = merged.next()? {
+                run.push(record)?;
+            }
+            Ok((run.finish()?, merged.shared))
         })
     }
 
@@ -352,71 +389,102 @@ impl SortingCollection {
         Ok(())
     }
 
-    /// `doneAdding` and `iterator`: hands `emit` the records in order, from RAM when nothing
-    /// spilled.
-    pub fn for_each_sorted<E: From<io::Error>>(
-        mut self,
-        mut emit: impl FnMut(Encoded) -> Result<(), E>,
-    ) -> Result<(), E> {
+    /// `doneAdding` and `iterator`: the records in order, from RAM when nothing spilled.
+    pub fn into_sorted(mut self) -> io::Result<Sorted> {
+        let shared = sort_entries(&mut self.entries, &self.arenas, self.order)?;
+        let held = Held {
+            arenas: std::mem::take(&mut self.arenas),
+            entries: std::mem::take(&mut self.entries).into_iter(),
+        };
         if self.spills() == 0 {
-            self.sort()?;
-            for entry in &self.entries {
-                emit(view(&self.arenas, entry))?;
-            }
-            return Ok(());
+            return Ok(Sorted::Ram(held));
         }
         // The last batch is merged from RAM, as the run it would have been spilled to: the last.
-        self.sort()?;
         self.wait_for_run()?;
-        let mut runs: Vec<Run> = self
-            .runs
-            .into_iter()
-            .map(|(_, file)| Run::file(file))
-            .collect();
-        if !self.entries.is_empty() {
-            runs.push(Run::Ram {
-                arenas: self.arenas,
-                entries: self.entries.into_iter(),
-            });
+        let runs = self.runs.into_iter().map(|(_, run)| run).collect();
+        let mut merge = Merge::of_files(self.order, runs)?;
+        merge.add(Run::Ram(held), &shared)?;
+        Ok(Sorted::Merge(merge))
+    }
+
+    /// Hands `emit` the records in order.
+    pub fn for_each_sorted<E: From<io::Error>>(
+        self,
+        mut emit: impl FnMut(Encoded) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let mut sorted = self.into_sorted()?;
+        while let Some(record) = sorted.next_encoded()? {
+            emit(record)?;
         }
-        Merge::new(self.compare, self.parallel, runs)?.for_each(emit)
+        Ok(())
     }
 }
 
-/// Sorts a batch's entries. Stable, so equal records keep input order (decision 0021).
+/// The records of a [`SortingCollection`], in order.
+pub enum Sorted {
+    Ram(Held),
+    Merge(Merge),
+}
+
+impl Sorted {
+    pub fn next_encoded(&mut self) -> io::Result<Option<Encoded<'_>>> {
+        match self {
+            Sorted::Ram(held) => Ok(held.next()),
+            Sorted::Merge(merge) => merge.next(),
+        }
+    }
+}
+
+/// A batch sorted in RAM and never spilled.
+pub struct Held {
+    arenas: Vec<Vec<u8>>,
+    entries: std::vec::IntoIter<Entry>,
+}
+
+impl Held {
+    fn next(&mut self) -> Option<Encoded<'_>> {
+        let entry = self.entries.next()?;
+        Some(view(&self.arenas, &entry))
+    }
+}
+
+/// Sorts a batch's entries, and says what every name of it begins with if they went by name. Stable,
+/// so equal records keep input order (decision 0021).
 fn sort_entries(
     entries: &mut [Entry],
     arenas: &[Vec<u8>],
-    compare: Compare,
-    parallel: bool,
-) -> io::Result<()> {
-    let by = |a: &Entry, b: &Entry| compare(&view(arenas, a), &view(arenas, b));
-    if parallel {
-        entries.par_sort_by(by);
-    } else if entries
-        .iter()
-        .any(|entry| super::orders_loosely(view(arenas, entry).flags()))
-    {
-        // Not parallel means queryname, which cannot order these records (decision 0016).
-        return Err(super::UnorderableRecords.into());
-    } else {
-        entries.sort_by(by);
+    order: SortOrder,
+) -> io::Result<Vec<u8>> {
+    let mut shared = Vec::new();
+    if order == SortOrder::Queryname {
+        if let Some(first) = entries.first() {
+            shared.extend_from_slice(view(arenas, first).read_name());
+        }
+        for entry in entries.iter() {
+            let record = view(arenas, entry);
+            // The queryname comparator cannot order these records (decision 0016).
+            if super::orders_loosely(record.flags()) {
+                return Err(super::UnorderableRecords.into());
+            }
+            shared.truncate(shared_prefix(&shared, record.read_name()));
+        }
     }
-    Ok(())
+    for entry in entries.iter_mut() {
+        entry.key = order.key(&view(arenas, entry), shared.len());
+    }
+    entries.sort_by(|a, b| {
+        (a.key.cmp(&b.key)).then_with(|| order.compare_encoded(&view(arenas, a), &view(arenas, b)))
+    });
+    Ok(shared)
 }
 
 fn view<'a>(arenas: &'a [Vec<u8>], entry: &Entry) -> Encoded<'a> {
-    let arena = &arenas[entry.arena as usize];
-    let size = i32::from_le_bytes(arena[entry.offset..entry.offset + 4].try_into().unwrap());
-    Encoded {
-        bytes: &arena[entry.offset..entry.offset + 4 + size as usize],
-        hit: entry.hit,
-        end: entry.end,
-    }
+    view_at(&arenas[entry.arena as usize], entry.offset)
 }
 
-/// How much of a run is written or read at a time: a run is a whole batch, and the default 8 KiB
-/// made a spill wait on its own system calls.
+/// How much of a run is written at a time, and the most that is read: a run is a whole batch, and
+/// the default 8 KiB made a spill wait on its own system calls. The runs of one merge share a batch's
+/// worth between them.
 const RUN_BUFFER: usize = 1 << 20;
 
 /// A fresh file in `dir`, unlinked at once so nothing is left behind, that records are written to
@@ -519,17 +587,15 @@ enum Run {
         /// The name of the record read last.
         name: Vec<u8>,
     },
-    /// The last batch, sorted in RAM and never spilled.
-    Ram {
-        arenas: Vec<Vec<u8>>,
-        entries: std::vec::IntoIter<Entry>,
-    },
+    /// The last batch.
+    Ram(Held),
 }
 
 impl Run {
-    fn file(file: File) -> Run {
+    /// A run read `buffer` bytes at a time.
+    fn file(file: File, buffer: usize) -> Run {
         Run::File {
-            reader: BufReader::with_capacity(RUN_BUFFER, file),
+            reader: BufReader::with_capacity(buffer, file),
             name: Vec::new(),
         }
     }
@@ -538,14 +604,14 @@ impl Run {
     fn next_into(&mut self, record: &mut Owned) -> io::Result<bool> {
         let (reader, name) = match self {
             Run::File { reader, name } => (reader, name),
-            Run::Ram { arenas, entries } => {
-                let Some(entry) = entries.next() else {
+            Run::Ram(held) => {
+                let Some(next) = held.next() else {
                     return Ok(false);
                 };
                 record.bytes.clear();
-                record.bytes.extend_from_slice(view(arenas, &entry).bytes);
-                record.hit = entry.hit;
-                record.end = entry.end;
+                record.bytes.extend_from_slice(next.bytes);
+                record.hit = next.hit;
+                record.end = next.end;
                 return Ok(true);
             }
         };
@@ -584,14 +650,20 @@ impl Run {
 /// The next record of one run, ordered so the heap's top is the least record, and of equal
 /// records the one from the earliest run: `MergingIterator`'s tie-break.
 struct Head {
-    record: Owned,
+    key: u64,
     run: usize,
-    compare: Compare,
+    record: Box<Owned>,
+    order: SortOrder,
 }
 
 impl Ord for Head {
     fn cmp(&self, other: &Self) -> Ordering {
-        (self.compare)(&other.record.view(), &self.record.view()).then(other.run.cmp(&self.run))
+        let order = other.key.cmp(&self.key);
+        let records = || {
+            let (this, other) = (self.record.view(), other.record.view());
+            self.order.compare_encoded(&other, &this)
+        };
+        order.then_with(records).then(other.run.cmp(&self.run))
     }
 }
 
@@ -610,64 +682,79 @@ impl PartialEq for Head {
 impl Eq for Head {}
 
 /// A k-way merge of sorted runs.
-struct Merge {
-    compare: Compare,
-    total_preorder: bool,
+pub struct Merge {
+    order: SortOrder,
+    /// What the names of every run begin with.
+    shared: Vec<u8>,
     runs: Vec<Run>,
     heap: BinaryHeap<Head>,
+    /// Whether the top of the heap has been given out, so that its run's next record is due.
+    given: bool,
 }
 
 impl Merge {
-    fn new(compare: Compare, total_preorder: bool, runs: Vec<Run>) -> io::Result<Merge> {
+    fn of_files(order: SortOrder, files: Vec<Written>) -> io::Result<Merge> {
         let mut merge = Merge {
-            compare,
-            total_preorder,
-            runs,
+            order,
+            shared: files
+                .first()
+                .map(|(_, names)| names.clone())
+                .unwrap_or_default(),
+            runs: Vec::new(),
             heap: BinaryHeap::new(),
+            given: false,
         };
-        for run in 0..merge.runs.len() {
-            merge.refill(run)?;
+        let buffer = (BATCH_BYTES / files.len().max(1)).clamp(RUN_BUFFER / 16, RUN_BUFFER);
+        for (_, names) in &files {
+            merge.shared.truncate(shared_prefix(&merge.shared, names));
+        }
+        for (file, names) in files {
+            merge.add(Run::file(file, buffer), &names)?;
         }
         Ok(merge)
     }
 
-    fn refill(&mut self, run: usize) -> io::Result<()> {
-        let mut record = Owned::default();
-        if self.runs[run].next_into(&mut record)? {
+    /// One more run, after the others where records are equal; its names begin with `names`.
+    fn add(&mut self, mut run: Run, names: &[u8]) -> io::Result<()> {
+        let shared = shared_prefix(&self.shared, names);
+        if shared < self.shared.len() {
+            self.shared.truncate(shared);
+            let order = self.order;
+            self.heap = (self.heap.drain())
+                .map(|head| Head {
+                    key: order.key(&head.record.view(), shared),
+                    ..head
+                })
+                .collect();
+        }
+        let mut record = Box::<Owned>::default();
+        if run.next_into(&mut record)? {
             self.heap.push(Head {
+                key: self.order.key(&record.view(), shared),
+                run: self.runs.len(),
                 record,
-                run,
-                compare: self.compare,
+                order: self.order,
             });
         }
+        self.runs.push(run);
         Ok(())
     }
 
-    /// Hands `emit` every record in order, reading each run's next record over the buffer of the
-    /// one it replaces.
-    fn for_each<E: From<io::Error>>(
-        &mut self,
-        mut emit: impl FnMut(Encoded) -> Result<(), E>,
-    ) -> Result<(), E> {
-        if self.total_preorder {
-            // Sifted down once, half the comparisons of a pop and a push. Only a total preorder
-            // gives the same order whichever way the heap is walked.
-            while let Some(mut head) = self.heap.peek_mut() {
-                emit(head.record.view())?;
+    /// The next record in order, each run's next read over the buffer of the one it replaces. The
+    /// comparators are total preorders over what [`sort_entries`] accepts, so sifting the new top
+    /// down gives the order that a pop and a push would.
+    fn next(&mut self) -> io::Result<Option<Encoded<'_>>> {
+        if std::mem::replace(&mut self.given, true) {
+            if let Some(mut head) = self.heap.peek_mut() {
                 let run = head.run;
-                if !self.runs[run].next_into(&mut head.record)? {
+                if self.runs[run].next_into(&mut head.record)? {
+                    head.key = self.order.key(&head.record.view(), self.shared.len());
+                } else {
                     PeekMut::pop(head);
                 }
             }
-        } else {
-            while let Some(mut head) = self.heap.pop() {
-                emit(head.record.view())?;
-                if self.runs[head.run].next_into(&mut head.record)? {
-                    self.heap.push(head);
-                }
-            }
         }
-        Ok(())
+        Ok(self.heap.peek().map(|head| head.record.view()))
     }
 }
 
@@ -857,16 +944,20 @@ impl<W: Write> EncodedBamWriter<W> {
         let mut bytes = std::mem::take(&mut self.scratch);
         bytes.clear();
         let zero = bin_zero(&self.reference_lengths, record.reference_index);
-        let written = match push_encoded(record, zero, &mut bytes) {
-            Ok(entry) => self
-                .write(Encoded {
-                    bytes: &bytes,
-                    hit: entry.hit,
-                    end: entry.end,
-                })
-                .map_err(WriteError::Io),
-            Err(error) => Err(WriteError::Encode(error)),
+        let encoded = if zero {
+            record.encode_with_bin_into(0, &mut bytes)
+        } else {
+            record.encode_into(&mut bytes)
         };
+        let written = encoded.map_err(WriteError::Encode).and_then(|()| {
+            let encoded = Encoded {
+                bytes: &bytes,
+                hit: None,
+                // Only an index asks for it.
+                end: self.indexer.as_ref().map_or(0, |_| record.alignment_end()),
+            };
+            self.write(encoded).map_err(WriteError::Io)
+        });
         self.scratch = bytes;
         written
     }
@@ -1044,7 +1135,7 @@ mod tests {
         let file = run.finish().unwrap();
         let everything: usize = encoded.iter().map(Vec::len).sum();
         assert!((file.metadata().unwrap().len() as usize) < everything);
-        let mut run = Run::file(file);
+        let mut run = Run::file(file, 64);
         let mut record = Owned::default();
         for (i, bytes) in encoded.iter().enumerate() {
             assert!(run.next_into(&mut record).unwrap());
@@ -1113,7 +1204,10 @@ mod tests {
             for (a, ea) in records.iter().zip(&encoded) {
                 for (b, eb) in records.iter().zip(&encoded) {
                     let want = order.comparator()(a, b);
-                    assert_eq!(order.encoded_comparator()(ea, eb), want, "{order:?}");
+                    assert_eq!(order.compare_encoded(ea, eb), want, "{order:?}");
+                    // Each name here begins with one of two letters.
+                    let keys = order.key(ea, 0).cmp(&order.key(eb, 0));
+                    assert!(keys.is_eq() || keys == want, "{order:?}");
                 }
             }
         }
@@ -1121,9 +1215,6 @@ mod tests {
         // both sorts refuse (decision 0016).
         let whole = sorted_names(&sam, SortOrder::Coordinate, DEFAULT_MAX_RECORDS_IN_RAM).0;
         assert_eq!(whole, sorted_decoded(&sam, SortOrder::Coordinate));
-        // The queryname comparator is not transitive over these flags (a record flagged both first
-        // and second of pair is less and greater than its mate), so merged runs order as the merge
-        // decides; the coordinate one is a total preorder, and spilling changes nothing.
         let spilled = sorted_names(&sam, SortOrder::Coordinate, 13).0;
         assert_eq!(spilled, sorted_decoded(&sam, SortOrder::Coordinate));
     }

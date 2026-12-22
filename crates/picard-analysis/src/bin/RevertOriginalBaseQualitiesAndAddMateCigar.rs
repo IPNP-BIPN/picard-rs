@@ -15,13 +15,12 @@
 //! comparator, and the records then keep the query-name order the mate-info pass left them in.
 
 use htsjdk_bam::record::BamRecord;
-use htsjdk_bam::{coordinate, query_name};
 use picard_analysis::args::arg;
 use picard_analysis::revert_original_quals_add_mate_cigar::{
     add_mate_info, restore_original_qualities, skip_answer, sort_by_duplicate_order, CanSkip,
     Options, SortOrder,
 };
-use picard_analysis::sort_sam::SortingCollection;
+use picard_analysis::sort_sam::{self, sorting_args, Sorting};
 use picard_analysis::stream_output::Output;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -116,7 +115,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     // Original qualities restored, then a query-name sort to group the templates.
-    let mut by_name = SortingCollection::from_args(query_name::compare, &args)?;
+    let sorting = |order| -> Result<Sorting, String> {
+        Ok(Sorting::new(order, &output, &header, sorting_args(&args)?))
+    };
+    let mut by_name = sorting(sort_sam::SortOrder::Queryname)?;
     for mut record in head.into_iter().chain(records) {
         if options.restore_original_qualities {
             restore_original_qualities(&mut record);
@@ -155,11 +157,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // name no comparator leave the records in query-name order.
     let sorted: Box<dyn Iterator<Item = std::io::Result<BamRecord>>> = match output_order {
         SortOrder::Coordinate => {
-            let mut sorting = SortingCollection::from_args(coordinate::compare, &args)?;
+            let mut sorting = sorting(sort_sam::SortOrder::Coordinate)?;
             for record in templates.by_ref() {
                 sorting.add(record?)?;
             }
-            Box::new(sorting.into_sorted()?)
+            let sorted = sorting.into_sorted()?;
+            if let Some(e) = failed.take() {
+                return thrown(e);
+            }
+            let mut out = Output::create(&output, &header, false)?;
+            sorted.write_to(&mut out)?;
+            return out.finish_create_index();
         }
         // shortcut: SO:duplicate is sorted in memory, as its comparator reads the header, which
         // the SortingCollection's comparator cannot carry; stream it if a duplicate-sorted output

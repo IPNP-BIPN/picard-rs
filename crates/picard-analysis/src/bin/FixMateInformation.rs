@@ -14,13 +14,12 @@
 
 use htsjdk_bam::record::BamRecord;
 use htsjdk_bam::text_parse::ValidationStringency;
-use htsjdk_bam::{coordinate, query_name};
 use picard_analysis::args::arg;
 use picard_analysis::bam_stream::Input;
 use picard_analysis::fix_mate_information::{
     fix_templates, needs_grouping, output_order, FixMateError, Options, SortOrder,
 };
-use picard_analysis::sort_sam::SortingCollection;
+use picard_analysis::sort_sam::{self, sorting_args, SortedRecords, Sorting};
 use picard_analysis::stream_output::Output;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -69,16 +68,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (mut header, records) =
         Input::open_with(&input, ValidationStringency::Lenient)?.into_parts();
     let output_order = output_order(&header, &options).unwrap_or_else(|e| refuse(e));
-    let sort = |compare, records: &mut dyn Iterator<Item = std::io::Result<BamRecord>>| {
-        let mut sorting = SortingCollection::from_args(compare, &args)?;
+    let sequences = header.clone();
+    let sort = |order, records: &mut dyn Iterator<Item = std::io::Result<BamRecord>>| {
+        let mut sorting = Sorting::new(order, &output, &sequences, sorting_args(&args)?);
         for record in records {
             sorting.add(record?)?;
         }
-        Ok::<_, Box<dyn std::error::Error>>(sorting.into_sorted()?)
+        Ok::<SortedRecords, Box<dyn std::error::Error>>(sorting.into_sorted()?)
     };
     let mut grouped: Box<dyn Iterator<Item = std::io::Result<BamRecord>>> =
         if needs_grouping(&header, &options) {
-            Box::new(sort(query_name::compare, &mut records.map(Ok))?)
+            Box::new(sort(sort_sam::SortOrder::Queryname, &mut records.map(Ok))?)
         } else {
             Box::new(records.map(Ok))
         };
@@ -126,11 +126,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // Any other order is sorted by the writer, after every record is fixed, so a refusal
         // leaves no output.
         SortOrder::Coordinate => {
-            let sorted = sort(coordinate::compare, &mut fixed)?;
+            let sorted = sort(sort_sam::SortOrder::Coordinate, &mut fixed)?;
             let mut out = Output::create(&output, &header, false)?;
-            for record in sorted {
-                out.write(&record?)?;
-            }
+            sorted.write_to(&mut out)?;
             out.finish_create_index()?;
         }
     }

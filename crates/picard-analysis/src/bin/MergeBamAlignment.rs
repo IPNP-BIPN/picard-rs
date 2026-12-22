@@ -47,7 +47,7 @@ use picard_analysis::metrics_cli::{
     absolute, fail, open_input, read_input, refuse_validation, thrown,
 };
 use picard_analysis::set_nm_md_and_uq_tags::{fix_record, Options as NmOptions};
-use picard_analysis::sort_sam::{SortingCollection, DEFAULT_MAX_RECORDS_IN_RAM};
+use picard_analysis::sort_sam::{SortOrder, Sorting, DEFAULT_MAX_RECORDS_IN_RAM};
 use picard_analysis::stream_output::Output;
 
 const TOOL: &str = "MergeBamAlignment";
@@ -1693,11 +1693,13 @@ impl Source {
 struct Spill {
     max_records_in_ram: usize,
     tmp_dir: std::path::PathBuf,
+    output: String,
 }
 
 impl Spill {
-    fn collection(&self, compare: fn(&BamRecord, &BamRecord) -> Ordering) -> SortingCollection {
-        SortingCollection::new(compare, self.max_records_in_ram, self.tmp_dir.clone())
+    fn collection(&self, order: SortOrder, header: &SamHeader) -> Sorting {
+        let args = (self.max_records_in_ram, self.tmp_dir.clone());
+        Sorting::new(order, &self.output, header, args)
     }
 }
 
@@ -1742,22 +1744,16 @@ impl Writer {
 /// `mergeAlignment`'s `Sink`: a `SortingCollection` in coordinate order for coordinate output,
 /// the output itself for any other order.
 enum Sink {
-    Sort(SortingCollection),
+    Sort(Sorting),
     Write(Box<Writer>),
 }
 
 impl Sink {
-    fn add(&mut self, mut rec: BamRecord) -> Result<(), Failure> {
+    fn add(&mut self, rec: BamRecord) -> Result<(), Failure> {
         match self {
-            // Up to `MAX_RECORDS_IN_RAM` records wait here: their tags as bytes cost less than as a list.
-            Sink::Sort(sorting) => sorting
-                .add({
-                    rec.tags.compact();
-                    rec
-                })
-                .map_err(|e| {
-                    Failure::Other(format!("htsjdk.samtools.util.RuntimeIOException: {e}"))
-                }),
+            Sink::Sort(sorting) => sorting.add(rec).map_err(|e| {
+                Failure::Other(format!("htsjdk.samtools.util.RuntimeIOException: {e}"))
+            }),
             Sink::Write(writer) => {
                 writer.write(&rec);
                 Ok(())
@@ -1787,7 +1783,7 @@ fn merge_pass(
     // `getQuerynameSortedAlignedRecords`, then the gap filter.
     let mut stream = aligned.records();
     if force_sort {
-        let mut sorting = spill.collection(htsjdk_bam::query_name::compare);
+        let mut sorting = spill.collection(SortOrder::Queryname, aligned_header);
         for rec in stream {
             sorting.add(rec).map_err(|e| {
                 Failure::Other(format!("htsjdk.samtools.util.RuntimeIOException: {e}"))
@@ -1834,7 +1830,7 @@ fn merge_pass(
     }
 
     let mut sink = if settings.sort_order == "coordinate" {
-        Sink::Sort(spill.collection(htsjdk_bam::coordinate::compare))
+        Sink::Sort(spill.collection(SortOrder::Coordinate, &merger.header))
     } else {
         let mut header = merger.header.clone();
         header.set_sort_order(&settings.sort_order);
@@ -2651,6 +2647,7 @@ fn main() {
             .collection("TMP_DIR", &[])
             .first()
             .map_or_else(std::env::temp_dir, std::path::PathBuf::from),
+        output: output.clone(),
     };
     let dictionary_text =
         std::fs::read_to_string(std::path::Path::new(&reference).with_extension("dict"))
