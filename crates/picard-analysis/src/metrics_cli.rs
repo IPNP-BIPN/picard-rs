@@ -165,20 +165,16 @@ pub fn refuse_chart_without_r(tool: &str, chart_requested: bool) {
     }
 }
 
-/// `customCommandLineValidation`'s messages: the usage, then one message per line.
-///
-/// The usage is the tool's whole one, as Picard prints it: the embedded `barclay_unknown` probe's
-/// text, which is the same usage followed by one more blank line and its own message.
+/// `customCommandLineValidation`'s messages: the whole usage of the parser that read the line, then
+/// one message per line.
 pub fn refuse_validation(tool: &str, messages: &[String]) -> ! {
-    let usage = crate::argument_check::probe(tool, "barclay_unknown")
-        .and_then(|answer| {
-            let (usage, _) = answer
-                .stderr
-                .rsplit_once("PICARD_RS_PROBE is not a recognized option")?;
-            Some(usage.strip_suffix('\n').unwrap_or(usage).to_string())
-        })
-        .unwrap_or_else(|| format!("USAGE: {tool} [arguments]\n\n"));
-    eprint!("{usage}");
+    if crate::args::line().is_some_and(|line| !line.barclay) {
+        let words: Vec<String> = std::env::args().skip(1).collect();
+        eprint!("{}", crate::argument_check::banner(tool, &words));
+        eprint!("{}", crate::legacy::usage(tool));
+    } else {
+        eprint!("{}", crate::argument_check::usage(tool));
+    }
     for message in messages {
         eprintln!("{message}");
     }
@@ -187,6 +183,7 @@ pub fn refuse_validation(tool: &str, messages: &[String]) -> ! {
 
 /// The whole input, decoded.
 pub fn read_input(path: &str) -> (SamHeader, Vec<BamRecord>) {
+    crate::stream_output::check_file_is_readable(path).unwrap_or_else(|e| thrown(&e));
     let mut raw = Vec::new();
     if let Err(e) = std::fs::File::open(path).and_then(|mut f| f.read_to_end(&mut raw)) {
         fail(&format!("{e}"));

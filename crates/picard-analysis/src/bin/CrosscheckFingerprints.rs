@@ -3,7 +3,9 @@
 //! Ports `picard.fingerprint.CrosscheckFingerprints.doWork` at tag 3.4.0; the run is
 //! `picard_analysis::crosscheck_run`, and this is its argument surface and its writer.
 
-use picard_analysis::crosscheck_run::{run, write_outcome, DataType, Options};
+use picard_analysis::crosscheck_run::{
+    refuse_cram_without_reference, run, write_outcome, DataType, Options,
+};
 use picard_analysis::metrics_cli::{thrown, Args};
 
 fn main() {
@@ -42,6 +44,7 @@ fn main() {
         exit_code_when_no_valid_checks: args.int("EXIT_CODE_WHEN_NO_VALID_CHECKS", 1) as i32,
         max_effect_of_each_haplotype_block: args.double("MAX_EFFECT_OF_EACH_HAPLOTYPE_BLOCK", 3.0),
         require_index_files: args.bool("REQUIRE_INDEX_FILES", false),
+        test_input_readability: args.bool("TEST_INPUT_READABILITY", true),
         strict: !matches!(
             args.get("VALIDATION_STRINGENCY"),
             Some("LENIENT") | Some("SILENT")
@@ -52,6 +55,11 @@ fn main() {
         second_input_sample_map: args.get("SECOND_INPUT_SAMPLE_MAP").map(str::to_string),
         input_sample_file_map: args.get("INPUT_SAMPLE_FILE_MAP").map(str::to_string),
     };
+    refuse_cram_without_reference(
+        &options.tool,
+        args.get("REFERENCE_SEQUENCE"),
+        &[&options.inputs, &options.second_inputs],
+    );
     let outcome = run(&options).unwrap_or_else(|e| thrown(&e));
     std::process::exit(write_outcome(&options, &outcome));
 }

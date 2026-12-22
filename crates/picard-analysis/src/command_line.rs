@@ -8,54 +8,34 @@
 //!
 //! # Which command line
 //!
-//! The one of the parser Picard reads the same words with. `--NAME value` goes to Barclay's own
-//! ([`barclay_command_line`]). `NAME=value`, which `CommandLineSyntaxTranslater.isLegacyPicardStyle`
-//! recognises, goes to Barclay's `LegacyCommandLineArgumentParser`, whose line is the one its
-//! `checkNumArguments` builds:
-//!
-//! * the tool's simple name;
-//! * every positional argument, ` <value>`;
-//! * every option that was SET, ` NAME=<the field's value>`, in the parser's declaration order
-//!   rather than the order typed, and by its long name whatever name was typed;
-//! * a separator of three spaces;
-//! * every option left unset whose default string is not `null`, ` NAME=<default>`, in the same
-//!   order. An empty collection's default string is `null`, so an empty list is left out.
+//! `getCommandLine()` of the parser that read it ([`recorded`]). Both write the tool's simple name,
+//! then every positional value, then every option that was SET, in declaration order rather than the
+//! order typed and by its long name whatever name was typed, then every option left unset whose
+//! default is not `null`, in the same order; an empty collection's default string is `null`, so an
+//! empty list is left out. `LegacyCommandLineArgumentParser` writes ` NAME=<the field's value>`, a
+//! collection as a Java list, `[a, b]`, and three spaces between the set and the unset. Barclay's own
+//! parser writes `--NAME value`, a collection as one pair per element.
 //!
 //! The field's value is what the type's `String` constructor made of what was typed, printed with
 //! `toString()`, so `0.250` comes back `0.25`, `+0042` comes back `42`, `TRUE` comes back `true`
-//! and `dir//x/` comes back `dir/x`. A collection prints as a Java list, `[a, b]`, and a value of
-//! `null` empties it to `[]`; and the legacy parser ADDS to the collection the field already holds,
-//! so a typed value lands after the default elements rather than replacing them.
+//! and `dir//x/` comes back `dir/x`. A value of `null` empties a collection; and both parsers ADD
+//! to the collection the field already holds, so a typed value lands after the default elements
+//! rather than replacing them.
 //!
 //! What the parser declares, in which order and with which default, is data read off the parser
 //! itself by `tools/headerlines-conformance/HeaderLinesDump.java`: see `tool_options`.
 
-use crate::tool_options::{Kind, Order, ToolOptions, TOOLS};
+use crate::argument_check::{rows, Given, Parsed};
+use crate::tool_options::{OptionDecl, Order, ToolOptions, TOOLS};
 
 /// The jar's implementation version, which is what the legacy parser's `getVersion()` returns.
 pub const PICARD_VERSION: &str = "3.5.0";
 
 /// `CommandLineProgram.getVersion()`: Barclay's parser puts `Version:` before the jar's version.
 pub fn version() -> String {
-    let prefix = if barclay_syntax() { "Version:" } else { "" };
+    let legacy = crate::args::line().is_some_and(|line| !line.barclay);
+    let prefix = if legacy { "" } else { "Version:" };
     format!("{prefix}{PICARD_VERSION}")
-}
-
-/// Whether Picard would hand this process's command line to Barclay's parser rather than to the
-/// legacy one (`CommandLineSyntaxTranslater.isLegacyPicardStyle`: a word holds a `=` and none opens
-/// with `-`).
-fn barclay_syntax() -> bool {
-    let given = crate::remote::given_args().unwrap_or_else(|| std::env::args().skip(1).collect());
-    given.iter().any(|word| word.starts_with('-')) || !given.iter().any(|word| word.contains('='))
-}
-
-/// What one option holds once the command line is parsed.
-#[derive(Clone, Debug)]
-enum Value {
-    /// A scalar the user named, or `null`.
-    Scalar(Option<String>),
-    /// A collection's elements, defaults first.
-    List(Vec<String>),
 }
 
 /// The declarations of one tool, by its simple name.
@@ -65,7 +45,7 @@ pub fn tool_options(tool: &str) -> Option<&'static ToolOptions> {
 
 /// `java.io.UnixFileSystem.normalize`: repeated slashes collapse and a trailing one goes, except
 /// for the root itself.
-fn normalize_file(path: &str) -> String {
+pub(crate) fn normalize_file(path: &str) -> String {
     let mut out = String::with_capacity(path.len());
     let mut previous_slash = false;
     for c in path.chars() {
@@ -121,25 +101,6 @@ pub(crate) fn java_double(text: &str) -> Option<f64> {
     }
 }
 
-/// What the option's type makes of a typed value, printed as `toString()` prints it. A value the
-/// type refuses is kept as typed: Picard stops on it, so the line is never written.
-fn render(kind: Kind, text: &str) -> String {
-    match kind {
-        Kind::Text => text.to_string(),
-        Kind::File => normalize_file(text),
-        Kind::Integer => java_integer(text).map_or_else(|| text.to_string(), |v| v.to_string()),
-        Kind::Double => {
-            java_double(text).map_or_else(|| text.to_string(), jmath::to_string::double_to_string)
-        }
-        Kind::Float => java_double(text).map_or_else(
-            || text.to_string(),
-            |v| jmath::to_string::float_to_string(v as f32),
-        ),
-        // `new Boolean(s)` is `parseBoolean`: true for `true` in any case, false for anything else.
-        Kind::Boolean => text.eq_ignore_ascii_case("true").to_string(),
-    }
-}
-
 /// A collection's elements in the order its class iterates them.
 fn ordered(order: Order, constants: &[&str], list: &[String]) -> Vec<String> {
     match order {
@@ -174,131 +135,116 @@ fn default_elements(default: &str) -> Vec<String> {
     }
 }
 
-/// `LegacyCommandLineArgumentParser.getCommandLine()` for `args` (the arguments after the program
-/// name), as `parseArguments` and `checkNumArguments` build it.
-///
-/// A name the tool does not declare is left out: Picard refuses the whole command line there, so
-/// whatever this returns for it is never compared with anything.
-/// `parseArguments`: what each option holds, and the positional values, after `args`.
-fn parse(options: &ToolOptions, args: &[String]) -> (Vec<String>, Vec<Option<Value>>) {
-    let mut values: Vec<Option<Value>> = vec![None; options.options.len()];
-    let mut positional = Vec::new();
-    let mut i = 0;
-    while i < args.len() {
-        let arg = &args[i];
-        i += 1;
-        // `arg.split("=", 2)`: a NAME= with nothing after it takes the next word as its value.
-        let Some((key, value)) = arg.split_once('=') else {
-            if let Some(kind) = options.positional {
-                positional.push(render(kind, arg));
-            }
-            continue;
-        };
-        let value = if value.is_empty() && i < args.len() {
-            i += 1;
-            args[i - 1].as_str()
-        } else {
-            value
-        };
-        let key = key.to_ascii_uppercase();
-        let Some(index) = options
-            .options
-            .iter()
-            .position(|o| o.name == key || (!o.short.is_empty() && o.short == key))
-        else {
-            continue;
-        };
-        let option = &options.options[index];
-        let slot = &mut values[index];
-        if option.collection {
-            let mut list = match slot.take() {
-                Some(Value::List(list)) => list,
-                _ => default_elements(option.default),
-            };
-            if value == "null" {
-                list.clear();
-            } else {
-                let element = render(option.kind, value);
-                if option.order == Order::List || !list.contains(&element) {
-                    list.push(element);
-                }
-            }
-            *slot = Some(Value::List(list));
-        } else if value == "null" {
-            *slot = Some(Value::Scalar(None));
-        } else {
-            *slot = Some(Value::Scalar(Some(render(option.kind, value))));
+/// What a set collection holds: what its field starts with, then what the line adds.
+fn held(option: &OptionDecl, given: &Given) -> Vec<String> {
+    let mut list = default_elements(option.default);
+    for value in &given.values {
+        if value == "null" {
+            list.clear();
+        } else if option.order == Order::List || !list.contains(value) {
+            list.push(value.clone());
         }
     }
-
-    (positional, values)
+    ordered(option.order, option.constants, &list)
 }
 
-pub fn legacy_command_line(options: &ToolOptions, args: &[String]) -> String {
-    let (positional, values) = parse(options, args);
-    let mut line = String::from(options.name);
-    for value in &positional {
-        line.push(' ');
-        line.push_str(value);
+/// What an unset option holds, `None` for one the line leaves out.
+fn default_value(options: &ToolOptions, option: &OptionDecl) -> Option<String> {
+    let set = || heap_dependent_default(options.name, option.name);
+    (option.default != "null").then(|| set().unwrap_or_else(|| option.default.to_string()))
+}
+
+/// `getCommandLine()` of the parser that made `parsed` of a line: Barclay's own, or the legacy one.
+pub fn recorded(options: &ToolOptions, parsed: &Parsed, barclay: bool) -> String {
+    if barclay {
+        barclay_line(options, parsed)
+    } else {
+        legacy_line(options, parsed)
     }
-    for (option, value) in options.options.iter().zip(&values) {
-        let Some(value) = value else { continue };
-        line.push(' ');
-        line.push_str(option.name);
-        line.push('=');
-        match value {
-            Value::Scalar(Some(v)) => line.push_str(v),
-            Value::Scalar(None) => line.push_str("null"),
-            Value::List(list) => {
-                line.push('[');
-                line.push_str(&ordered(option.order, option.constants, list).join(", "));
-                line.push(']');
-            }
+}
+
+fn legacy_line(options: &ToolOptions, parsed: &Parsed) -> String {
+    let mut line = String::from(options.name);
+    // Each options file is noted as it is opened, before anything else is known.
+    for file in &parsed.options_files {
+        line.push_str(&format!(" OPTIONS_FILE={file}"));
+    }
+    for value in &parsed.positional {
+        line.push_str(&format!(" {value}"));
+    }
+    for option in options.options {
+        if let Some(given) = parsed.get(option.name) {
+            let value = if option.collection {
+                format!("[{}]", held(option, given).join(", "))
+            } else {
+                given.values.concat()
+            };
+            line.push_str(&format!(" {}={value}", option.name));
         }
     }
     line.push_str("   ");
-    for (option, value) in options.options.iter().zip(&values) {
-        if value.is_none() && option.default != "null" {
-            line.push(' ');
-            line.push_str(option.name);
-            line.push('=');
-            match heap_dependent_default(options.name, option.name) {
-                Some(default) => line.push_str(&default),
-                None => line.push_str(option.default),
+    for option in options.options {
+        if parsed.get(option.name).is_none() {
+            if let Some(default) = default_value(options, option) {
+                line.push_str(&format!(" {}={default}", option.name));
             }
         }
     }
     line
 }
 
-/// Barclay's `CommandLineArgumentParser.getCommandLine()` for the same words: the same two groups in
-/// the same order, each value as `--NAME value` under the field's own name and a collection as one
-/// pair per element, with the parser's own flags where `CommandLineProgram` declares them. An
-/// option set to `null` prints nothing, and the join still puts a space for it.
-pub fn barclay_command_line(options: &ToolOptions, args: &[String]) -> String {
-    let (positional, values) = parse(options, args);
+/// Barclay's own arguments, by their field's name and their own, in the order the parser declares
+/// them: after `CommandLineProgram`'s, but for the flags that name the JDK.
+const SPECIAL: [(&str, &str); 4] = [
+    ("HELP", "help"),
+    ("VERSION", "version"),
+    ("ARGUMENTS_FILE", "arguments_file"),
+    ("SHOW_HIDDEN", "showHidden"),
+];
+
+/// An option set to `null` prints nothing, and the join still puts a space for it.
+fn barclay_line(options: &ToolOptions, parsed: &Parsed) -> String {
+    let pairs = |name: &str, values: &[String]| {
+        let pairs: Vec<String> = values.iter().map(|v| format!("--{name} {v}")).collect();
+        pairs.join(" ")
+    };
+    let named = rows("named", options.name);
     let (mut set, mut unset) = (Vec::new(), Vec::new());
-    for (option, value) in options.options.iter().zip(values) {
+    for option in options.options {
         if option.name == "USE_JDK_DEFLATER" {
-            unset.push("--help false --version false --showHidden false".to_string());
-        }
-        let (group, elements) = match value {
-            Some(Value::Scalar(value)) => (&mut set, value.into_iter().collect()),
-            Some(Value::List(list)) => (&mut set, ordered(option.order, option.constants, &list)),
-            None if option.default == "null" => continue,
-            None if option.collection => (&mut unset, default_elements(option.default)),
-            None => {
-                let heap = heap_dependent_default(options.name, option.name);
-                (
-                    &mut unset,
-                    vec![heap.unwrap_or_else(|| option.default.to_string())],
-                )
+            for (field, name) in SPECIAL {
+                match parsed.get(field) {
+                    Some(given) => {
+                        set.push(pairs(name, given.typed.as_ref().unwrap_or(&given.values)));
+                    }
+                    None if field == "ARGUMENTS_FILE" => {}
+                    None => unset.push(format!("--{name} false")),
+                }
             }
-        };
-        let name = crate::argument_check::barclay_name(options.name, option.name);
-        let pairs: Vec<String> = elements.iter().map(|e| format!("--{name} {e}")).collect();
-        group.push(pairs.join(" "));
+        }
+        let name = named.iter().find(|f| f[6] == option.name);
+        let name = name.map_or(option.name, |f| f[5]);
+        match parsed.get(option.name) {
+            Some(Given {
+                typed: Some(typed), ..
+            }) => set.push(pairs(name, typed)),
+            Some(given) if option.collection => set.push(pairs(name, &held(option, given))),
+            Some(given) if given.values == ["null"] => set.push(String::new()),
+            Some(given) => set.push(pairs(name, &given.values)),
+            None => {
+                if let Some(default) = default_value(options, option) {
+                    let elements = if option.collection {
+                        default_elements(&default)
+                    } else {
+                        vec![default]
+                    };
+                    unset.push(pairs(name, &elements));
+                }
+            }
+        }
     }
+    let positional = parsed.positional_typed.as_ref();
+    let positional = positional.unwrap_or(&parsed.positional).clone();
     [vec![options.name.to_string()], positional, set, unset]
         .iter()
         .map(|group| group.join(" "))
@@ -377,34 +323,17 @@ pub fn container_max_memory() -> Option<i64> {
     }
 }
 
-/// One scalar option of `tool` as `args` set it: `None` when unset, `Some(None)` when set to
-/// `null`, otherwise the value as its type prints it.
-pub fn argument(tool: &str, args: &[String], name: &str) -> Option<Option<String>> {
-    let options = tool_options(tool)?;
-    let index = options.options.iter().position(|o| o.name == name)?;
-    match parse(options, args).1.swap_remove(index)? {
-        Value::Scalar(value) => Some(value),
-        Value::List(list) => Some(Some(format!("[{}]", list.join(", ")))),
-    }
-}
-
-/// The command line of this process, as Picard would record it for `tool`.
+/// The command line of this process, as Picard would record it for `tool`; of an empty line where
+/// [`crate::argument_check::check`] has read none.
 ///
-/// The arguments are this process's own. A tool picard-rs has no declarations for is a bug in the
-/// generated table, and it is reported as one rather than papered over.
+/// A tool picard-rs has no declarations for is a bug in the generated table, and it is reported as
+/// one rather than papered over.
 pub fn command_line(tool: &str) -> String {
-    // A run on staged copies records the words the user gave, `gs://` paths included, as Picard does.
-    let args: Vec<String> = match crate::remote::given_args() {
-        Some(given) => crate::args::from_barclay(tool, &given),
-        None => crate::args::raw().into_iter().skip(1).collect(),
+    let recorded = match crate::args::line() {
+        Some(line) => line.recorded.clone(),
+        None => tool_options(tool).map(|options| recorded(options, &Parsed::default(), true)),
     };
-    let options = tool_options(tool)
-        .unwrap_or_else(|| panic!("no option declarations for {tool} in tool_options"));
-    if barclay_syntax() {
-        barclay_command_line(options, &args)
-    } else {
-        legacy_command_line(options, &args)
-    }
+    recorded.unwrap_or_else(|| panic!("no option declarations for {tool} in tool_options"))
 }
 
 /// `java.util.Date.toString()`: `EEE MMM dd HH:mm:ss zzz yyyy`, in English whatever the locale, in
@@ -501,22 +430,202 @@ pub fn java_iso8601(seconds: i64) -> String {
 }
 
 /// The moment a wall time names in the default zone, as a `SimpleDateFormat` in that zone parses
-/// it: `month` is 1-based.
-/// shortcut: a wall time that a daylight-saving change skips or repeats is resolved by the C
-/// library's `mktime`, which may not pick the instant Java's calendar does.
+/// it: `month` is 1-based. A time that a change of the clocks skips or repeats is read as standard
+/// time.
 pub fn local_epoch(year: i64, month: i64, day: i64, hour: i64, minute: i64, second: i64) -> i64 {
-    // SAFETY: `mktime` reads and normalizes only the `tm` it is given.
-    unsafe {
-        let mut tm: libc::tm = std::mem::zeroed();
-        tm.tm_year = (year - 1900) as libc::c_int;
-        tm.tm_mon = (month - 1) as libc::c_int;
-        tm.tm_mday = day as libc::c_int;
-        tm.tm_hour = hour as libc::c_int;
-        tm.tm_min = minute as libc::c_int;
-        tm.tm_sec = second as libc::c_int;
-        tm.tm_isdst = -1;
-        libc::mktime(&mut tm) as i64
+    let wall = ((days_from_civil(year, month, day) * 24 + hour) * 60 + minute) * 60 + second;
+    // The moment `mktime` finds, and whether the clock shows the wall time then.
+    let found = |daylight: libc::c_int| {
+        // SAFETY: `mktime` reads and normalizes only the `tm` it is given.
+        unsafe {
+            let mut tm: libc::tm = std::mem::zeroed();
+            tm.tm_year = (year - 1900) as libc::c_int;
+            tm.tm_mon = (month - 1) as libc::c_int;
+            tm.tm_mday = day as libc::c_int;
+            tm.tm_hour = hour as libc::c_int;
+            tm.tm_min = minute as libc::c_int;
+            tm.tm_sec = second as libc::c_int;
+            tm.tm_isdst = daylight;
+            let at = libc::mktime(&mut tm) as i64;
+            (at, at + tm.tm_gmtoff == wall)
+        }
+    };
+    match (found(0), found(-1)) {
+        ((_, false), (daylight, true)) => daylight,
+        ((standard, _), _) => standard,
     }
+}
+
+/// Days from 1970-01-01 to a day in UTC. A month past the year's twelve, or a day past the month's,
+/// carries, as in a lenient `Calendar`.
+pub fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let (year, month) = (
+        year + (month - 1).div_euclid(12),
+        (month - 1).rem_euclid(12) + 1,
+    );
+    // Howard Hinnant's algorithm.
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = (month + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// `new Date(String)`, in seconds since the epoch, from what `Date.parse` documents: numbers told
+/// apart by what follows them and by what is known already, names of days, months and zones, and
+/// anything in parentheses left aside. `None` where it throws.
+/// shortcut: a year of two digits is put in the century it documents, from today's year rather than
+/// from the year the JVM started in.
+pub fn parse_date(text: &str) -> Option<i64> {
+    const DAYS: [&str; 7] = [
+        "sunday",
+        "monday",
+        "tuesday",
+        "wednesday",
+        "thursday",
+        "friday",
+        "saturday",
+    ];
+    const MONTHS: [&str; 12] = [
+        "january",
+        "february",
+        "march",
+        "april",
+        "may",
+        "june",
+        "july",
+        "august",
+        "september",
+        "october",
+        "november",
+        "december",
+    ];
+    // Minutes west of Greenwich.
+    const ZONES: [(&str, i64); 11] = [
+        ("gmt", 0),
+        ("ut", 0),
+        ("utc", 0),
+        ("est", 300),
+        ("edt", 240),
+        ("cst", 360),
+        ("cdt", 300),
+        ("mst", 420),
+        ("mdt", 360),
+        ("pst", 480),
+        ("pdt", 420),
+    ];
+    let blank = |c: char| c <= ' ' || c == ',';
+    let (mut year, mut month, mut day) = (None, None, None);
+    let (mut hour, mut minute, mut second) = (None, None, None);
+    let mut west = None;
+    // The slash, colon or sign just read.
+    let mut mark = ' ';
+    let mut rest = text;
+    while let Some(first) = rest.chars().next() {
+        if blank(first) {
+            rest = &rest[first.len_utf8()..];
+        } else if first == '(' {
+            let mut depth = 0;
+            let closes = |c: char| {
+                depth += i32::from(c == '(') - i32::from(c == ')');
+                depth == 0
+            };
+            rest = rest.split_once(closes).map_or("", |(_, after)| after);
+        } else if "/:+-".contains(first) {
+            mark = first;
+            rest = &rest[1..];
+        } else if first.is_ascii_digit() {
+            let end = rest.find(|c: char| !c.is_ascii_digit());
+            let (digits, after) = rest.split_at(end.unwrap_or(rest.len()));
+            rest = after;
+            let number: i64 = digits.parse().ok()?;
+            let next = rest.chars().next().filter(|c| !blank(*c));
+            let slot = if mark == '+' || (mark == '-' && year.is_some()) {
+                let minutes = if number < 24 {
+                    number * 60
+                } else {
+                    number / 100 * 60 + number % 100
+                };
+                if west.is_some_and(|zone| zone != 0) {
+                    return None;
+                }
+                west = Some(if mark == '+' { -minutes } else { minutes });
+                mark = ' ';
+                continue;
+            } else if number >= 70 {
+                if !matches!(next, None | Some('/')) {
+                    return None;
+                }
+                &mut year
+            } else {
+                match next {
+                    Some(':') if hour.is_none() => &mut hour,
+                    Some(':') => &mut minute,
+                    // No month is the zeroth, and it stays to be read.
+                    Some('/') if month.is_none() && number == 0 => {
+                        mark = ' ';
+                        continue;
+                    }
+                    Some('/') if month.is_none() => &mut month,
+                    Some('/') => &mut day,
+                    Some(c) if c != '-' => return None,
+                    _ if hour.is_some() && minute.is_none() => &mut minute,
+                    _ if minute.is_some() && second.is_none() => &mut second,
+                    _ if day.is_none() => &mut day,
+                    _ if month.is_some() => &mut year,
+                    _ => return None,
+                }
+            };
+            if slot.replace(number).is_some() {
+                return None;
+            }
+            mark = ' ';
+        } else {
+            let end = rest.find(|c: char| !c.is_ascii_alphabetic());
+            let (word, after) = rest.split_at(end.unwrap_or(rest.len()));
+            rest = after;
+            let word = word.to_ascii_lowercase();
+            let starts = |name: &&str| word.len() > 1 && name.starts_with(&word);
+            if starts(&"am") || starts(&"pm") {
+                let twelve = hour.filter(|hour| (1..=12).contains(hour))?;
+                hour = Some(twelve % 12 + if word == "pm" { 12 } else { 0 });
+            } else if let Some(&(_, minutes)) = ZONES.iter().find(|zone| starts(&zone.0)) {
+                west = Some(minutes);
+            } else if let Some(at) = MONTHS.iter().rposition(&starts) {
+                if month.replace(at as i64 + 1).is_some() {
+                    return None;
+                }
+            } else if !DAYS.iter().any(starts) {
+                return None;
+            }
+            mark = ' ';
+        }
+    }
+    let (mut year, month, day) = (year?, month?, day?);
+    if year < 100 {
+        let first = local_time(now()).year - 80;
+        year += first / 100 * 100;
+        if year < first {
+            year += 100;
+        }
+    }
+    let [hour, minute, second] = [hour, minute, second].map(|field| field.unwrap_or(0));
+    Some(match west {
+        None => local_epoch(year, month, day, hour, minute, second),
+        Some(west) => {
+            let minutes = (days_from_civil(year, month, day) * 24 + hour) * 60 + minute + west;
+            minutes * 60 + second
+        }
+    })
+}
+
+/// Seconds since the epoch.
+fn now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64)
 }
 
 /// The same fields in UTC, for when the C library cannot say.
@@ -548,22 +657,14 @@ fn utc(seconds: i64) -> LocalTime {
 /// `new Date().toString()`: the moment it is asked, as a VCF's `##fileDate` or a report's
 /// `Generated on:` writes it.
 pub fn java_date_now() -> String {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs() as i64);
-    java_date(now)
+    java_date(now())
 }
 
 /// The start of the run: `instanceMain`'s `startDate`, taken once, so every metrics file one run
 /// writes says the same.
 pub fn started_on() -> &'static str {
     static STARTED: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    STARTED.get_or_init(|| {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs() as i64);
-        format!("Started on: {}", java_date(now))
-    })
+    STARTED.get_or_init(|| format!("Started on: {}", java_date(now())))
 }
 
 /// `getMetricsFile()`'s two headers for `tool`: the command line and the start of the run.
@@ -656,16 +757,16 @@ pub struct ProgramGroup {
 impl ProgramGroup {
     /// The four arguments as this process's command line sets them for `tool`.
     pub fn of(tool: &str) -> Self {
-        let args: Vec<String> = crate::args::raw().into_iter().skip(1).collect();
-        let get = |name: &str, default: Option<String>| match argument(tool, &args, name) {
-            None => default,
-            Some(value) => value,
+        let args = crate::args::process();
+        let get = |name: &str, default: Option<&str>| match crate::args::every(&args, name).pop() {
+            None => default.map(str::to_string),
+            Some(value) => Some(value).filter(|value| value != "null"),
         };
         ProgramGroup {
-            record_id: get("PROGRAM_RECORD_ID", Some("MarkDuplicates".to_string())),
-            version: get("PROGRAM_GROUP_VERSION", None),
-            command_line: get("PROGRAM_GROUP_COMMAND_LINE", None),
-            name: get("PROGRAM_GROUP_NAME", Some(tool.to_string())),
+            record_id: get("PROGRAM_RECORD_ID=", Some("MarkDuplicates")),
+            version: get("PROGRAM_GROUP_VERSION=", None),
+            command_line: get("PROGRAM_GROUP_COMMAND_LINE=", None),
+            name: get("PROGRAM_GROUP_NAME=", Some(tool)),
         }
     }
 }
@@ -730,17 +831,6 @@ mod tests {
     }
 
     #[test]
-    fn numbers_print_as_their_java_type_prints_them() {
-        assert_eq!(render(Kind::Integer, "+0042"), "42");
-        assert_eq!(render(Kind::Integer, "-3"), "-3");
-        assert_eq!(render(Kind::Double, "0.250"), "0.25");
-        assert_eq!(render(Kind::Double, "1E7"), "1.0E7");
-        assert_eq!(render(Kind::Double, "1e-3"), "0.001");
-        assert_eq!(render(Kind::Boolean, "TRUE"), "true");
-        assert_eq!(render(Kind::Boolean, "T"), "false");
-    }
-
-    #[test]
     fn the_heap_default_is_what_a_two_gigabyte_heap_gives_picard() {
         // The header-lines dump runs with -Xmx2g, and EstimateLibraryComplexity's default there
         // is the number this has to reproduce for that heap.
@@ -764,6 +854,28 @@ mod tests {
         ] {
             assert_eq!(default_heap(memory), heap, "{memory}");
         }
+    }
+
+    #[test]
+    fn a_date_reads_as_java_reads_it() {
+        // `new Date(text).getTime() / 1000` on OpenJDK 17, `None` where it throws.
+        for (text, java) in [
+            ("Sat, 12 Aug 1995 13:30:00 GMT", Some(808_234_200)),
+            ("Sat, 12 Aug 1995 13:30:00 GMT+0430", Some(808_218_000)),
+            ("12 Aug 1995 1:30 pm pdt", Some(808_259_400)),
+            ("1995/8/12 13:30 +4", Some(808_219_800)),
+            ("Ma (or March) 3 2011 GMT", Some(1_304_380_800)),
+            ("2/30/2011 12:05 am UT", Some(1_299_024_300)),
+            ("yesterday", None),
+            ("2011-04-23 GMT", None),
+            ("0/0/2011 GMT", None),
+            ("Apr 2011 GMT", None),
+        ] {
+            assert_eq!(parse_date(text), java, "{text}");
+        }
+        // Without a zone, in the default one, a year of two digits being one of the last eighty.
+        let day = Some(local_epoch(2011, 4, 23, 0, 0, 0));
+        assert_eq!([parse_date("2011/04/23"), parse_date("4/23/11")], [day; 2]);
     }
 
     #[test]

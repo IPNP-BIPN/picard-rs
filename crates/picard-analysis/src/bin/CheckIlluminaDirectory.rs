@@ -1,26 +1,97 @@
 //! `CheckIlluminaDirectory` as a runnable binary: the covering array's port side.
 //!
-//! Ports `picard.illumina.CheckIlluminaDirectory.doWork` and `verifyLane` at tag 3.4.0 for
-//! per-tile runs, over `picard_analysis::illumina_dir`. The tool's answer is its log and its exit
-//! code: each data type is matched to the first format whose files are there, each format checks
-//! its files for the tiles `TileMetricsOut.bin` lists and the cycles the read structure keeps, and
-//! every failure is one log line.
+//! Ports `picard.illumina.CheckIlluminaDirectory.doWork` and `verifyLane` at tag 3.5.0, over
+//! `picard_analysis::illumina_dir`. The tool's answer is its log, its exit code and the failure
+//! count it leaves in `./errors.count`: each data type is matched to the first format whose files
+//! are there, each format checks its files for the tiles `TileMetricsOut.bin` lists and the cycles
+//! the read structure keeps, and every failure is one log line. A NovaSeq's lane has its `.cbcl`
+//! files checked against the sizes they give instead.
 //!
-//! The reference also writes the failure count to `./errors.count` in its working directory, which
-//! is outside what a run is compared on; the port leaves that file unwritten. `LINK_LOCS` links the
-//! run's `s.locs` into a lane directory, which a corpus mounted read-only refuses; `FAKE_FILES`
-//! only acts on a data type with no files at all.
+//! `LINK_LOCS` links the run's `s.locs` into a lane directory, which a corpus mounted read-only
+//! refuses; `FAKE_FILES` writes the files found missing.
 
+use std::path::{Path, PathBuf};
+
+use picard_analysis::basecalls_converter::tile_order;
 use picard_analysis::illumina_dir::{
-    expected_tiles, log_info, long_lane, Layout, PerTile, PerTilePerCycle,
+    cbcl_files, expected_tiles, log_info, long_lane, multi_tile_cycles, tiled_files, CbclFiles,
+    Layout, MultiTile, PerTile, PerTilePerCycle,
 };
 use picard_analysis::illumina_files::{parse_read_structure, SegmentKind};
+use picard_analysis::illumina_reader::{cbcl_headers, locs};
 use picard_analysis::metrics_cli::{thrown, Args};
+use picard_analysis::stream_output::assert_directory_is_readable;
+use picard_analysis::vcf_io::{log, log_error};
 
 const CLASS: &str = "CheckIlluminaDirectory";
 
 /// `IlluminaDataType`, in enum order, which is the order a `TreeSet` of them walks.
 const DATA_TYPES: [&str; 5] = ["Position", "BaseCalls", "QualityScores", "PF", "Barcodes"];
+
+/// A lane of `.cbcl` files: each cycle's, against the sizes their headers give.
+fn check_cbcls(
+    layout: &Layout,
+    lane: i32,
+    cycles: &[i32],
+    files: &CbclFiles,
+) -> Result<(), String> {
+    let filters = tiled_files(&layout.basecalls.join(long_lane(lane)), lane, ".filter");
+    let mut tiles: Vec<i32> = filters.into_keys().collect();
+    tiles.sort_by(tile_order);
+    locs(&layout.intensities.join("s.locs"))?;
+    let mut headers = Vec::new();
+    for (at, tile) in tiles.iter().enumerate() {
+        log_info("CbclReader", &format!("Processing tile {tile}"));
+        if at == 0 {
+            headers = cbcl_headers(files, cycles)?;
+        }
+        // `getHeaderSize`: of the last header read, which every file's length is taken less.
+        let last = headers.last().and_then(|surfaces| surfaces.last());
+        let header_size = last.map_or(0, |(_, header)| header.size as i64);
+        for (cycle, surfaces) in cycles.iter().zip(&headers) {
+            let tiles = || surfaces.iter().flat_map(|(_, header)| &header.tiles);
+            // Two bytes are the start of a gzip header, and all an empty block has.
+            let empty: Vec<String> = (tiles().filter(|tile| tile.deflated <= 2))
+                .map(|tile| tile.tile.to_string())
+                .collect();
+            if !empty.is_empty() {
+                let warning = format!("The following tiles have no data for cycle {cycle}");
+                log("WARNING", CLASS, &warning);
+                log("WARNING", CLASS, &empty.join(", "));
+            }
+            let expected: i64 = tiles().map(|tile| i64::from(tile.deflated)).sum();
+            let length = |path: &Path| path.metadata().map_or(0, |m| m.len() as i64);
+            let found: i64 = (surfaces.iter())
+                .map(|(path, _)| length(path) - header_size)
+                .sum();
+            if found != expected {
+                let files: Vec<String> = (surfaces.iter())
+                    .map(|(path, _)| path.display().to_string())
+                    .collect();
+                return Err(format!(
+                    "picard.PicardException: File [{}] is not the expected size of {expected} instead it is {found}",
+                    files.join(", ")
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `Files.write(Paths.get("./errors.count"), ...)`, a failure to write it being logged.
+fn write_error_count(total: usize) {
+    if let Err(e) = std::fs::write("errors.count", total.to_string()) {
+        log_error(CLASS, "Unable to write number of errors to file");
+        let reason = e.to_string();
+        let reason = reason.split(" (os error").next().unwrap_or_default();
+        match e.kind() {
+            std::io::ErrorKind::PermissionDenied => {
+                eprintln!("java.nio.file.AccessDeniedException: ./errors.count")
+            }
+            _ => eprintln!("java.nio.file.FileSystemException: ./errors.count: {reason}"),
+        }
+    }
+}
 
 fn main() {
     picard_analysis::argument_check::check("CheckIlluminaDirectory");
@@ -32,15 +103,15 @@ fn main() {
         ("T", "TILE_NUMBERS"),
         ("DT", "DATA_TYPES"),
     ]);
-    let basecalls = std::path::PathBuf::from(args.required("BASECALLS_DIR"));
-    let structure = parse_read_structure(&args.required("READ_STRUCTURE"))
-        .unwrap_or_else(|| thrown("picard.PicardException: Read structure could not be parsed"));
+    let basecalls = PathBuf::from(args.required("BASECALLS_DIR"));
     let lanes: Vec<i32> = args
         .collection("LANES", &[])
         .iter()
         .filter_map(|v| v.parse().ok())
         .collect();
-    // `customCommandLineValidation`: one message for every lane, at the first below 1.
+    // `customCommandLineValidation`: the directory, then one message for every lane, at the first
+    // below 1.
+    assert_directory_is_readable(&args.required("BASECALLS_DIR"));
     if lanes.iter().any(|&lane| lane < 1) {
         let passed: Vec<String> = lanes.iter().map(i32::to_string).collect();
         picard_analysis::metrics_cli::refuse_validation(
@@ -51,6 +122,9 @@ fn main() {
             )],
         );
     }
+    let structure = parse_read_structure(&args.required("READ_STRUCTURE"))
+        .unwrap_or_else(|| thrown("picard.PicardException: Read structure could not be parsed"));
+    let fake_files = args.bool("FAKE_FILES", false);
     let tile_numbers: Vec<i32> = args
         .collection("TILE_NUMBERS", &[])
         .iter()
@@ -103,11 +177,11 @@ fn main() {
     let mut total = 0usize;
     for &lane in &lanes {
         let lane_dir = basecalls.join(long_lane(lane));
-        if !lane_dir.is_dir() {
-            thrown(&format!(
-                "htsjdk.samtools.SAMException: Directory does not exist: {}",
-                absolute(&lane_dir)
-            ));
+        assert_directory_is_readable(&lane_dir.display().to_string());
+        let cbcls = cbcl_files(&lane_dir, lane);
+        if !cbcls.is_empty() {
+            check_cbcls(&layout, lane, &cycles, &cbcls).unwrap_or_else(|e| thrown(&e));
+            continue;
         }
         let mut tiles = expected_tiles(&layout, lane).unwrap_or_else(|e| thrown(&e));
         if !tile_numbers.is_empty() {
@@ -153,32 +227,44 @@ fn main() {
         if cycles.is_empty() {
             thrown("picard.PicardException: 0 output cycles were specified!");
         }
-        // The formats, in `SupportedIlluminaFormat` order; the multi-tile and CBCL ones are
-        // never available without their tile index or compressed cycle files.
-        let bcl = PerTilePerCycle::new(".bcl", &lane_dir, lane);
         let intensity_lane = layout.intensities.join(long_lane(lane));
+        let multi_tile = |extension: &str, base: &Path| {
+            MultiTile::new(extension, base, &lane_dir, lane).unwrap_or_else(|e| thrown(&e))
+        };
+        let lane_filter = multi_tile(".filter", &lane_dir);
+        let lane_locs = multi_tile(".locs", &intensity_lane);
+        let lane_cycles = multi_tile_cycles(&lane_dir);
+        let bcl = PerTilePerCycle::bcl(&lane_dir, lane).unwrap_or_else(|e| thrown(&e));
         let mut locs = PerTile::or_per_run(".locs", &intensity_lane, lane);
         let mut clocs = PerTile::new(".clocs", &intensity_lane, lane);
         let mut pos = PerTile::new("_pos.txt", &layout.intensities, lane);
         let mut filter = PerTile::new(".filter", &lane_dir, lane);
         let mut barcode = PerTile::new("_barcode.txt", &basecalls, lane);
         let format_of = |t: &str| -> Option<&'static str> {
-            match t {
-                "BaseCalls" | "QualityScores" => bcl.files_available().then_some("Bcl"),
-                "PF" => filter.files_available().then_some("Filter"),
-                "Position" => {
-                    if locs.files_available() {
-                        Some("Locs")
-                    } else if clocs.files_available() {
-                        Some("Clocs")
-                    } else if pos.files_available() {
-                        Some("Pos")
-                    } else {
-                        None
-                    }
-                }
-                _ => barcode.files_available().then_some("Barcode"),
-            }
+            let formats: &[(bool, &str)] = match t {
+                "BaseCalls" | "QualityScores" => &[
+                    (
+                        lane_filter.tiles.is_some() && !lane_cycles.is_empty(),
+                        "MultiTileBcl",
+                    ),
+                    (bcl.files_available(), "Bcl"),
+                ],
+                "PF" => &[
+                    (lane_filter.files_available(lane), "MultiTileFilter"),
+                    (filter.files_available(), "Filter"),
+                ],
+                "Position" => &[
+                    (lane_locs.files_available(lane), "MultiTileLocs"),
+                    (locs.files_available(), "Locs"),
+                    (clocs.files_available(), "Clocs"),
+                    (pos.files_available(), "Pos"),
+                ],
+                _ => &[(barcode.files_available(), "Barcode")],
+            };
+            formats
+                .iter()
+                .find(|(available, _)| *available)
+                .map(|f| f.1)
         };
         let chosen: Vec<(&str, Option<&str>)> = types.iter().map(|t| (*t, format_of(t))).collect();
         let mut failures = 0usize;
@@ -188,6 +274,19 @@ fn main() {
             .map(|(t, _)| *t)
             .collect();
         if !unmatched.is_empty() {
+            for kind in unmatched.iter().filter(|_| fake_files) {
+                log_info(CLASS, &format!("Faking files for {kind}"));
+                // `findPreferredFormat`: the first format of its type.
+                match *kind {
+                    "Position" => lane_locs.fake(&tiles, lane),
+                    "PF" => lane_filter.fake(&tiles, lane),
+                    "Barcodes" => barcode.fake(&tiles, lane),
+                    // `MultiTileBclFileUtil.fakeFiles` writes nothing for a lane without an index.
+                    // shortcut: nor is anything written here for one with an index and no cycle
+                    // file; fake `<cycle>.bcl.bgzf` and its `.bci` if a run asks for it.
+                    _ => {}
+                }
+            }
             log_info(
                 CLASS,
                 &format!(
@@ -197,7 +296,18 @@ fn main() {
             );
             failures += unmatched.len();
         }
-        for format in ["Bcl", "Locs", "Clocs", "Pos", "Filter", "Barcode"] {
+        // `SupportedIlluminaFormat`'s order.
+        for format in [
+            "Bcl",
+            "Locs",
+            "Clocs",
+            "Pos",
+            "Filter",
+            "Barcode",
+            "MultiTileFilter",
+            "MultiTileLocs",
+            "MultiTileBcl",
+        ] {
             if !chosen.iter().any(|(_, f)| *f == Some(format)) {
                 continue;
             }
@@ -207,8 +317,31 @@ fn main() {
                 "Clocs" => clocs.verify(&tiles),
                 "Pos" => pos.verify(&tiles),
                 "Filter" => filter.verify(&tiles),
-                _ => barcode.verify(&tiles),
+                "Barcode" => barcode.verify(&tiles),
+                "MultiTileFilter" => lane_filter.verify(&tiles),
+                "MultiTileLocs" => lane_locs.verify(&tiles),
+                _ => {
+                    let missing = cycles.iter().filter(|cycle| !lane_cycles.contains(cycle));
+                    let mut failures = lane_filter.verify(&tiles);
+                    failures.extend(missing.map(|cycle| {
+                        format!("{cycle}.bcl.bgzf not found in {}", lane_dir.display())
+                    }));
+                    failures
+                }
             };
+            if fake_files && !found.is_empty() {
+                match format {
+                    "Bcl" => bcl.fake(&tiles, &cycles, lane),
+                    "Locs" => locs.fake(&tiles, lane),
+                    "Clocs" => clocs.fake(&tiles, lane),
+                    "Pos" => pos.fake(&tiles, lane),
+                    "Filter" => filter.fake(&tiles, lane),
+                    "Barcode" => barcode.fake(&tiles, lane),
+                    "MultiTileFilter" => lane_filter.fake(&tiles, lane),
+                    "MultiTileLocs" => lane_locs.fake(&tiles, lane),
+                    _ => {}
+                }
+            }
             failures += found.len();
             for f in &found {
                 log_info(CLASS, f);
@@ -231,6 +364,7 @@ fn main() {
             "SUCCEEDED!  All required files are present and non-empty.",
         );
     } else {
+        write_error_count(total);
         log_info(
             CLASS,
             &format!(

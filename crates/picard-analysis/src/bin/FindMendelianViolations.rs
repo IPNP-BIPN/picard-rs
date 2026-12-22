@@ -13,9 +13,11 @@
 
 use htsjdk_metrics::file::{MetricBean, MetricsFile, Value};
 use picard_analysis::args::{arg, every};
+use picard_analysis::barcode_extractor::hash_set_order;
 use picard_analysis::find_mendelian_violations::{
     accumulate, metrics_for, Genotype, Interval, Metrics, Options, Outcome, Sex, Site, Trio,
 };
+use picard_analysis::java_hash_map::string_hash_code;
 use picard_analysis::vcf_io::{die, log_error, VcfReader};
 
 const COLUMNS: [&str; 14] = [
@@ -346,21 +348,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     // `customCommandLineValidation`: a contig named as both sexes is refused before anything runs.
-    {
-        let mut both: Vec<&String> = options
-            .female_chroms
-            .iter()
-            .filter(|name| options.male_chroms.contains(name))
-            .collect();
-        both.dedup();
-        if !both.is_empty() {
-            let names: Vec<&str> = both.iter().map(|name| name.as_str()).collect();
-            eprintln!(
-                "The following chromosomes were listed as both male and female sex chromosomes: [{}]",
-                names.join(", ")
-            );
-            std::process::exit(1);
+    // It is named in the order of `new HashSet<>(FEMALE_CHROMS)`.
+    let mut female: Vec<(i32, &str)> = Vec::new();
+    for name in &options.female_chroms {
+        let named = (string_hash_code(name), name.as_str());
+        if !female.contains(&named) {
+            female.push(named);
         }
+    }
+    let buckets = ((female.len() as f32 / 0.75) as usize + 1).max(16);
+    let mut both = hash_set_order(female, buckets);
+    both.retain(|name| options.male_chroms.iter().any(|male| male == name));
+    if !both.is_empty() {
+        let message = format!(
+            "The following chromosomes were listed as both male and female sex chromosomes: [{}]",
+            both.join(", ")
+        );
+        picard_analysis::metrics_cli::refuse_validation("FindMendelianViolations", &[message]);
     }
     let vcf_dir = arg(&args, "VCF_DIR=");
     // `IOUtil.assertDirectoryIsWritable(VCF_DIR)`, before anything is read.

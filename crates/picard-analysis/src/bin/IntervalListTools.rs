@@ -45,7 +45,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     picard_analysis::output::install();
     let args: Vec<String> = picard_analysis::args::process().into_iter().collect();
     let inputs = picard_analysis::args::inputs(&args)?;
-    let output_path = arg(&args, "OUTPUT=").ok_or("OUTPUT= is required")?;
+    // Optional: a run may only count (`COUNT_OUTPUT`, or `OUTPUT_VALUE` on stdout).
+    let output_path = arg(&args, "OUTPUT=");
     // Both are lists: each is padded, then reduced by the action's `reduceEach`.
     let second_inputs = picard_analysis::args::all(&args, "SECOND_INPUT=", "SI=");
     let flag = |key: &str, default: bool| {
@@ -72,8 +73,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let output_value = arg(&args, "OUTPUT_VALUE=").unwrap_or_else(|| "NONE".to_string());
     let count_output = arg(&args, "COUNT_OUTPUT=");
 
-    // `customCommandLineValidation`, in its own order: Barclay collects every message and prints
-    // them after the usage block, so a row that breaks two rules prints both.
+    // `customCommandLineValidation`: a row that breaks two rules prints both messages.
     let mut errors: Vec<String> = Vec::new();
     let mut scatter_count: i32 = arg(&args, "SCATTER_COUNT=")
         .and_then(|value| value.parse().ok())
@@ -87,6 +87,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .ok_or_else(|| format!("unknown SUBDIVISION_MODE: {mode_name}"))?;
     if scatter_count < 1 {
         errors.push("SCATTER_COUNT must be greater than 0.".to_string());
+    }
+    let break_bands_at_multiples_of: i32 = arg(&args, "BREAK_BANDS_AT_MULTIPLES_OF=")
+        .map(|value| value.parse())
+        .transpose()?
+        .unwrap_or(0);
+    if break_bands_at_multiples_of < 0 {
+        errors.push("BREAK_BANDS_AT_MULTIPLES_OF must be greater than or equal to 0.".to_string());
     }
     if second_inputs.is_empty() && takes_second_input {
         errors.push(format!(
@@ -102,10 +109,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         errors.push("COUNT_OUTPUT was provided but OUTPUT_VALUE is set to NONE.".to_string());
     }
     if !errors.is_empty() {
-        for message in &errors {
-            eprintln!("{message}");
-        }
-        std::process::exit(1);
+        picard_analysis::metrics_cli::refuse_validation("IntervalListTools", &errors);
     }
 
     if let Some(stringency) = arg(&args, "VALIDATION_STRINGENCY=") {
@@ -124,10 +128,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .map(|v| v.parse::<i32>())
             .transpose()?
             .unwrap_or(0),
-        break_bands_at_multiples_of: arg(&args, "BREAK_BANDS_AT_MULTIPLES_OF=")
-            .map(|v| v.parse::<i32>())
-            .transpose()?
-            .unwrap_or(0),
+        break_bands_at_multiples_of,
     };
 
     let output =
@@ -173,46 +174,51 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let weight = mode.list_weight(&intervals) as f64;
         scatter_count = (weight / content as f64 + 0.5).floor() as i32;
     }
-    if scatter_count > 1 {
-        // `writeScatterIntervals`: OUTPUT is a directory of `temp_NNNN_of_N/scattered.interval_list`.
-        let (list_header, lists) = scatter(&header, intervals, &contigs, scatter_count, mode);
-        let (mut bases, mut intervals) = (0i64, 0i64);
-        for (index, list) in lists.iter().enumerate() {
-            let directory = std::path::Path::new(&output_path)
-                .join(format!("temp_{:04}_of_{scatter_count}", index + 1));
-            std::fs::create_dir_all(&directory)?;
-            write_list(
-                &directory.join("scattered.interval_list"),
-                &list_header,
-                &contigs,
-                list,
-            )?;
-            bases += list.iter().map(|i| i64::from(i.length())).sum::<i64>();
-            intervals += list.len() as i64;
-        }
-        if let Some(path) = &count_output {
-            let value = if output_value == "BASES" {
-                bases
-            } else {
-                intervals
-            };
-            std::fs::write(path, format!("{value}\n"))?;
-        }
-        return Ok(());
-    }
-    write_list(
-        std::path::Path::new(&output_path),
-        &header,
-        &contigs,
-        &intervals,
-    )?;
-    // `OUTPUT_VALUE.output`: the bases or the intervals of what was written, one line.
-    if let Some(path) = &count_output {
-        let value = match output_value.as_str() {
-            "BASES" => intervals.iter().map(|i| i64::from(i.length())).sum::<i64>(),
-            _ => intervals.len() as i64,
+    let (bases, count) =
+        if let Some(output_path) = output_path.as_ref().filter(|_| scatter_count > 1) {
+            // `writeScatterIntervals`: OUTPUT is a directory of `temp_NNNN_of_N/scattered.interval_list`.
+            let (list_header, lists) = scatter(&header, intervals, &contigs, scatter_count, mode);
+            let (mut bases, mut intervals) = (0i64, 0i64);
+            for (index, list) in lists.iter().enumerate() {
+                let directory = std::path::Path::new(&output_path)
+                    .join(format!("temp_{:04}_of_{scatter_count}", index + 1));
+                std::fs::create_dir_all(&directory)?;
+                write_list(
+                    &directory.join("scattered.interval_list"),
+                    &list_header,
+                    &contigs,
+                    list,
+                )?;
+                bases += list.iter().map(|i| i64::from(i.length())).sum::<i64>();
+                intervals += list.len() as i64;
+            }
+            (bases, intervals)
+        } else {
+            if let Some(output_path) = &output_path {
+                write_list(
+                    std::path::Path::new(output_path),
+                    &header,
+                    &contigs,
+                    &intervals,
+                )?;
+            }
+            (
+                intervals.iter().map(|i| i64::from(i.length())).sum::<i64>(),
+                intervals.len() as i64,
+            )
         };
-        std::fs::write(path, format!("{value}\n"))?;
+    // `OUTPUT_VALUE.output`: the bases or the intervals of what was written, one line, into
+    // COUNT_OUTPUT or else on stdout; NONE prints nothing.
+    let value = match output_value.as_str() {
+        "BASES" => Some(bases),
+        "INTERVALS" => Some(count),
+        _ => None,
+    };
+    match (&count_output, value) {
+        (Some(path), Some(value)) => std::fs::write(path, format!("{value}\n"))?,
+        (Some(path), None) => std::fs::write(path, "")?,
+        (None, Some(value)) => println!("{value}"),
+        (None, None) => {}
     }
     Ok(())
 }

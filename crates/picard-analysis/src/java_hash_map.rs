@@ -15,19 +15,10 @@
 //! * the table: 16 buckets to start, doubling when the size passes three quarters of the capacity,
 //!   and NEVER shrinking, so a map that grew and emptied keeps the width it reached;
 //! * `resize`'s split, which preserves each bucket's relative order: an entry stays at `j` or moves
-//!   to `j + oldCapacity` depending on one bit, and the two lists keep the order they had.
+//!   to `j + oldCapacity` depending on one bit, and the two lists keep the order they had;
+//! * a crowded bucket, which doubles a small table and becomes a tree in a wide one.
 //!
-//! Not reproduced: what a long bucket does. When an insertion makes one bucket long enough
-//! (`TREEIFY_THRESHOLD`, which OpenJDK 17's `put` reaches on a bucket's ninth entry and its
-//! `computeIfAbsent` on the eighth), `HashMap.treeifyBin` runs. In a table of fewer than 64 buckets
-//! (`MIN_TREEIFY_CAPACITY`) it doubles the table early; from 64 up it turns the bucket into a tree
-//! and moves the tree's root to the head of the bucket's list, which changes the order the bucket
-//! iterates in. Reaching either takes that many names colliding in one bucket, which no corpus here
-//! comes close to, and a map that did would iterate differently, so this is a limit of the
-//! emulation and not an approximation of it.
-//!
-//! The JDK is GPL2, so nothing here transcribes its source: the behaviour above is named, not
-//! quoted.
+//! `java_hash_table.rs` has the table; this file has the keys, their hashes and the map.
 //!
 //! # Why not the obvious Rust
 //!
@@ -50,6 +41,8 @@
 //!   `Option` returns `None` from the function at once when there is nothing.
 //! - A body's last expression, written without `;`, is its return value.
 
+use crate::java_hash_table::{spread, Link, Table};
+
 /// `java.lang.String.hashCode`, over UTF-16 code units.
 ///
 /// `encode_utf16` yields the same 16-bit `char` values a Java `String` holds, so a name outside
@@ -63,23 +56,13 @@ pub fn string_hash_code(s: &str) -> i32 {
     h
 }
 
-/// `HashMap.hash`: the key's hash with its high half folded down.
-///
-/// Computed as unsigned so that `>>` is Java's `>>>`; the bits are the same as Java's `int`.
-fn spread(key: &str) -> u32 {
-    let h = string_hash_code(key) as u32;
-    h ^ (h >> 16)
-}
-
 /// A `java.util.HashMap<String, V>`, kept only for the order it iterates in.
 ///
-/// `table` is Java's bucket array: one `Vec` per bucket, holding that bucket's entries in the order
-/// of Java's linked list. An empty `table` is Java's not-yet-allocated `table == null`. Lookups
-/// walk a bucket comparing keys, as Java walks a chain. `size` is Java's `size`, the entry count
-/// the growth threshold is tested against.
+/// `table` is Java's bucket array: one list per bucket, holding that bucket's entries, here pairs
+/// of key and value, in the order Java iterates them. An empty `table` is Java's not-yet-allocated
+/// `table == null`. Lookups walk a bucket comparing keys, as Java walks a chain.
 pub struct JavaHashMap<V> {
-    table: Vec<Vec<(String, V)>>,
-    size: usize,
+    table: Table<(String, V)>,
 }
 
 impl<V> Default for JavaHashMap<V> {
@@ -92,51 +75,49 @@ impl<V> JavaHashMap<V> {
     /// An empty map. Java allocates the table lazily at the first put, with 16 buckets.
     pub fn new() -> Self {
         JavaHashMap {
-            table: Vec::new(),
-            size: 0,
+            table: Table::new(0),
         }
     }
 
+    /// Java's `size`: the entry count, which the growth threshold is tested against.
     pub fn len(&self) -> usize {
-        self.size
+        self.table.size
     }
 
     pub fn is_empty(&self) -> bool {
-        self.size == 0
+        self.table.size == 0
     }
 
-    /// The bucket a key falls in: `(n - 1) & hash`, which for a power-of-two width `n` keeps the
-    /// hash's low bits. Only called once the table is allocated.
-    fn index(&self, key: &str) -> usize {
-        (self.table.len() as u32 - 1) as usize & spread(key) as usize
+    /// Where a key is: its bucket and its place in it, or `None`, which is also the answer of a
+    /// map that has no table yet.
+    fn find(&self, key: &str) -> Option<(usize, usize)> {
+        if self.table.buckets.is_empty() {
+            return None;
+        }
+        let index = self.table.index(spread(string_hash_code(key)));
+        // `position` is the index of the first matching entry, or `None`; the `?` returns `None`
+        // from `find` when the key is not in its bucket.
+        let entries = &self.table.buckets[index].entries;
+        let at = entries.iter().position(|e| e.item.0 == key)?;
+        Some((index, at))
     }
 
     /// `HashMap.put`: replace in place when the key is there, else append to the bucket's tail and
     /// grow the table if the size has passed the threshold.
     ///
-    /// The threshold is `capacity * 3 / 4`: Java's load factor is 0.75 and its threshold starts at
-    /// 12 for 16 buckets and doubles with the table, so integer arithmetic gives the same number
-    /// at every width. A replaced value keeps its entry's place in the bucket. Used where the
-    /// reference calls `put`, `ValidateSamFile`'s map of reads waiting for a mate among them.
+    /// The threshold is `capacity * 3 / 4`, Java's load factor being 0.75: sixteen buckets double
+    /// at the thirteenth entry. A replaced value keeps its entry's place in the bucket. Used where
+    /// the reference calls `put`, `ValidateSamFile`'s map of reads waiting for a mate among them.
     pub fn put(&mut self, key: &str, value: V) {
-        // The first insertion allocates the sixteen buckets, as Java's first `resize` does.
-        // `(0..16).map(..).collect()` builds a list of sixteen empty buckets, like a Java stream.
-        if self.table.is_empty() {
-            self.table = (0..16).map(|_| Vec::new()).collect();
-        }
-        let index = self.index(key);
-        // `if let Some(slot) = ...` runs the block only when the search found an entry;
-        // `iter_mut` hands out writable references, so `slot.1 = value` (the pair's second
-        // field) replaces the value inside the bucket.
-        if let Some(slot) = self.table[index].iter_mut().find(|(k, _)| k == key) {
-            slot.1 = value;
+        // `if let Some(..) = ...` runs the block only when the search found an entry; `item.1` is
+        // the pair's second field, the value.
+        if let Some((index, at)) = self.find(key) {
+            self.table.buckets[index].entries[at].item.1 = value;
             return;
         }
-        self.table[index].push((key.to_string(), value));
-        self.size += 1;
-        if self.size > self.table.len() * 3 / 4 {
-            self.resize();
-        }
+        // The table is told the hash rather than the key: it serves sets of anything.
+        let hash = spread(string_hash_code(key));
+        self.table.link(hash, (key.to_string(), value), Link::Put);
     }
 
     /// `HashMap.computeIfAbsent` for a key that is not there: the new node goes at the HEAD of its
@@ -145,22 +126,20 @@ impl<V> JavaHashMap<V> {
     /// order a bucket iterates in, which is the order a report written from the map comes out in.
     ///
     /// A key already present is left as it is, as `computeIfAbsent` returns the existing value
-    /// without calling the function. Used where the reference fills its map with
-    /// `computeIfAbsent`: the per-sample details of AccumulateVariantCallingMetrics and the UMI
-    /// and library maps of UmiAwareMarkDuplicatesWithMateCigar.
+    /// without calling the function, though a table past its threshold still grows. Used where the
+    /// reference fills its map with `computeIfAbsent`: the per-sample details of
+    /// AccumulateVariantCallingMetrics and the UMI and library maps of
+    /// UmiAwareMarkDuplicatesWithMateCigar.
     pub fn insert_front_if_absent(&mut self, key: &str, value: V) {
-        if self.table.is_empty() {
-            self.table = (0..16).map(|_| Vec::new()).collect();
-        } else if self.size > self.table.len() * 3 / 4 {
-            self.resize();
-        }
-        let index = self.index(key);
-        if self.table[index].iter().any(|(k, _)| k == key) {
+        if self.find(key).is_some() {
+            if self.table.too_full() {
+                self.table.grow();
+            }
             return;
         }
-        // `insert(0, ..)` puts the entry first and shifts the rest along, keeping their order.
-        self.table[index].insert(0, (key.to_string(), value));
-        self.size += 1;
+        let hash = spread(string_hash_code(key));
+        self.table
+            .link(hash, (key.to_string(), value), Link::Compute);
     }
 
     /// `HashMap.remove`. The table keeps its width: Java never shrinks one.
@@ -168,52 +147,24 @@ impl<V> JavaHashMap<V> {
     /// The entry is unlinked from its bucket and the others keep their order, as Java's unlinking
     /// of a chain node does. `None` when the key is absent, Java's `null`.
     pub fn remove(&mut self, key: &str) -> Option<V> {
-        if self.table.is_empty() {
-            return None;
-        }
-        let index = self.index(key);
-        // `position` is the index of the first matching entry, or `None`; the `?` returns `None`
-        // from `remove` when the key is not in its bucket.
-        let position = self.table[index].iter().position(|(k, _)| k == key)?;
-        self.size -= 1;
-        Some(self.table[index].remove(position).1)
+        let (index, at) = self.find(key)?;
+        self.table.size -= 1;
+        // `.1` is the pair's second field, the value; its key is dropped here.
+        Some(self.table.buckets[index].remove(at).1)
     }
 
     pub fn contains_key(&self, key: &str) -> bool {
-        !self.table.is_empty() && self.table[self.index(key)].iter().any(|(k, _)| k == key)
+        self.find(key).is_some()
     }
 
-    /// `resize`: double the table and split each bucket in two, preserving relative order.
-    ///
-    /// Each old bucket `j` is walked in order and each entry appended to `j` or `j + oldCap` of
-    /// the new table, so the entries that land together keep the order they had, as they do in
-    /// Java's split.
-    fn resize(&mut self) {
-        let old_capacity = self.table.len();
-        let mut grown: Vec<Vec<(String, V)>> = (0..old_capacity * 2).map(|_| Vec::new()).collect();
-        // `std::mem::take` moves the old table out and leaves an empty one in its place, so its
-        // entries can be moved into `grown` rather than copied; `into_iter` consumes the buckets
-        // and `enumerate` pairs each with its index `j`.
-        for (j, bucket) in std::mem::take(&mut self.table).into_iter().enumerate() {
-            for (key, value) in bucket {
-                // `(e.hash & oldCap) == 0` keeps the entry where it was; otherwise it moves by
-                // exactly the old capacity.
-                let high = spread(&key) as usize & old_capacity != 0;
-                grown[if high { j + old_capacity } else { j }].push((key, value));
-            }
-        }
-        self.table = grown;
-    }
-
-    /// The map's entries in ITERATION order: buckets by index, each bucket in insertion order.
+    /// The map's entries in ITERATION order: buckets by index, each bucket in insertion order
+    /// unless it is crowded.
     ///
     /// The order of Java's `entrySet().iterator()`: the bucket array from index 0, each bucket
     /// head to tail. `impl Iterator` returns a lazy sequence, like a Java `Iterator`, without
-    /// naming its type; `flat_map` is a stream's `flatMap`, joining the buckets end to end.
+    /// naming its type.
     pub fn iter(&self) -> impl Iterator<Item = (&str, &V)> {
-        self.table
-            .iter()
-            .flat_map(|bucket| bucket.iter().map(|(k, v)| (k.as_str(), v)))
+        self.table.iter().map(|(key, value)| (key.as_str(), value))
     }
 }
 

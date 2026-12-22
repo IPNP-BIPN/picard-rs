@@ -96,7 +96,73 @@ fn one_record_per_site_with_both_genotypes_and_the_contingency() {
             "chr1\t400\t.\tTCA\tT\t12.50\t.\tCONC_ST=TP,TN\tGT:DP:GQ\t0/1:20:50\t0/1:3:9",
         ]
     );
-    assert!(dir.join("out.genotype_concordance.vcf.gz.tbi").exists());
+    // `IndexingVariantContextWriter.java:195` asks where the file ends once it is closed: at the
+    // block after the last one, which is the empty block of 28 bytes.
+    let mut index = Vec::new();
+    let raw = std::fs::read(dir.join("out.genotype_concordance.vcf.gz.tbi")).unwrap();
+    flate2::read::MultiGzDecoder::new(&raw[..])
+        .read_to_end(&mut index)
+        .unwrap();
+    // One contig, `chr1`, whose records are one bin's one chunk.
+    let end = u64::from_le_bytes(index[61..69].try_into().unwrap());
+    let written = std::fs::metadata(dir.join("out.genotype_concordance.vcf.gz")).unwrap();
+    assert_eq!(end, (written.len() - 28) << 16);
+}
+
+/// Two files that give the same contigs differently: `GenotypeConcordance.java:500` puts the lines of
+/// both in a `HashSet`, and the header's `TreeSet` keeps the first of two contigs at one index.
+///
+/// The contigs are b37's in `CEUTrio-snps.vcf` and `NIST.selected.vcf`, which Picard's own test
+/// compares, and the ones that keep their assembly are those of
+/// `NIST-truth-snps_vs_CEUTrio-snps_GtConcordanceDiff.vcf`. The set's table has the size theirs has.
+#[test]
+fn of_two_contigs_at_one_index_the_hash_set_s_first_is_kept() {
+    let contigs = [
+        249250621, 243199373, 198022430, 191154276, 180915260, 171115067, 159138663, 146364022,
+        141213431, 135534747, 135006516, 133851895, 115169878, 107349540, 102531392, 90354753,
+        81195210, 78077248, 59128983, 63025520, 48129895, 51304566, 155270560, 59373566, 16569,
+    ];
+    let name = |n: usize| match n {
+        22 => "X".to_string(),
+        23 => "Y".to_string(),
+        24 => "MT".to_string(),
+        n => (n + 1).to_string(),
+    };
+    let header = |assembly: &str, others: usize| {
+        let mut text = "##fileformat=VCFv4.1\n\
+                        ##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n"
+            .to_string();
+        for n in 0..others {
+            text += &format!("##INFO=<ID=X{n},Number=1,Type=String,Description=\"another\">\n");
+        }
+        for (n, length) in contigs.iter().enumerate() {
+            text += &format!("##contig=<ID={},length={length}{assembly}>\n", name(n));
+        }
+        text + "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tsample1\n\
+                1\t100\t.\tA\tG\t.\t.\t.\tGT\t0/1\n"
+    };
+    let dir = scratch("contigs");
+    std::fs::write(dir.join("call.vcf"), header(",assembly=b37", 200)).unwrap();
+    std::fs::write(dir.join("truth.vcf"), header("", 0)).unwrap();
+    run(
+        &dir,
+        &[
+            "TRUTH_VCF=truth.vcf",
+            "CALL_VCF=call.vcf",
+            "OUTPUT=out",
+            "OUTPUT_VCF=true",
+        ],
+    );
+    let text = output_vcf(&dir);
+    let with_assembly: Vec<&str> = text
+        .lines()
+        .filter_map(|line| line.strip_prefix("##contig=<ID="))
+        .filter_map(|line| line.strip_suffix(",assembly=b37>")?.split(',').next())
+        .collect();
+    assert_eq!(
+        with_assembly,
+        ["2", "3", "8", "10", "15", "16", "17", "19", "22"]
+    );
 }
 
 #[test]
@@ -121,6 +187,10 @@ fn missing_sites_hom_ref_writes_a_missing_truth_as_hom_ref() {
         "@HD\tVN:1.6\n@SQ\tSN:chr1\tLN:1000\nchr1\t1\t1000\t+\tall\n",
     )
     .unwrap();
+    // Intervals ask for indexed files; the port looks for the index and reads without it.
+    for vcf in ["truth", "call"] {
+        std::fs::write(dir.join(format!("{vcf}.vcf.idx")), "").unwrap();
+    }
     let common = [
         "TRUTH_VCF=truth.vcf",
         "CALL_VCF=call.vcf",

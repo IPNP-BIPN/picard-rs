@@ -107,6 +107,20 @@ impl InputError {
     }
 }
 
+/// What `SAMLineParser.parseLine` throws at the first line of `text` with too few fields, `fields`
+/// of them, whatever the stringency.
+fn not_enough_fields(path: &str, text: &str, fields: usize) -> String {
+    let count = |line: &str| line.strip_suffix('\t').unwrap_or(line).split('\t').count();
+    let (at, line) = (1..)
+        .zip(text.lines())
+        .find(|(_, line)| !line.is_empty() && !line.starts_with('@') && count(line) == fields)
+        .unwrap_or_default();
+    format!(
+        "htsjdk.samtools.SAMFormatException: Error parsing text SAM file. Not enough fields; \
+         File {path}; Line {at}\nLine: {line}"
+    )
+}
+
 /// One record's line of `write_sam`, without its newline, or `None` for a record the text form
 /// cannot carry: a writer can then stream the file `write_sam` builds whole.
 pub fn sam_line(header: &SamHeader, record: &BamRecord) -> Option<String> {
@@ -139,6 +153,9 @@ impl Input {
     /// [`Self::open`], a SAM input parsed at `stringency`, as the tools that pass their
     /// `VALIDATION_STRINGENCY` to `SamReaderFactory` read one.
     pub fn open_with(path: &str, stringency: ValidationStringency) -> Result<Input, InputError> {
+        // Every tool asserts this of its input before it opens it.
+        crate::stream_output::check_file_is_readable(path)
+            .unwrap_or_else(|e| crate::metrics_cli::thrown(&e));
         let mut head = Vec::new();
         File::open(path)
             .and_then(|f| f.take(4).read_to_end(&mut head))
@@ -162,7 +179,22 @@ impl Input {
                 .and_then(|mut f| f.read_to_end(&mut raw))
                 .map_err(InputError::Io)?;
             let text = String::from_utf8(raw).map_err(InputError::Utf8)?;
-            let (header, records) = read_sam_with(&text, stringency).map_err(InputError::Sam)?;
+            let (header, mut records) = read_sam_with(&text, stringency).map_err(|e| match e {
+                ParseError::NotEnoughFields(fields) => {
+                    crate::metrics_cli::thrown(&not_enough_fields(path, &text, fields))
+                }
+                e => InputError::Sam(e),
+            })?;
+            // `SAMRecord.setReadString` runs `SAMUtils.normalizeBases`: upper case, `.` as `N`. A
+            // BAM's 4-bit bases are upper case already.
+            for record in &mut records {
+                for base in &mut record.read_bases {
+                    *base = match base.to_ascii_uppercase() {
+                        b'.' => b'N',
+                        upper => upper,
+                    };
+                }
+            }
             // shortcut: a SAM is not validated; SAMLineParser's checks are their own port.
             return Ok(Input {
                 header,

@@ -8,6 +8,7 @@
 
 use std::sync::Arc;
 
+use htsjdk_bam::coordinate;
 use htsjdk_bam::header::SamHeader;
 use htsjdk_bam::record::BamRecord;
 use htsjdk_bam::tag::{Tag, TagValue};
@@ -243,6 +244,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         picard_analysis::command_line::ProgramGroup::of("SimpleMarkDuplicatesWithMateCigar");
     // Opened before the first record, as `makeWriter` is, so a throw leaves it empty.
     let mut out = Output::create(&output, &out_header, true)?;
+    // The writer is not presorted: it sorts by `SAMRecordCoordinateComparator`, which breaks a tie in
+    // position on the FLAGS the marking just set. A sorted file only reorders within one position;
+    // an unsorted one is sorted whole.
+    // shortcut: records the comparator calls equal keep the file's order, not their sets', order
+    // them by set if two such records are ever seen to differ.
+    let sorted = marked_records
+        .iter()
+        .map(|record| match record.reference_index {
+            -1 => (i32::MAX, 0),
+            index => (index, record.alignment_start),
+        })
+        .is_sorted();
+    let mut tied: Vec<BamRecord> = Vec::new();
+    let flush = |tied: &mut Vec<BamRecord>, out: &mut Output| {
+        tied.sort_by(coordinate::compare);
+        tied.drain(..).try_for_each(|record| out.write(&record))
+    };
     for (index, mut written) in open(Some(streamed))?.1.enumerate() {
         if !marking.written[index] {
             continue;
@@ -270,8 +288,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if program_group.record_id.is_some() {
             written.tags.remove(Tag::new(b"PG"));
         }
-        out.write(&written)?;
+        if sorted
+            && tied
+                .last()
+                .is_some_and(|last| coordinate::file_order_compare(last, &written).is_ne())
+        {
+            flush(&mut tied, &mut out)?;
+        }
+        tied.push(written);
     }
+    flush(&mut tied, &mut out)?;
     out.finish_create_index()?;
 
     // `finalizeAndWriteMetrics`, shared with `MarkDuplicates`.

@@ -30,8 +30,8 @@ use std::io::Read;
 use std::path::Path;
 use std::process::Command;
 
-use picard_analysis::command_line::{barclay_command_line, legacy_command_line, tool_options};
-use picard_analysis::tool_options::ToolOptions;
+use picard_analysis::command_line::{recorded, tool_options};
+use picard_analysis::{argument_check, barclay, legacy};
 
 fn corpus() -> String {
     let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/header_lines.txt.gz");
@@ -96,9 +96,23 @@ fn heap_masked(line: &str) -> String {
     )
 }
 
-/// Every line of `kind` the reference recorded, against `line` built from the same words. A line
-/// the reference refused holds `FAILED` and is left out of the `compared` ones.
-fn compare_lines(kind: &str, compared: usize, line: fn(&ToolOptions, &[String]) -> String) {
+/// A `NAME=value` word as `--NAME value`, under Barclay's own name; any other word as it is.
+fn in_the_new_syntax(tool: &str, word: String) -> Vec<String> {
+    let Some((name, value)) = word.split_once('=') else {
+        return vec![word];
+    };
+    let named = argument_check::rows("named", tool);
+    let option = named
+        .iter()
+        .find(|f| [f[3], f[5]].iter().any(|n| n.eq_ignore_ascii_case(name)))
+        .unwrap_or_else(|| panic!("{tool} has no {name}"));
+    vec![format!("--{}", option[5]), value.to_string()]
+}
+
+/// Every line of `kind` the reference recorded, against the one the port records of the same
+/// words, typed as `NAME=value` or in the new syntax. A line the reference refused holds `FAILED`
+/// and is left out of the `compared` ones.
+fn compare_lines(kind: &str, compared: usize) {
     let text = corpus();
     let argvs: BTreeMap<String, String> = rows(&text, "argv").into_iter().collect();
     let mut lines = rows(&text, kind);
@@ -108,8 +122,22 @@ fn compare_lines(kind: &str, compared: usize, line: fn(&ToolOptions, &[String]) 
     for (case, expected) in &lines {
         let tool = case.split('/').next().unwrap();
         let options = tool_options(tool).unwrap_or_else(|| panic!("{tool} has an option table"));
-        let args: Vec<String> = argvs[case].split('\n').map(str::to_string).collect();
-        let (got, expected) = (heap_masked(&line(options, &args)), heap_masked(expected));
+        let words = argvs[case].lines().map(str::to_string);
+        let parsed = if kind == "posix" {
+            let words: Vec<String> = words
+                .flat_map(|word| in_the_new_syntax(tool, word))
+                .collect();
+            barclay::read(tool, &words, &mut String::new())
+                .and_then(|parsed| barclay::validate(tool, &parsed).map(|()| parsed))
+        } else {
+            legacy::read(tool, &words.collect::<Vec<_>>())
+                .and_then(|parsed| legacy::validate(tool, &parsed).map(|()| parsed))
+        };
+        let got = match parsed {
+            Ok(parsed) => heap_masked(&recorded(options, &parsed, kind == "posix")),
+            Err(stop) => format!("{stop:?}"),
+        };
+        let expected = heap_masked(expected);
         if got != expected {
             failures.push(format!("{case}\n  picard: {expected}\n  port:   {got}"));
         }
@@ -126,13 +154,13 @@ fn compare_lines(kind: &str, compared: usize, line: fn(&ToolOptions, &[String]) 
 #[test]
 fn every_command_line_is_the_one_picard_records() {
     // Four command lines for each of 54 tools, none refused.
-    compare_lines("cl", 216, legacy_command_line);
+    compare_lines("cl", 216);
 }
 
 #[test]
 fn every_command_line_typed_in_the_new_syntax_is_the_one_picard_records() {
     // The same command lines, less the 69 its parser refuses.
-    compare_lines("posix", 147, barclay_command_line);
+    compare_lines("posix", 147);
 }
 
 /// The binary that ports a tool, built alongside this test.

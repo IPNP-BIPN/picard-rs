@@ -286,6 +286,9 @@ def coverage_job(manifest):
             --out tools/coverage/measured.json \\
             --pending-out tools/coverage/pending/measured.json
 
+      - name: What a mask takes off, Picard itself does not reproduce
+        run: python3 tools/coverage/prove_masks.py --fixtures-dir /tmp/corpus
+
       - name: The committed measurement still holds
         # The corpus and the measurement are goldens like any other: produced here, committed, and
         # re-derived on every run. A port that grows its argument surface makes this fail, which is

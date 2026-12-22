@@ -1596,7 +1596,7 @@
       "status": "oracle-backed",
       "harness": "tools/commandline-conformance",
       "tools": [],
-      "why": "A binary refuses a NAME=value its tool does not declare, so the list of what a tool declares decides which command lines run at all, and a name missing from it refuses a valid one. The list is read from the parsers' own tables, not from documentation: the legacy parser's optionMap holds BedToIntervalList's hidden DROP_MISSING_CONTIGS, which no inventory lists, and lacks MarkDuplicatesWithMateCigar's TAGGING_POLICY, which MarkDuplicates has. Every binary embeds this golden.",
+      "why": "A binary refuses a NAME=value its tool does not declare, and reads a --NAME word by the type its tool declares, so the list of what a tool declares decides which command lines run at all, and a name missing from it refuses a valid one. The list is read from the parsers' own tables, not from documentation: the legacy parser's optionMap holds BedToIntervalList's hidden DROP_MISSING_CONTIGS, which no inventory lists, and lacks MarkDuplicatesWithMateCigar's TAGGING_POLICY, which MarkDuplicates has. Every binary embeds this golden.",
       "compare": {
         "mode": "lines",
         "skip_comment_lines": true
@@ -1605,26 +1605,27 @@
       "expect_contains": [
         "legacy\tBedToIntervalList\tDROP_MISSING_CONTIGS\tDROP_MISSING_CONTIGS",
         "legacy\tCollectInsertSizeMetrics\tH\tHISTOGRAM_FILE",
-        "barclay\tBuildBamIndex\thelp",
+        "named\tBuildBamIndex\th/help\th\thelp\thelp\tHELP\ttrue",
+        "named\tSortGff\tnRecordsInMemory\t\t\tnRecordsInMemory\tNRECORDSINMEMORY\tfalse",
         "positional\tCompareSAMs\t2\t2",
         "validate\tRevertSam\tOUTPUT\tfalse\tfalse\ttrue\tOUTPUT_MAP"
       ],
-      "$expect_why": "Each phrase is a fact a wrong dump would lose: a hidden argument the legacy parser still takes, a short name that differs between the two parsers, a Barclay-only name, the one tool with positional words, and a required argument with its mutex partner.",
+      "$expect_why": "Each phrase is a fact a wrong dump would lose: a hidden argument the legacy parser still takes, a short name that differs between the two parsers, an argument only Barclay's own parser has, a name that parser takes in mixed case only, the one tool with positional words, and a required argument with its mutex partner.",
       "cases": [
         {
           "dump": "CommandLineDeclarationsDump",
           "golden": "crates/picard-analysis/tests/data/command_line_declarations.txt.gz",
-          "why": "The local dump, now with the validate rows (each argument's collection, optional and mutex fields, as validateArguments reads them). The last freeze, from run 38940205055 (real x86-64), was byte for byte the local dump; this PR's candidate artefact re-freezes it if CI differs."
+          "why": "The local dump, Picard 3.5.0 run natively on arm64; the types, ranges and enum constants it holds are the parsers' and depend on no machine. The named rows replace the barclay rows of the last freeze (run 38940205055, real x86-64). The suite's own x86-64 run is what confirms it."
         }
       ]
     },
     {
       "id": "commandline",
-      "title": "What Picard prints and exits with for a command line it does not run",
+      "title": "What Picard makes of a command line: the line it records, or what it prints and exits with",
       "status": "oracle-backed",
       "harness": "tools/commandline-conformance",
       "tools": [],
-      "why": "An unknown or misspelled argument is refused, and -h, --help and --version are answered, before a tool runs. What the user sees is the whole process: the syntax banner, the parser's message, the usage after it, which stream each goes to, and the exit status, so each probe is a real `java -jar picard.jar` process. The binaries embed this golden and print its texts with the user's words put in, so the comparison is of the reference's bytes against the port's. Two fields are a clock, the second htsjdk's Log stamps a line with and log4j's millisecond, and the dump replaces both with a fixed value; nothing else is canonicalized. One text depends on the machine: EstimateLibraryComplexity's MAX_RECORDS_IN_RAM default is computed from the JVM's heap, so the probes run with a fixed -Xmx2g.",
+      "why": "An unknown or misspelled argument is refused, and -h, --help and --version are answered, before a tool runs. What the user sees is the whole process: the syntax banner, the parser's message, the usage after it, which stream each goes to, and the exit status, so each probe is a real `java -jar picard.jar` process. The binaries embed this golden and print its texts with the user's words put in, so the comparison is of the reference's bytes against the port's. Two fields are a clock, the second htsjdk's Log stamps a line with and log4j's millisecond, and the dump replaces both with a fixed value; nothing else is canonicalized. A second dump asks a few tools how the words themselves are read: which are options and which are values, what each type takes, what a file named on the line adds, which of two faults is reported, and what a tool refuses by itself once the line is parsed. A line Picard goes on to run gives the command line its parser rebuilt; an exception's stack frames, which name the reference's classes, are dropped. One text depends on the machine: EstimateLibraryComplexity's MAX_RECORDS_IN_RAM default is computed from the JVM's heap, so the probes run with a fixed -Xmx2g.",
       "compare": {
         "mode": "lines",
         "skip_comment_lines": true
@@ -1637,7 +1638,9 @@
         "PICARD_RS_PROBE is not a recognized option",
         "Can't parse option name containing an embedded '=' (PICARD_RS_PROBE=1)",
         "USAGE: BuildBamIndex [arguments]",
-        "Version:3.5.0"
+        "Version:3.5.0",
+        "stops\tDownsampleSam\t-I|in.sam|-O|o.sam|-P|2\t1",
+        "Downsampling requires 0<=PROBABILITY<=1. Found invalid value: 2.0"
       ],
       "$expect_why": "A row count is not evidence: a dump whose processes never started a JVM would still print one row per probe. Each phrase is one answer the binaries reproduce.",
       "cases": [
@@ -1645,6 +1648,11 @@
           "dump": "CommandLineDump",
           "golden": "crates/picard-analysis/tests/data/command_line.txt.gz",
           "why": "Frozen from the candidate artefact of run 38940205055 (real x86-64). The local dump matched it byte for byte except EstimateLibraryComplexity's heap-derived MAX_RECORDS_IN_RAM default, which is why the probes now run on a fixed heap."
+        },
+        {
+          "dump": "CommandLineWordsDump",
+          "golden": "crates/picard-analysis/tests/data/command_line_words.txt.gz",
+          "why": "The local dump, Picard 3.5.0 run natively on arm64: words, usages and exit statuses, which depend on no machine. The suite's own x86-64 run is what confirms it."
         }
       ]
     },

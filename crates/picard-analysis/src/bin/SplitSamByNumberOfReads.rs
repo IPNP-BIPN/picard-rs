@@ -14,10 +14,12 @@ use std::io::Read;
 use htsjdk_bam::record::BamRecord;
 use htsjdk_bam::sam_file::write_sam;
 use picard_analysis::args::arg;
+use picard_analysis::metrics_cli::{refuse_validation, thrown};
 use picard_analysis::split_sam_by_number_of_reads::{
     split_records, split_sam_by_number_of_reads, Shards, SplitOptions,
 };
-use picard_analysis::stream_output::{Output, OutputDir};
+use picard_analysis::stream_output::{check_file_is_readable, Output, OutputDir};
+use picard_analysis::vcf_io::log_error;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     picard_analysis::argument_check::check("SplitSamByNumberOfReads");
@@ -39,12 +41,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     // `customCommandLineValidation`.
+    if options.total_reads_in_input < 0 {
+        let message = format!(
+            "Cannot set TOTAL_READS_IN_INPUT to a number less than 1, found {}.",
+            options.total_reads_in_input
+        );
+        refuse_validation("SplitSamByNumberOfReads", &[message]);
+    }
     if options.split_to_n_files <= 1 && options.split_to_n_reads <= 1 {
-        eprintln!(
+        let message = format!(
             "One of SPLIT_TO_N_FILES or SPLIT_TO_N_READS must be greater than 0. Found SPLIT_TO_N_FILES is {} and SPLIT_TO_N_READS is {}.",
             options.split_to_n_files, options.split_to_n_reads
         );
-        std::process::exit(1);
+        refuse_validation("SplitSamByNumberOfReads", &[message]);
     }
     if let Some(stringency) = arg(&args, "VALIDATION_STRINGENCY=") {
         if !matches!(stringency.as_str(), "STRICT" | "LENIENT" | "SILENT") {
@@ -52,6 +61,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
+    check_file_is_readable(&input).unwrap_or_else(|e| thrown(&e));
+    if options.total_reads_in_input == 0 && !std::fs::metadata(&input)?.is_file() {
+        log_error(
+            "SplitSamByNumberOfReads",
+            &format!(
+                "INPUT is not a regular file: {input}. If TOTAL_READS_IN_INPUT is not supplied, \
+                 INPUT cannot be a stream."
+            ),
+        );
+        std::process::exit(1);
+    }
     let mut magic = Vec::new();
     std::fs::File::open(&input)?
         .take(4)
@@ -84,9 +104,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .is_some_and(|v| picard_analysis::args::is_true(&v))
         && header.attributes.get("SO") == Some("coordinate");
 
-    // A CRAM's shards are BAMs under a `.cram` name, and a negative TOTAL_READS_IN_INPUT is refused
-    // once the input has been read: both are left to the whole-file split.
-    if !cram_input && options.total_reads_in_input >= 0 {
+    // A CRAM's shards are BAMs under a `.cram` name, left to the whole-file split.
+    if !cram_input {
         // Picard counts the records in a pass of its own, unless it is told how many there are.
         let (counted, records) = if options.total_reads_in_input == 0 {
             let counted = records.count() as i64;

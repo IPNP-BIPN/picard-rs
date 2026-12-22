@@ -61,7 +61,8 @@ RUN_FRAME = re.compile(
 # `note` refuses a rule that is not in this table, so the set stays closed. `decode` reads a
 # container and compares all of what it holds; `mask` sets something aside, and gatk-rs's
 # tools/reports/generate.py counts it against the tool's 100% unless a limit in its
-# tools/reports/limits.json, with its proof, names it. The summary line prints those that fired.
+# tools/reports/limits.json names it, on the proof prove_masks.py measures here. The summary line
+# prints those that fired.
 NORMALISATIONS = {
     "bgzf-content": ("decode", "a BGZF file compared as the bytes it inflates to (decisions 0001, 0029)"),
     "start-time": ("mask", "a metrics file's `# Started on` line"),
@@ -69,7 +70,7 @@ NORMALISATIONS = {
     "error-log-time": ("mask", "the time stamp of an htsjdk `Log` line"),
     "run-frame": ("mask", "the run's banners, memory report and help footer around a log answer"),
     "stderr-frame": ("mask", "the frame lines around an answer printed on stderr"),
-    "hashset-order": ("mask", "a Java HashSet printed in a refusal, compared as a set"),
+    "hashset-order": ("mask", "a Java HashSet printed in a refusal or a command line, compared as a set"),
 }
 FIRED = set()
 
@@ -295,7 +296,7 @@ def fresh_directory(workdir, stem):
 
 def run_oracle(tool, row_args, workdir, on_stdout=False, output_name="output.txt",
                fixtures=None, row=0):
-    """Run one row in the container. Returns (exit code, output text, stdout tail).
+    """Run one row in the container. Returns (exit code, output text, log).
 
     `on_stdout` is for the tools that HAVE no output argument: `ViewSam` and `BamIndexStats` print
     to standard output and write no file at all. Comparing the output directory for those compares
@@ -343,9 +344,7 @@ def run_oracle(tool, row_args, workdir, on_stdout=False, output_name="output.txt
         container=container,
     )
     text = stream_answer(result, on_stdout) if on_stdout else read_output(out_dir, output_name)
-    # The refusal's line is read only for a refusal: an accepted row compares its output, and reading
-    # its log anyway would report the masks of a line nothing compares.
-    return result.returncode, text, first_error(result.stderr or result.stdout) if result.returncode else ""
+    return result.returncode, text, result.stderr or result.stdout
 
 
 # The lines Picard's command line wraps every run in on standard error: htsjdk's start-up log
@@ -561,15 +560,13 @@ def run_port(binary, row_args, workdir, on_stdout=False, output_name="output.txt
     # The mount points are mapped back BEFORE the message is read, not after: `first_error` caps
     # what it returns, and a host path is longer than the container path it stands for, so mapping
     # afterwards left a message that had been truncated mid-path.
-    raw = back(result.stderr or result.stdout)
-    message = first_error(raw) if result.returncode else ""
     # The port ran against host paths because that is where the fixtures were mounted, so a
     # refusal that names its input names a path the reference could never print. MergeSamFiles is
     # the first tool to reproduce one ("Merging with interval but file is not indexed: <file>"),
     # and without this the row could not match however right the port was. Mapping the two mount
     # points back is the inverse of the rewrite above, not a canonicalization of the message: any
     # other difference in it still fails the row.
-    message = back(message)
+    log = back(result.stderr or result.stdout)
     text = stream_answer(result, on_stdout) if on_stdout else read_output(out_dir, output_name, back)
     # The same inverse on the OUTPUT, for the same reason and no other: a tool that writes a path it
     # was given writes the one it was given. `CreateSequenceDictionary` puts the reference's own
@@ -579,36 +576,43 @@ def run_port(binary, row_args, workdir, on_stdout=False, output_name="output.txt
     # and any other difference in the text still fails the row.
     if isinstance(text, str):
         text = back(text)
-    return result.returncode, text, message
+    return result.returncode, text, log
 
 
-# A message that prints a Java `HashSet` lists it in the order the JVM's identity hashes give,
-# which differs between two runs of one command line on two machines: `IlluminaDataProviderFactory`
-# names the data types it has no file for that way. The list is compared as a set.
+# A Java `HashSet` of enum constants is listed in the order the JVM's identity hashes give, which
+# differs between two runs of one command line on two machines (Picard 3.5.0 prints
+# METRIC_ACCUMULATION_LEVEL in one order with `-XX:ActiveProcessorCount=4` and in another with 1):
+# `IlluminaDataProviderFactory` names the data types it has no file for that way, and the metrics
+# header lists the accumulation levels. Both lists are compared as sets.
 UNORDERED = re.compile(r"(Could not find a format with available files for the following data types: )(\w+(?:, \w+)*)")
+LEVELS = re.compile(r"(?: --METRIC_ACCUMULATION_LEVEL \w+){2,}")
 
 
 def unordered(answer):
-    return noted("hashset-order", answer, UNORDERED.sub(lambda m: m[1] + ", ".join(sorted(m[2].split(", "))), answer))
+    listed = UNORDERED.sub(lambda m: m[1] + ", ".join(sorted(m[2].split(", "))), answer)
+    listed = LEVELS.sub(lambda m: " --".join([""] + sorted(m[0].split(" --")[1:])), listed)
+    return noted("hashset-order", answer, listed)
 
 
-def outcome(code, text, error, exit_code_is_a_result=False):
-    return unordered(answered(code, text, error, exit_code_is_a_result))
+def outcome(code, text, log, exit_code_is_a_result=False):
+    return unordered(answered(code, text, log, exit_code_is_a_result))
 
 
-def answered(code, text, error, exit_code_is_a_result=False):
+def answered(code, text, log, exit_code_is_a_result=False):
     """One row's result, as the thing that will be compared: output, or rejection.
 
     `exit_code_is_a_result` is for a tool whose non-zero exit is an ANSWER rather than a refusal.
     `ValidateSamFile` returns 1 for warnings, 2 for errors and warnings, 3 for errors, and writes
     its report either way, so reading a non-zero exit as a rejection throws away the report and
     records the help footer that follows it. For such a tool the row is the code AND the report;
-    a genuine refusal still writes nothing, and falls back to the message.
+    a genuine refusal still writes nothing, and falls back to the message, which is read from the
+    log here and nowhere else: read for a row that compares its output, it would report the masks
+    of a line nothing compares.
     """
     if code != 0 and exit_code_is_a_result and text:
         return f"EXIT={code} {canonical(text)}"
     if code != 0:
-        return f"EXIT={code} {error}"
+        return f"EXIT={code} {first_error(log)}"
     if not text:
         return ""
     # A digest is already canonical, and running it through the metrics stripper would only put a
@@ -725,7 +729,7 @@ def main(argv):
         for row in rows:
             row_args = row_arguments(row, array["excluded"])
             try:
-                code, text, tail = run_oracle(
+                code, text, log = run_oracle(
                     args.tool,
                     row_args,
                     workdir,
@@ -735,7 +739,7 @@ def main(argv):
                     row["row"],
                 )
                 if args.port:
-                    p_code, p_text, p_tail = run_port(
+                    p_code, p_text, p_log = run_port(
                         args.port,
                         row_args,
                         workdir,
@@ -756,7 +760,6 @@ def main(argv):
                     "arguments": row_args,
                     "oracle_exit": None,
                     "oracle_output": message,
-                    "oracle_error": message,
                     "port_output": message,
                     "match": False,
                 })
@@ -767,13 +770,11 @@ def main(argv):
                 "labels": row["labels"],
                 "arguments": row_args,
                 "oracle_exit": code,
-                "oracle_output": outcome(code, text, tail, args.exit_code_is_a_result),
-                "oracle_error": "" if code == 0 else tail,
+                "oracle_output": outcome(code, text, log, args.exit_code_is_a_result),
             }
             if args.port:
                 entry["port_exit"] = p_code
-                entry["port_output"] = outcome(p_code, p_text, p_tail, args.exit_code_is_a_result)
-                entry["port_error"] = "" if p_code == 0 else p_tail
+                entry["port_output"] = outcome(p_code, p_text, p_log, args.exit_code_is_a_result)
                 # Reproducing a rejection is reproducing the tool: a row both sides reject with
                 # the same message is a match, not a skipped case.
                 entry["match"] = (

@@ -26,6 +26,7 @@
 use htsjdk_vcf::header::{Cardinality, HeaderLine, LineType, VcfHeader};
 use htsjdk_vcf::standard_header_lines::{standard_format_line, PRIMARY_KEYS};
 use picard_analysis::args::arg;
+use picard_analysis::header_line_set::in_hash_set_order;
 use picard_analysis::vcf_io::{
     die, header_dictionary, is_bcf, is_compressed_vcf, sample_names_in_order, VcfReader,
 };
@@ -98,14 +99,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             return Err(format!("unknown VALIDATION_STRINGENCY: {stringency}").into());
         }
     }
+    // `customCommandLineValidation`.
+    if header_path.is_some() && check_first_n >= 0 {
+        let message = "CHECK_FIRST_N_RECORDS should no be specified when HEADER is specified";
+        picard_analysis::metrics_cli::refuse_validation("FixVcfHeader", &[message.to_string()]);
+    }
     if !output.ends_with(".vcf") && !is_compressed_vcf(&output) && !is_bcf(&output) {
         return Err("only a .vcf, .vcf.gz or .bcf OUTPUT is ported".into());
-    }
-
-    // `customCommandLineValidation`: printed after the usage, and the program exits 1.
-    if header_path.is_some() && check_first_n >= 0 {
-        eprintln!("CHECK_FIRST_N_RECORDS should no be specified when HEADER is specified");
-        std::process::exit(1);
     }
 
     let mut vcf = VcfReader::open(&input).unwrap_or_else(|exception| die(&exception));
@@ -205,7 +205,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             infos.into_iter().for_each(&mut add);
             formats.into_iter().for_each(&mut add);
             VcfHeader {
-                lines,
+                lines: in_hash_set_order(lines, existing.lines.len()),
                 samples: sample_names_in_order(&existing),
             }
         }

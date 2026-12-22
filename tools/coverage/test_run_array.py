@@ -26,6 +26,15 @@ assert run_array.outcome(1, "", "picard.PicardException: Could not find a format
                          "files for the following data types: QualityScores, PF, BaseCalls") == (
     "EXIT=1 picard.PicardException: Could not find a format with available files for the "
     "following data types: BaseCalls, PF, QualityScores")
+# So are the accumulation levels of a metrics header, and one more or one less still shows.
+levels = [run_array.outcome(0, f"# CollectInsertSizeMetrics --INPUT x{given} --MINIMUM_PCT 0.05\nA\n", "")
+          for given in (" --METRIC_ACCUMULATION_LEVEL SAMPLE --METRIC_ACCUMULATION_LEVEL ALL_READS",
+                        " --METRIC_ACCUMULATION_LEVEL ALL_READS --METRIC_ACCUMULATION_LEVEL SAMPLE",
+                        " --METRIC_ACCUMULATION_LEVEL ALL_READS")]
+assert levels[0] == levels[1] == (
+    "# CollectInsertSizeMetrics --INPUT x --METRIC_ACCUMULATION_LEVEL ALL_READS "
+    "--METRIC_ACCUMULATION_LEVEL SAMPLE --MINIMUM_PCT 0.05\\nA\\n"), levels[0]
+assert levels[1] != levels[2]
 
 # Every rewrite is declared, and the ones the texts above went through were noted.
 import re  # noqa: E402

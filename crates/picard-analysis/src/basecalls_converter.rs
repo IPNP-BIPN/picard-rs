@@ -2,7 +2,7 @@
 //! write, tile by tile, with the barcode each was assigned.
 //!
 //! Ported from `picard.illumina.BasecallsConverter`, `SortedBasecallsConverter`,
-//! `UnsortedBasecallsConverter` and the per-tile `IlluminaDataProviderFactory` at tag 3.4.0. The
+//! `UnsortedBasecallsConverter` and `IlluminaDataProviderFactory` at tag 3.5.0. The
 //! tiles of every lane are walked in `TILE_NUMBER_COMPARATOR` order, cut by `FIRST_TILE` and
 //! `TILE_LIMIT`; each read is EAMSS-filtered when asked; a cluster failing the filter is dropped
 //! unless non-PF reads are included; and a cluster's barcode is the per-tile barcode file's, or,
@@ -47,7 +47,7 @@ pub fn tile_order(a: &i32, b: &i32) -> std::cmp::Ordering {
 }
 
 pub struct Converter {
-    runs: Vec<(i32, Run, Vec<i32>)>,
+    runs: Vec<(i32, Run)>,
     pub tiles: Vec<i32>,
     cycles: Vec<Vec<i32>>,
     kinds: Vec<SegmentKind>,
@@ -85,19 +85,15 @@ impl Converter {
         let wants_barcodes = has_sample_barcode && o.demultiplex && o.barcodes_dir.is_some();
         let mut runs = Vec::new();
         for &lane in o.lanes {
-            let run = Run::new(o.basecalls, lane);
             let mut wanted = vec!["Position", "BaseCalls", "QualityScores", "PF"];
             if wants_barcodes {
                 wanted.push("Barcodes");
             }
             let barcodes = o.barcodes_dir.as_deref().unwrap_or(o.basecalls);
-            if let Some(refusal) = run.unmatched(&wanted, barcodes) {
-                thrown(&refusal);
-            }
-            let tiles = run.available_tiles().unwrap_or_else(|e| thrown(&e));
-            runs.push((lane, run, tiles));
+            let run = Run::new(o.basecalls, lane, &wanted, barcodes);
+            runs.push((lane, run.unwrap_or_else(|e| thrown(&e))));
         }
-        let mut tiles: Vec<i32> = runs.iter().flat_map(|(_, _, t)| t.clone()).collect();
+        let mut tiles: Vec<i32> = runs.iter().flat_map(|(_, run)| run.tiles.clone()).collect();
         tiles.sort_by(tile_order);
         tiles.dedup();
         if let Some(first) = o.first_tile {
@@ -146,18 +142,16 @@ impl Converter {
     /// One tile's files, per lane that has it, with its per-tile barcode file.
     pub fn load(&self, tile: i32) -> Loaded {
         let mut parts = Vec::new();
-        for (lane, run, available) in &self.runs {
-            if !available.contains(&tile) {
+        for (lane, run) in &self.runs {
+            if !run.tiles.contains(&tile) {
                 continue;
             }
             let data = run
                 .tile(tile, &self.cycles, 2)
                 .unwrap_or_else(|e| thrown(&e));
-            let from_file = self
-                .barcodes_from
-                .as_deref()
-                .and_then(|dir| matched_barcodes(dir, *lane, tile));
-            parts.push((*lane, data, from_file));
+            let from_file = (self.barcodes_from.as_deref())
+                .map(|dir| matched_barcodes(dir, *lane, tile).unwrap_or_else(|e| thrown(&e)));
+            parts.push((*lane, data, from_file.flatten()));
         }
         Loaded(parts)
     }
@@ -189,7 +183,7 @@ impl Converter {
             .into_iter()
             .zip(&self.kinds)
             .map(|((bases, mut quals), kind)| {
-                if self.apply_eamss {
+                if self.apply_eamss && tile.masks_qualities() {
                     eamss(&bases, &mut quals);
                 }
                 (*kind, bases, quals)

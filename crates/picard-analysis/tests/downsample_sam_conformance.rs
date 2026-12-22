@@ -83,3 +83,28 @@ fn the_downsampled_sam_is_byte_identical_apart_from_the_pg_record() {
         );
     }
 }
+
+/// `RANDOM_SEED=null` draws `new Random().nextInt()` (DownsampleSam.java, `doWork`): each run its own
+/// seed, recorded as `rs` in the tool's `@PG`. It used to stand for the default, 1.
+#[test]
+fn a_null_seed_is_drawn_anew_at_every_run() {
+    let dir = std::env::temp_dir().join(format!("picard-rs-null-seed-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let input = dir.join("in.sam");
+    std::fs::write(&input, payload("input")).unwrap();
+    let seed = |run: usize| {
+        let output = dir.join(format!("out{run}.sam"));
+        let status = std::process::Command::new(env!("CARGO_BIN_EXE_DownsampleSam"))
+            .arg(format!("INPUT={}", input.display()))
+            .arg(format!("OUTPUT={}", output.display()))
+            .args(["PROBABILITY=0.5", "RANDOM_SEED=null"])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let sam = std::fs::read_to_string(output).unwrap();
+        let pg = sam.lines().rfind(|l| l.starts_with("@PG")).unwrap();
+        pg.rsplit_once("rs:").unwrap().1.to_string()
+    };
+    assert_ne!(seed(0), seed(1));
+    std::fs::remove_dir_all(dir).unwrap();
+}

@@ -30,23 +30,10 @@ use crate::java_hash_map::string_hash_code;
 /// `MathUtil.MAX_PROB_BELOW_ONE`.
 pub const MAX_PROB_BELOW_ONE: f64 = 0.9999999999999999;
 
-/// The order a default `java.util.HashMap` iterates entries put in this order under these hashes:
-/// by bucket of the final table (16 doubling past three quarters full), insertion order within a
-/// bucket, which `resize` preserves. Keys are assumed distinct; no treeification.
+/// The order a default `java.util.HashMap` iterates entries put in this order under these hashes.
+/// Keys are assumed distinct.
 pub fn java_hash_order<T>(items: Vec<(i32, T)>) -> Vec<T> {
-    let mut capacity = 16usize;
-    while items.len() > capacity * 3 / 4 {
-        capacity *= 2;
-    }
-    let mut keyed: Vec<(usize, T)> = items
-        .into_iter()
-        .map(|(hash, item)| {
-            let h = hash as u32;
-            (((h ^ (h >> 16)) as usize) & (capacity - 1), item)
-        })
-        .collect();
-    keyed.sort_by_key(|(bucket, _)| *bucket);
-    keyed.into_iter().map(|(_, item)| item).collect()
+    crate::java_hash_table::order_of_puts(items, 16)
 }
 
 /// `Objects.hashCode` of an optional string.
@@ -1076,9 +1063,10 @@ fn java_split_dot(s: &str) -> Vec<&str> {
 /// another name (`PICARD_RS_PATH_MAP`, `host=reference;...`) given that name back, because the
 /// reference hashes the path and the iteration order of its tables follows.
 pub fn reference_path(path: &str) -> String {
-    let absolute = std::path::absolute(path)
-        .map(|p| p.display().to_string())
-        .unwrap_or_else(|_| path.to_string());
+    // Java's absolute path keeps a `.` component, which `std::path::absolute` drops.
+    let joined = crate::metrics_cli::absolute(path);
+    let components: Vec<&str> = joined.split('/').filter(|c| !c.is_empty()).collect();
+    let absolute = format!("/{}", components.join("/"));
     if let Ok(map) = std::env::var("PICARD_RS_PATH_MAP") {
         for pair in map.split(';') {
             if let Some((host, reference)) = pair.split_once('=') {
@@ -1862,14 +1850,20 @@ pub fn fingerprint_sam_input(
             }
         }
         if shown {
-            // The header's read group, by its place, which is its place among `groups` too.
+            // The header's read group, by its place, which is its place among `groups` too; the
+            // header maps an id to the last read group of that id.
             let read_group = match r.tags.find(Tag::new(b"RG")).as_deref() {
-                Some(TagValue::Str(id)) => header.read_groups.iter().position(|g| g.id == *id),
+                Some(TagValue::Str(id)) => header.read_groups.iter().rposition(|g| g.id == *id),
                 _ => None,
             };
             reads.push((r.read_name.into_boxed_str(), read_group));
         }
     }
+    // Fingerprints are keyed by their details: a later read group with equal details replaces the
+    // earlier one's fingerprint, so the reads of either go to the later one.
+    let canonical: Vec<usize> = (0..groups.len())
+        .map(|i| groups.iter().rposition(|g| g.1 == groups[i].1).unwrap_or(i))
+        .collect();
     let mut used: foldhash::HashSet<&str> = foldhash::HashSet::default();
     let mut found = false;
     for ((contig, pos), pile) in loci.iter().zip(&piles) {
@@ -1899,7 +1893,7 @@ pub fn fingerprint_sam_input(
             found = true;
             if used.insert(name) {
                 let at = match rg {
-                    Some(at) => *at,
+                    Some(at) => canonical[*at],
                     None => groups
                         .iter()
                         .position(|(g, _, _)| g.is_none())

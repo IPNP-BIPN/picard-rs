@@ -149,6 +149,9 @@ fn file_of(table: &Table) -> MetricsFile {
     file
 }
 
+/// `MAX_DIRECTIVES`: the 32 stratifiers, and one.
+const MAX_DIRECTIVES: usize = 33;
+
 /// One directive, `ERROR(:STRATIFIER)*`, as the calculator and the stratifiers it names.
 fn parse_directive(directive: &str) -> (Calculator, Vec<Stratifier>) {
     let mut terms = directive.split(':').map(str::trim);
@@ -291,6 +294,13 @@ fn main() {
     // any stratifier this port does not bin is asked for; only a run that survives that and still
     // names one cannot be answered.
     for directive in &directives {
+        if directive.split(':').count() > MAX_DIRECTIVES {
+            thrown(&format!(
+                "java.lang.IllegalArgumentException: Cannot parse more than the number of \
+                 different stratifiers plus one ({MAX_DIRECTIVES}) terms in a single directive. \
+                 (What are you trying to do?)"
+            ));
+        }
         if aggregation_suffix(directive).is_none() {
             parse_directive(directive);
         }

@@ -25,17 +25,6 @@ const DUPLICATE_READ: u16 = 0x400;
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     picard_analysis::argument_check::check("PositionBasedDownsampleSam");
     picard_analysis::output::install();
-    // `READ_NAME_REGEX`, which a name has to match whole for its tile and position to be read.
-    let read_name_regex = picard_analysis::mark_duplicates::ReadNameRegex::from_arg(
-        picard_analysis::args::process()
-            .into_iter()
-            .find_map(|a| a.strip_prefix("READ_NAME_REGEX=").map(str::to_string))
-            .as_deref(),
-    )
-    .unwrap_or_else(|thrown| {
-        eprintln!("Exception in thread \"main\" {thrown}");
-        std::process::exit(1);
-    });
     let args: Vec<String> = picard_analysis::args::process().into_iter().collect();
     let input = arg(&args, "INPUT=").ok_or("INPUT= is required")?;
     let output = arg(&args, "OUTPUT=").ok_or("OUTPUT= is required")?;
@@ -54,11 +43,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map(|v| v.parse::<usize>())
         .transpose()?;
 
-    // `customCommandLineValidation`, which Barclay prints after the usage block.
-    if !(0.0..=1.0).contains(&fraction) {
-        eprintln!("{}", fraction_out_of_range_message(fraction));
-        std::process::exit(1);
+    // `customCommandLineValidation`, which lets a NaN through.
+    if !(0.0..=1.0).contains(&fraction) && !fraction.is_nan() {
+        let message = fraction_out_of_range_message(fraction);
+        picard_analysis::metrics_cli::refuse_validation("PositionBasedDownsampleSam", &[message]);
     }
+    // `READ_NAME_REGEX`, which a name has to match whole for its tile and position to be read.
+    let read_name_regex = picard_analysis::mark_duplicates::ReadNameRegex::from_arg(
+        picard_analysis::args::process()
+            .into_iter()
+            .find_map(|a| a.strip_prefix("READ_NAME_REGEX=").map(str::to_string))
+            .as_deref(),
+    )
+    .unwrap_or_else(|thrown| {
+        eprintln!("Exception in thread \"main\" {thrown}");
+        std::process::exit(1);
+    });
 
     if let Some(stringency) = arg(&args, "VALIDATION_STRINGENCY=") {
         if !matches!(stringency.as_str(), "STRICT" | "LENIENT" | "SILENT") {

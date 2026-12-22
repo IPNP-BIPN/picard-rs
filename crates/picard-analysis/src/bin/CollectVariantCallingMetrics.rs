@@ -24,6 +24,7 @@ use picard_analysis::collect_variant_calling_metrics::{
     VariantType,
 };
 use picard_analysis::java_hash_map::string_hash_code;
+use picard_analysis::java_hash_table::{order_of_computes, order_of_puts};
 use picard_analysis::overlap::{PositionSet, Spans};
 use picard_analysis::vcf_io::{die, fail_all, header_dictionary, VcfReader};
 
@@ -343,7 +344,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
         std::process::exit(1);
     }
-    if arg(&args, "GVCF_INPUT=").is_some_and(|v| picard_analysis::args::is_true(&v)) {
+    let gvcf = arg(&args, "GVCF_INPUT=").is_some_and(|v| picard_analysis::args::is_true(&v));
+    if gvcf {
         // `GvcfMetricAccumulator.setup` refuses a file with more than one sample, and the message
         // is the tool's answer for those rows.
         let mut vcf = VcfReader::open(&input).unwrap_or_else(|e| die(&e));
@@ -423,13 +425,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut summary_hidden = HiddenCounts::default();
     let mut details: Vec<(Counts, HiddenCounts)> =
         samples.iter().map(|_| Default::default()).collect();
+    // `setup` gives every sample a row, and `GvcfMetricAccumulator`'s gives none: its one sample has
+    // a row from the first call it is counted for.
+    let mut has_rows = !gvcf;
 
     for record in vcf {
         let record = &record.variant;
         if !intervals.is_empty() && !within(record) {
             continue;
         }
-        let site = site_of(record, &samples, &snp_sites, &indel_sites);
+        let mut site = site_of(record, &samples, &snp_sites, &indel_sites);
+        if gvcf {
+            site = site.called_alternates_only();
+        }
         if site.is_excluded() {
             continue;
         }
@@ -446,6 +454,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if call.is_hom_ref() {
                 continue;
             }
+            has_rows = true;
             let (counts, hidden) = &mut details[index];
             accumulate_detail(
                 counts,
@@ -470,15 +479,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     for header in picard_analysis::command_line::default_headers("CollectVariantCallingMetrics") {
         detail_file.add_header(&header);
     }
-    // The accumulator's sample map is a `HashMap`, so the rows come out in its iteration order.
-    let order = picard_analysis::fingerprint::java_hash_order(
-        samples
-            .iter()
-            .enumerate()
-            .map(|(index, sample)| (string_hash_code(sample), index))
-            .collect(),
-    );
-    for index in order {
+    // The accumulator's sample map is a `HashMap`, and `Result.merge` groups its rows in another one.
+    let hash = |index: &usize| string_hash_code(&samples[*index]);
+    let rows = order_of_puts((0..samples.len()).map(|index| (hash(&index), index)), 16);
+    let order = order_of_computes(rows.into_iter().map(|index| (hash(&index), index)));
+    for index in order.into_iter().filter(|_| has_rows) {
         let sample = &samples[index];
         let (counts, hidden) = details[index].clone();
         detail_file.add_metric(&DetailRow {

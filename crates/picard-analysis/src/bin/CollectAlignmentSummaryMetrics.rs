@@ -137,9 +137,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         };
         collectors.accept(rec, bases);
     }
-    let file = collectors.metrics_file(&picard_analysis::command_line::default_headers(
-        "CollectAlignmentSummaryMetrics",
-    ))?;
+    let file = collectors
+        .metrics_file(&picard_analysis::command_line::default_headers(
+            "CollectAlignmentSummaryMetrics",
+        ))
+        .unwrap_or_else(|e| picard_analysis::metrics_cli::thrown(e));
     t = phase("decode_and_collect", t);
 
     std::fs::write(&output, file.write())?;

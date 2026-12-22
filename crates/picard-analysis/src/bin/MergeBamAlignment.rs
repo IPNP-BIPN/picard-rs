@@ -2060,11 +2060,14 @@ fn merge_dictionaries(
             let v2 = s2.attributes.get(&tag);
             if let (Some(a), Some(b)) = (v1, v2) {
                 if a != b && (tag == "M5" || tag == "LN") {
-                    return Err(Failure::Other(format!(
-                        "java.lang.IllegalArgumentException: Cannot merge dictionaries. Found \
-                         sequence entry for which tags differ: {} and tag {tag} has the two \
-                         values: {a} and {b}.",
+                    let message = format!(
+                        "Cannot merge dictionaries. Found sequence entry for which tags differ: \
+                         {} and tag {tag} has the two values: {a} and {b}.",
                         s1.name
+                    );
+                    picard_analysis::vcf_io::log_error("SAMSequenceDictionary", &message);
+                    return Err(Failure::Other(format!(
+                        "java.lang.IllegalArgumentException: {message}"
                     )));
                 }
             }

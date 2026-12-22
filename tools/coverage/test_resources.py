@@ -1528,7 +1528,7 @@ def side_answer(run, invocation, out_dir, entry):
         result, back = run()
     except run_array.RowTimeout as hung:
         return None, f"TIMEOUT: the {hung} ran past {run_array.ROW_TIMEOUT} s"
-    error = run_array.first_error(LEGACY_NOTE.sub("", back(result.stderr or result.stdout)))
+    log = LEGACY_NOTE.sub("", back(result.stderr or result.stdout))
     on_stdout = "stderr" if entry.get("output") == "stderr" else entry.get("output") == "stdout"
     if on_stdout:
         text = run_array.stream_answer(result, on_stdout)
@@ -1538,7 +1538,7 @@ def side_answer(run, invocation, out_dir, entry):
         text += f"== <stdout>\n{result.stdout}\n" if result.stdout else ""
     with ANSWER:  # `canonical` reads a module-wide list of prefixes
         run_array.EXTRA_PREFIXES[:] = entry.get("strip_line_prefixes", [])
-        answer = run_array.outcome(result.returncode, back(text), error,
+        answer = run_array.outcome(result.returncode, back(text), log,
                                    bool(entry.get("exit_code_is_a_result")))
     return result.returncode, answer
 

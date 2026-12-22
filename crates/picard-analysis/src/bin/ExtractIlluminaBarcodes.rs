@@ -146,9 +146,12 @@ fn main() {
     // into the same extractor's metrics, and writes the same barcode file again.
     for (k, &lane) in lanes.iter().enumerate() {
         let times = (lanes.len() - k) as i64;
-        let run = Run::new(&basecalls, lane);
-        let tiles = run.available_tiles().unwrap_or_else(|e| thrown(&e));
-        for tile in tiles {
+        let mut wanted = vec!["BaseCalls", "PF"];
+        if minimum > 0 {
+            wanted.push("QualityScores");
+        }
+        let run = Run::new(&basecalls, lane, &wanted, &basecalls).unwrap_or_else(|e| thrown(&e));
+        for &tile in &run.tiles {
             let clusters = run.tile(tile, &reads, 2).unwrap_or_else(|e| thrown(&e));
             let mut text = String::new();
             for i in 0..clusters.len() {
@@ -157,13 +160,16 @@ fn main() {
                     .iter()
                     .map(|i| c.reads[*i].0.clone())
                     .collect();
-                // The provider runs EAMSS over every read it hands out, the barcode reads included.
+                // The provider of a `.bcl` run runs EAMSS over every read it hands out, the barcode
+                // reads included.
                 let quals: Vec<Vec<u8>> = barcode_reads
                     .iter()
                     .map(|i| {
                         let (bases, quals) = &c.reads[*i];
                         let mut quals = quals.clone();
-                        eamss(bases, &mut quals);
+                        if clusters.masks_qualities() {
+                            eamss(bases, &mut quals);
+                        }
                         quals
                     })
                     .collect();
