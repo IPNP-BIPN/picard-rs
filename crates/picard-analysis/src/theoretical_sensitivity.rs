@@ -23,6 +23,8 @@
 //! `java.util.Random` as its Javadoc specifies it: the seed scramble, `next`, `nextInt` and
 //! `nextGaussian` are each given there.
 
+use rayon::prelude::*;
+
 /// `java.util.Random`: the 48-bit linear congruential generator.
 #[derive(Debug, Clone)]
 pub struct JavaRandom {
@@ -115,14 +117,13 @@ fn java_max(nums: &[f64]) -> f64 {
 /// `TheoreticalSensitivity.RouletteWheel`.
 struct RouletteWheel {
     probabilities: Vec<f64>,
-    n: usize,
-    /// The attempts since the last bin was drawn.
-    count: usize,
-    /// The seed of the generator before [`ATTEMPTS`] attempts, which of them may be accepted, and
-    /// how many of them are over.
+    /// The seed of the generator after the attempts made so far, how many they are, and how many
+    /// have failed since the last that did not.
     seed: i64,
-    found: u64,
-    over: usize,
+    tried: usize,
+    failed: usize,
+    /// The bins they drew that have not been asked for.
+    drawn: std::vec::IntoIter<i32>,
     /// By the first bits of the number a bin is picked with, what the first bits of the number that
     /// decides are below where the bin may be accepted: most qualities have few bases or none, and
     /// an attempt on one ends there.
@@ -134,6 +135,9 @@ const PICK_BITS: u32 = 12;
 
 /// How many attempts are looked at together.
 const ATTEMPTS: usize = 64;
+
+/// How many times as many a thread makes at a time.
+const LOOKS: usize = 256;
 
 /// What takes the seed of a [`JavaRandom`] so many steps on, a multiplier and an addend. An attempt
 /// is four steps, so that what a later one picks needs not wait for the ones before it.
@@ -158,6 +162,20 @@ fn after(seed: i64, steps: usize) -> i64 {
     seed.wrapping_mul(multiplier).wrapping_add(addend) & MASK
 }
 
+/// [`after`] for any number of steps: as many are taken at once as each of its bits stands for.
+fn long_after(mut seed: i64, mut steps: usize) -> i64 {
+    let (mut multiplier, mut addend) = (MULTIPLIER, ADDEND);
+    while steps > 0 {
+        if steps & 1 == 1 {
+            seed = seed.wrapping_mul(multiplier).wrapping_add(addend);
+        }
+        addend = addend.wrapping_mul(multiplier).wrapping_add(addend);
+        multiplier = multiplier.wrapping_mul(multiplier);
+        steps >>= 1;
+    }
+    seed & MASK
+}
+
 impl RouletteWheel {
     /// Refuses an all-zero distribution. An all-NaN one (a histogram with no observations,
     /// normalized by a zero sum) is NOT refused: its maximum is NaN, which is not `== 0`.
@@ -180,25 +198,22 @@ impl RouletteWheel {
             .map(|bits| bin(bits)..=bin(bits + 1).min(weights.len() - 1))
             .map(|bins| bins.map(below).max().unwrap_or(0))
             .collect();
-        let mut wheel = RouletteWheel {
+        Ok(RouletteWheel {
             probabilities,
-            n: weights.len(),
-            count: 0,
             seed: JavaRandom::new(RANDOM_SEED).seed,
-            found: 0,
-            over: 0,
+            tried: 0,
+            failed: 0,
+            drawn: Vec::new().into_iter(),
             may_accept,
-        };
-        wheel.found = wheel.look();
-        Ok(wheel)
+        })
     }
 
-    /// Which of the next [`ATTEMPTS`] may be accepted, the first in the lowest bit.
-    fn look(&self) -> u64 {
+    /// Which of the [`ATTEMPTS`] from a seed on may be accepted, the first in the lowest bit.
+    fn look(&self, seed: i64) -> u64 {
         let may_accept = self.may_accept.first_chunk::<{ 1 << PICK_BITS }>();
         let may_accept = may_accept.expect("one of each");
         // Four attempts side by side, each going on to the fourth after it.
-        let mut picks: [i64; 4] = std::array::from_fn(|n| after(self.seed, 4 * n + 1));
+        let mut picks: [i64; 4] = std::array::from_fn(|n| after(seed, 4 * n + 1));
         let mut found = 0;
         for _ in 0..ATTEMPTS / 4 {
             let mut four = 0;
@@ -213,36 +228,75 @@ impl RouletteWheel {
         found
     }
 
+    /// Which of so many times [`ATTEMPTS`] from a seed on are accepted, and the bin of each.
+    fn accepted(&self, mut seed: i64, looks: usize) -> Vec<(usize, i32)> {
+        let mut accepted = Vec::new();
+        for first in (0..looks).map(|look| look * ATTEMPTS) {
+            let mut found = self.look(seed);
+            while found != 0 {
+                let next = found.trailing_zeros() as usize;
+                found &= found - 1;
+                let mut rng = JavaRandom {
+                    seed: after(seed, 4 * next),
+                    next_next_gaussian: None,
+                };
+                let n = (self.probabilities.len() as f64 * rng.next_double()) as i32;
+                if rng.next_double() < self.probabilities[n as usize] {
+                    accepted.push((first + next, n));
+                }
+            }
+            seed = after(seed, 4 * ATTEMPTS);
+        }
+        accepted
+    }
+
+    /// Makes more attempts, an eighth of those made so far as long as that is not too many to keep:
+    /// how many will be asked for is not known. Which are accepted does not depend on the others, so
+    /// they are shared out among threads.
+    fn attempt(&mut self) {
+        let looks = (self.tried / ATTEMPTS / 8).clamp(1, 32 * LOOKS);
+        let (parts, looks) = match looks / LOOKS {
+            0 => (1, looks),
+            parts => (parts, LOOKS),
+        };
+        let part = |part: usize| {
+            let seed = long_after(self.seed, 4 * ATTEMPTS * looks * part);
+            self.accepted(seed, looks)
+        };
+        let accepted: Vec<_> = match parts {
+            1 => vec![part(0)],
+            _ => (0..parts).into_par_iter().map(part).collect(),
+        };
+        let mut drawn = Vec::new();
+        let mut failed = self.failed;
+        // So many failures in a row draw the first bin.
+        let give_up = |failed: &mut usize, drawn: &mut Vec<i32>| {
+            drawn.extend(std::iter::repeat_n(0, *failed / SAMPLING_MAX));
+            *failed %= SAMPLING_MAX;
+        };
+        for accepted in accepted {
+            let mut next = 0;
+            for (at, n) in accepted {
+                failed += at - next;
+                give_up(&mut failed, &mut drawn);
+                drawn.push(n);
+                (failed, next) = (0, at + 1);
+            }
+            failed += looks * ATTEMPTS - next;
+        }
+        give_up(&mut failed, &mut drawn);
+        let tried = parts * looks * ATTEMPTS;
+        self.seed = long_after(self.seed, 4 * tried);
+        self.tried += tried;
+        self.failed = failed;
+        self.drawn = drawn.into_iter();
+    }
+
     fn draw(&mut self) -> i32 {
         loop {
-            let next = (self.found.trailing_zeros() as usize).min(ATTEMPTS);
-            let failed = next - self.over;
-            if self.count + failed >= SAMPLING_MAX {
-                self.over += SAMPLING_MAX - self.count;
-                self.count = 0;
-                return 0;
-            }
-            self.count += failed;
-            if next == ATTEMPTS {
-                self.seed = after(self.seed, 4 * ATTEMPTS);
-                self.found = self.look();
-                self.over = 0;
-                continue;
-            }
-            self.found &= self.found - 1;
-            self.over = next + 1;
-            self.count += 1;
-            let mut rng = JavaRandom {
-                seed: after(self.seed, 4 * next),
-                next_next_gaussian: None,
-            };
-            let n = (self.n as f64 * rng.next_double()) as i32;
-            if rng.next_double() < self.probabilities[n as usize] {
-                self.count = 0;
-                return n;
-            } else if self.count >= SAMPLING_MAX {
-                self.count = 0;
-                return 0;
+            match self.drawn.next() {
+                Some(n) => return n,
+                None => self.attempt(),
             }
         }
     }
@@ -257,7 +311,7 @@ impl RouletteWheel {
         thresholds: &[f64],
         sample_size: i32,
     ) -> Vec<Vec<f64>> {
-        let reached: Vec<u32> = (0..=thresholds.len() * (self.n - 1))
+        let reached: Vec<u32> = (0..=thresholds.len() * (self.probabilities.len() - 1))
             .map(|sum| thresholds.partition_point(|&t| t <= sum as f64) as u32)
             .collect();
         let of_one = thresholds.len() + 1;
@@ -383,7 +437,8 @@ mod tests {
             let mut wheel = RouletteWheel::new(&weights).unwrap();
             let w_max = java_max(&weights);
             let (mut rng, mut count) = (JavaRandom::new(RANDOM_SEED), 0);
-            for _ in 0..3000 {
+            // Enough for several threads to make the attempts, for those that need many.
+            for _ in 0..30_000 {
                 let expected = loop {
                     let n = (weights.len() as f64 * rng.next_double()) as i32;
                     count += 1;

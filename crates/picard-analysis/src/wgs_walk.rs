@@ -27,12 +27,14 @@
 //! `SamRecordIntervalIteratorFactory`, and Picard 3.4.0 `CollectWgsMetrics.WgsMetricsCollector`,
 //! `FastWgsMetricsCollector`, `CounterManager`, `WgsMetricsProcessorImpl` and the `Counting*Filter`s.
 
-use crate::bam_stream::Spares;
+use crate::bam_pieces::{Relay, Work};
+use crate::bam_stream::{cores, AsRead, Records, Spares};
 use crate::fasta_records::{Reference, Spots};
 use std::cell::Cell;
 use std::collections::VecDeque;
 use std::hash::BuildHasher;
 use std::ops::Index;
+use std::sync::Arc;
 
 use htsjdk_bam::alignment_block::alignment_blocks;
 use htsjdk_bam::record::BamRecord;
@@ -68,6 +70,7 @@ pub struct WalkOptions {
 }
 
 /// How the records reach the locus iterator.
+#[derive(Clone, Copy)]
 pub enum Source<'a> {
     /// `samReader.iterator()`: every record, unmapped ones included.
     WholeFile,
@@ -78,6 +81,34 @@ pub enum Source<'a> {
         intervals: &'a [(i32, i32, i32)],
         indexed: bool,
     },
+}
+
+impl Source<'_> {
+    /// Whether this hands over a record of a file in coordinate order.
+    fn gives(&self, record: &BamRecord) -> bool {
+        let Source::Intervals { intervals, indexed } = self else {
+            return true;
+        };
+        if record.reference_index < 0 {
+            return false;
+        }
+        // `BAMQueryMultipleIntervalsIteratorFilter.compareIntervalToRecord`, OVERLAPPING: an
+        // unmapped read placed at its mate's position ends where it starts.
+        let placed = record.flags & UNMAPPED != 0 && record.alignment_start != 0;
+        let end = if *indexed && placed {
+            record.alignment_start
+        } else {
+            record.alignment_end()
+        };
+        // The intervals are `uniqued`: sorted and disjoint, so the first one ending at or after
+        // the record's start is the only one that can overlap it.
+        let at = intervals.partition_point(|&(seq, _, stop)| {
+            (seq, stop) < (record.reference_index, record.alignment_start)
+        });
+        intervals
+            .get(at)
+            .is_some_and(|&(seq, start, _)| seq == record.reference_index && end >= start)
+    }
 }
 
 /// What the walk produces: the collector's arrays and the filters' base counts.
@@ -96,6 +127,44 @@ pub struct WalkResult {
 }
 
 impl WalkResult {
+    fn sized(coverage_cap: i32) -> WalkResult {
+        let depths = coverage_cap.max(0) as usize + 1;
+        WalkResult {
+            high_quality_depth: vec![0; depths],
+            unfiltered_depth: vec![0; depths],
+            unfiltered_baseq: vec![0; 127],
+            ..WalkResult::default()
+        }
+    }
+
+    /// Counts what `other` did as well.
+    fn add(&mut self, other: &WalkResult) {
+        for (all, other) in [
+            (&mut self.high_quality_depth, &other.high_quality_depth),
+            (&mut self.unfiltered_depth, &other.unfiltered_depth),
+            (&mut self.unfiltered_baseq, &other.unfiltered_baseq),
+        ] {
+            all.iter_mut()
+                .zip(other)
+                .for_each(|(all, other)| *all += other);
+        }
+        self.excluded_by_baseq += other.excluded_by_baseq;
+        self.excluded_by_overlap += other.excluded_by_overlap;
+        self.excluded_by_capping += other.excluded_by_capping;
+        self.excluded_by_adapter += other.excluded_by_adapter;
+        self.excluded_by_mapq += other.excluded_by_mapq;
+        self.excluded_by_dupe += other.excluded_by_dupe;
+        self.excluded_by_pairing += other.excluded_by_pairing;
+    }
+
+    /// Counts what `filters` took.
+    fn add_filtered(&mut self, filters: &Filters) {
+        self.excluded_by_adapter += filters.adapter_bases;
+        self.excluded_by_mapq += filters.mapq_bases;
+        self.excluded_by_dupe += filters.dupe_bases;
+        self.excluded_by_pairing += filters.pair_bases;
+    }
+
     /// Counts a locus of the slow collector's, by its depth with and without the last tests.
     fn add_depth(&mut self, pileup: i32, unfiltered: i32, cap: i32) {
         let high_quality = pileup.min(cap);
@@ -129,6 +198,18 @@ struct Filters {
 }
 
 impl Filters {
+    fn new(options: &WalkOptions) -> Filters {
+        Filters {
+            adapter: AdapterUtility::with_defaults(),
+            minimum_mapping_quality: options.minimum_mapping_quality,
+            count_unpaired: options.count_unpaired,
+            adapter_bases: 0,
+            mapq_bases: 0,
+            dupe_bases: 0,
+            pair_bases: 0,
+        }
+    }
+
     /// `AggregateFilter.filterOut` over `[Secondary, Adapter, MapQ, Duplicate, (Paired)]`: the
     /// first filter that takes a record ends the chain, so a record is counted once at most.
     fn filter_out(&mut self, record: &BamRecord) -> bool {
@@ -262,13 +343,14 @@ struct SamStream<'a> {
     window: Window,
     filtering_next: Option<usize>,
     outer: Option<usize>,
-    filters: Filters,
+    /// None where the records have been through them.
+    filters: Option<Filters>,
 }
 
 impl<'a> SamStream<'a> {
     fn new(
         base: Box<dyn Iterator<Item = BamRecord> + 'a>,
-        filters: Filters,
+        filters: Option<Filters>,
         spares: Spares,
     ) -> Self {
         let mut stream = SamStream {
@@ -289,10 +371,12 @@ impl<'a> SamStream<'a> {
 
     fn next_passing(&mut self) -> Option<usize> {
         for record in self.base.by_ref() {
-            if !self.filters.filter_out(&record) {
-                return Some(self.window.push(record));
+            let filters = self.filters.as_mut();
+            if filters.is_some_and(|filters| filters.filter_out(&record)) {
+                self.window.spares.give(record);
+                continue;
             }
-            self.window.spares.give(record);
+            return Some(self.window.push(record));
         }
         None
     }
@@ -320,31 +404,15 @@ impl<'a> SamStream<'a> {
 /// The records an interval query hands the locus iterator, in file order.
 fn interval_base<'a>(
     records: impl Iterator<Item = BamRecord> + 'a,
-    intervals: &'a [(i32, i32, i32)],
-    indexed: bool,
+    source: Source<'a>,
 ) -> Box<dyn Iterator<Item = BamRecord> + 'a> {
-    if indexed {
-        // `BAMQueryMultipleIntervalsIteratorFilter.compareIntervalToRecord`, OVERLAPPING: an
-        // unmapped read placed at its mate's position ends where it starts.
-        return Box::new(records.filter(move |record| {
-            if record.reference_index < 0 {
-                return false;
-            }
-            let end = if record.flags & UNMAPPED != 0 && record.alignment_start != 0 {
-                record.alignment_start
-            } else {
-                record.alignment_end()
-            };
-            // The intervals are `uniqued`: sorted and disjoint, so the first one ending at or after
-            // the record's start is the only one that can overlap it.
-            let at = intervals.partition_point(|&(seq, _, stop)| {
-                (seq, stop) < (record.reference_index, record.alignment_start)
-            });
-            intervals
-                .get(at)
-                .is_some_and(|&(seq, start, _)| seq == record.reference_index && end >= start)
-        }));
-    }
+    let intervals = match source {
+        Source::WholeFile => return Box::new(records),
+        Source::Intervals { indexed: true, .. } => {
+            return Box::new(records.filter(move |record| source.gives(record)))
+        }
+        Source::Intervals { intervals, .. } => intervals,
+    };
     // `StopAfterFilteringIterator` over an `IntervalFilter`.
     let (stop_seq, stop_pos) = match intervals.last() {
         Some(&(seq, _, end)) => (seq, end),
@@ -432,6 +500,27 @@ impl Mask {
             current: -1,
             last_sequence,
             last_position,
+        }
+    }
+
+    /// What there is of the mask from one place up to before another.
+    fn between(&self, from: (i32, i32), to: (i32, i32)) -> Mask {
+        let sequences = self.sequences();
+        let mut intervals = Vec::new();
+        for sequence in from.0..=to.0.min(sequences as i32 - 1) {
+            let start = if sequence == from.0 { from.1 } else { 1 };
+            let end = if sequence == to.0 { to.1 - 1 } else { i32::MAX };
+            let within = self.within(sequence, start, end);
+            intervals.extend(within.map(|(start, end)| (sequence, start, end)));
+        }
+        Mask::intervals(sequences, &intervals)
+    }
+
+    /// How many sequences the dictionary has.
+    fn sequences(&self) -> usize {
+        match self {
+            Mask::Whole { lengths } => lengths.len(),
+            Mask::Intervals { per_sequence, .. } => per_sequence.len(),
         }
     }
 
@@ -837,6 +926,42 @@ struct LocusIterator<'a> {
 }
 
 impl<'a> LocusIterator<'a> {
+    fn new(
+        sam: SamStream<'a>,
+        mask: Mask,
+        reference: &'a Reference,
+        options: &WalkOptions,
+    ) -> LocusIterator<'a> {
+        LocusIterator {
+            fast: options.use_fast_algorithm,
+            sam,
+            mask,
+            complete: VecDeque::new(),
+            accumulator: VecDeque::new(),
+            include_non_pf_reads: false,
+            mapping_quality_cutoff: 0,
+            max_reads_per_locus: if options.use_fast_algorithm {
+                i32::MAX
+            } else {
+                options.locus_accumulation_cap
+            },
+            enforced_limit: false,
+            last_sequence: 0,
+            last_position: 0,
+            finished_aligned_reads: false,
+            next_id: 0,
+            edge_intervals: None,
+            bases: BaseCounter {
+                reference: reference.spots(),
+                minimum_base_quality: options.minimum_base_quality,
+                coverage_cap: options.coverage_cap,
+                counts: BaseCounts::sized(),
+                taken: Vec::new(),
+            },
+            depths: Depths::default(),
+        }
+    }
+
     fn new_locus(&mut self, sequence: i32, position: i32) -> Locus {
         self.next_id += 1;
         Locus {
@@ -1151,7 +1276,7 @@ impl<'a> LocusIterator<'a> {
     }
 
     /// What the slow collector counted of the loci it was given: all but those still accumulating.
-    fn into_counts(mut self) -> (BaseCounts, Filters) {
+    fn into_counts(mut self) -> (BaseCounts, Option<Filters>) {
         let counted = std::mem::replace(&mut self.bases.counts, BaseCounts::sized());
         if let Some(head) = self.accumulator.front() {
             let mut depths = Depths::default();
@@ -1384,6 +1509,73 @@ struct Collector<'a> {
 }
 
 impl<'a> Collector<'a> {
+    fn new(reference: &'a Reference, options: &WalkOptions) -> Collector<'a> {
+        Collector {
+            reference: reference.spots(),
+            options: options.clone(),
+            result: WalkResult::sized(options.coverage_cap),
+            counter: 0,
+            previous_sequence: -1,
+            counters: CounterManager::new(
+                options.read_length.wrapping_mul(2000),
+                options.read_length,
+            ),
+            read_names: None,
+            under: Vec::new(),
+        }
+    }
+
+    /// `WgsMetricsProcessorImpl.processFile`: counts the loci that `iterator` has.
+    fn process(&mut self, iterator: &mut LocusIterator) -> Result<(), Thrown> {
+        let mut counter: i64 = 0;
+        loop {
+            let (loci, counted) = self.add_run(iterator, counter)?;
+            if loci > 0 {
+                counter += counted;
+                self.counter = counter;
+                let passed = (iterator.last_sequence, iterator.last_position);
+                iterator.sam.trim(passed);
+                continue;
+            }
+            if !iterator.has_next()? {
+                return Ok(());
+            }
+            let locus = iterator.next()?.expect("has_next");
+            let reference_n = self.reference_base_n(locus.sequence, locus.position)?;
+            if self.options.fast_collector {
+                self.add_info_fast(&locus, reference_n, &iterator.sam.window)?;
+            } else {
+                self.add_info_slow(&locus, reference_n)?;
+            }
+            iterator.sam.window.release_locus(&locus);
+            iterator
+                .sam
+                .trim((iterator.last_sequence, iterator.last_position));
+            if reference_n {
+                continue;
+            }
+            counter += 1;
+            if self.is_time_to_stop(counter) {
+                return Ok(());
+            }
+            self.counter = counter;
+        }
+    }
+
+    /// Counts what `iterator` did of the bases and records behind the loci it handed over.
+    fn count(&mut self, iterator: LocusIterator) {
+        let (bases, filters) = iterator.into_counts();
+        self.result.add(&WalkResult {
+            unfiltered_baseq: bases.unfiltered_baseq,
+            excluded_by_baseq: bases.excluded_by_baseq,
+            excluded_by_overlap: bases.excluded_by_overlap,
+            ..WalkResult::default()
+        });
+        if let Some(filters) = filters {
+            self.result.add_filtered(&filters);
+        }
+    }
+
     fn is_time_to_stop(&self, processed: i64) -> bool {
         self.options.stop_after > 0 && processed > self.options.stop_after - 1
     }
@@ -1632,7 +1824,7 @@ impl<'a> Collector<'a> {
     }
 }
 
-/// `WgsMetricsProcessorImpl.processFile` over a fresh locus iterator and collector.
+/// The loci of a fresh locus iterator, counted by a fresh collector.
 ///
 /// `reference` has the dictionary's sequences, in its order; `lengths` is the dictionary's lengths,
 /// which the whole-genome mask reads. `spares` gets the records once they are done with.
@@ -1644,129 +1836,198 @@ pub fn walk(
     source: Source<'_>,
     options: &WalkOptions,
 ) -> Result<WalkResult, Thrown> {
-    let base: Box<dyn Iterator<Item = BamRecord>> = match &source {
-        Source::WholeFile => Box::new(records),
-        Source::Intervals { intervals, indexed } => interval_base(records, intervals, *indexed),
-    };
-    let filters = Filters {
-        adapter: AdapterUtility::with_defaults(),
-        minimum_mapping_quality: options.minimum_mapping_quality,
-        count_unpaired: options.count_unpaired,
-        adapter_bases: 0,
-        mapq_bases: 0,
-        dupe_bases: 0,
-        pair_bases: 0,
-    };
-    let (mask, edge_intervals) = match &source {
-        Source::WholeFile => (Mask::whole(lengths.to_vec()), None),
-        Source::Intervals { intervals, .. } => (
-            Mask::intervals(lengths.len(), intervals),
-            Some(EdgeIntervals {
-                intervals,
-                current: if intervals.is_empty() { None } else { Some(0) },
-                peek: 1,
-            }),
+    let base = interval_base(records, source);
+    let sam = SamStream::new(base, Some(Filters::new(options)), spares);
+    let mut iterator = LocusIterator::new(sam, mask(lengths, source), reference, options);
+    if let (true, Source::Intervals { intervals, .. }) = (options.use_fast_algorithm, source) {
+        iterator.edge_intervals = Some(EdgeIntervals {
+            intervals,
+            current: if intervals.is_empty() { None } else { Some(0) },
+            peek: 1,
+        });
+    }
+    let mut collector = Collector::new(reference, options);
+    collector.process(&mut iterator)?;
+    collector.count(iterator);
+    Ok(collector.result)
+}
+
+fn mask(lengths: &[i32], source: Source) -> Mask {
+    match source {
+        Source::WholeFile => Mask::whole(lengths.to_vec()),
+        Source::Intervals { intervals, .. } => Mask::intervals(lengths.len(), intervals),
+    }
+}
+
+/// The longest stretch of a reference that a read may be over where the loci are shared out: it is
+/// gone along once more for each of the pieces it reaches.
+const LONGEST: i32 = 1 << 14;
+
+/// [`walk`], the records of the file shared out among threads. Each has the loci from the last
+/// record of the piece before its own up to the last one of its own, which no later record is over:
+/// the records before its own that are over them come from the pieces before.
+///
+/// `Err` has the records back where only a walk from first to last can answer: that of the fast
+/// iterator, one that stops, or one whose records are not in order, or are too many at a locus.
+pub fn walk_shared(
+    records: Records,
+    reference: &Reference,
+    lengths: &[i32],
+    source: Source<'_>,
+    options: &WalkOptions,
+) -> Result<Result<WalkResult, Thrown>, Records> {
+    if options.use_fast_algorithm || options.stop_after > 0 {
+        return Err(records);
+    }
+    let mut regions = Regions {
+        reference,
+        source,
+        options,
+        mask: mask(lengths, source),
+        joint: Relay::new(
+            cores(),
+            Joint {
+                at: (0, 1),
+                open: Vec::new(),
+            },
         ),
     };
-    let mut iterator = LocusIterator {
-        fast: options.use_fast_algorithm,
-        sam: SamStream::new(base, filters, spares),
-        mask,
-        complete: VecDeque::new(),
-        accumulator: VecDeque::new(),
-        include_non_pf_reads: false,
-        mapping_quality_cutoff: 0,
-        max_reads_per_locus: if options.use_fast_algorithm {
-            i32::MAX
-        } else {
-            options.locus_accumulation_cap
-        },
-        enforced_limit: false,
-        last_sequence: 0,
-        last_position: 0,
-        finished_aligned_reads: false,
-        next_id: 0,
-        edge_intervals: if options.use_fast_algorithm {
-            edge_intervals
-        } else {
-            None
-        },
-        bases: BaseCounter {
-            reference: reference.spots(),
-            minimum_base_quality: options.minimum_base_quality,
-            coverage_cap: options.coverage_cap,
-            counts: BaseCounts::sized(),
-            taken: Vec::new(),
-        },
-        depths: Depths::default(),
-    };
-    let cap = options.coverage_cap.max(0) as usize;
-    let mut collector = Collector {
-        reference: reference.spots(),
-        options: options.clone(),
-        result: WalkResult {
-            high_quality_depth: vec![0; cap + 1],
-            unfiltered_depth: vec![0; cap + 1],
-            unfiltered_baseq: vec![0; 127],
-            ..WalkResult::default()
-        },
-        counter: 0,
-        previous_sequence: -1,
-        counters: CounterManager::new(options.read_length.wrapping_mul(2000), options.read_length),
-        read_names: None,
-        under: Vec::new(),
-    };
+    let parts = records.share(false, true, &regions)?;
+    let last = regions.joint.last().expect("no thread stopped");
+    let mut rest = regions.begin();
+    let walked = regions.walk(&mut rest, &last, (lengths.len() as i32, 1));
+    // Where there are too many records at the last one's start, those passed over are the ones that
+    // are in turn: all that are there are at hand, in their order.
+    Ok(walked.map(|_| {
+        let mut result = rest.collector.result;
+        for part in &parts {
+            result.add(&part.collector.result);
+            result.add_filtered(&part.filters);
+        }
+        result
+    }))
+}
 
-    let mut counter: i64 = 0;
-    loop {
-        let (loci, counted) = collector.add_run(&mut iterator, counter)?;
-        if loci > 0 {
-            counter += counted;
-            collector.counter = counter;
-            let passed = (iterator.last_sequence, iterator.last_position);
-            iterator.sam.trim(passed);
-            continue;
+struct Regions<'a> {
+    reference: &'a Reference,
+    source: Source<'a>,
+    options: &'a WalkOptions,
+    mask: Mask,
+    joint: Relay<Joint>,
+}
+
+/// Between the loci of one piece and those of the next.
+#[derive(Clone)]
+struct Joint {
+    /// The first locus of the next: where the last record so far starts.
+    at: (i32, i32),
+    /// The records so far that the next may have to do with.
+    open: Vec<Arc<BamRecord>>,
+}
+
+/// A thread's share.
+struct Region<'a> {
+    collector: Collector<'a>,
+    filters: Filters,
+    /// Those of the piece that pass the filters.
+    records: Vec<BamRecord>,
+    spares: Vec<BamRecord>,
+}
+
+fn place(record: &BamRecord) -> (i32, i32) {
+    (record.reference_index, record.alignment_start)
+}
+
+/// Whether `record` is over the locus `at`, or the one before it, from which on
+/// [`LocusIterator::surpassed_accumulation_threshold`] may count the records.
+fn reaches(record: &BamRecord, at: (i32, i32)) -> bool {
+    record.reference_index == at.0 && record.alignment_end() >= at.1 - 1
+}
+
+impl<'a> Regions<'a> {
+    /// Walks the loci from `before` up to before `to`, with the part's records. Whether there were
+    /// never too many of them at a locus.
+    fn walk(&self, part: &mut Region<'a>, before: &Joint, to: (i32, i32)) -> Result<bool, Thrown> {
+        let mask = self.mask.between(before.at, to);
+        if mask.max_sequence() < 0 {
+            part.spares.append(&mut part.records);
+            return Ok(true);
         }
-        if !iterator.has_next()? {
-            break;
+        let spares = Spares::from(std::mem::take(&mut part.spares));
+        let open = before.open.clone().into_iter();
+        let open = open.map(|record| BamRecord::clone(&record));
+        let records = open.chain(std::mem::take(&mut part.records));
+        let sam = SamStream::new(Box::new(records), None, spares.clone());
+        let mut iterator = LocusIterator::new(sam, mask, self.reference, self.options);
+        iterator.last_sequence = before.at.0;
+        part.collector.process(&mut iterator)?;
+        let all = !iterator.enforced_limit;
+        part.collector.count(iterator);
+        part.spares = spares.take_all();
+        Ok(all)
+    }
+}
+
+impl<'a> Work for Regions<'a> {
+    type Part = Region<'a>;
+
+    fn begin(&self) -> Region<'a> {
+        Region {
+            collector: Collector::new(self.reference, self.options),
+            filters: Filters::new(self.options),
+            records: Vec::new(),
+            spares: Vec::new(),
         }
-        let locus = iterator.next()?.expect("has_next");
-        let reference_n = collector.reference_base_n(locus.sequence, locus.position)?;
-        if options.fast_collector {
-            collector.add_info_fast(&locus, reference_n, &iterator.sam.window)?;
-        } else {
-            collector.add_info_slow(&locus, reference_n)?;
-        }
-        iterator.sam.window.release_locus(&locus);
-        iterator
-            .sam
-            .trim((iterator.last_sequence, iterator.last_position));
-        if reference_n {
-            continue;
-        }
-        counter += 1;
-        if collector.is_time_to_stop(counter) {
-            break;
-        }
-        collector.counter = counter;
     }
 
-    let mut result = collector.result;
-    let (bases, filters) = iterator.into_counts();
-    for (total, bases) in result
-        .unfiltered_baseq
-        .iter_mut()
-        .zip(bases.unfiltered_baseq)
-    {
-        *total += bases;
+    fn accept(&self, part: &mut Region<'a>, read: &mut AsRead) -> bool {
+        let record = &mut *read.record;
+        if record.reference_index < 0 {
+            // The iterator stops among these, the filters having looked at some.
+            return aligned_bases(record) == 0;
+        }
+        if !self.source.gives(record)
+            || part.filters.filter_out(record)
+            || record.flags & (UNMAPPED | VENDOR_FAILED) != 0
+        {
+            return true;
+        }
+        let (start, end) = (record.alignment_start, record.alignment_end());
+        let in_order = (part.records.last()).is_none_or(|last| place(last) <= place(record));
+        if !in_order || start < 1 || end < start || end - start >= LONGEST {
+            return false;
+        }
+        let mut kept = part.spares.pop().unwrap_or_default();
+        std::mem::swap(&mut kept, record);
+        part.records.push(kept);
+        true
     }
-    result.excluded_by_baseq += bases.excluded_by_baseq;
-    result.excluded_by_overlap += bases.excluded_by_overlap;
-    result.excluded_by_adapter = filters.adapter_bases;
-    result.excluded_by_mapq = filters.mapq_bases;
-    result.excluded_by_dupe = filters.dupe_bases;
-    result.excluded_by_pairing = filters.pair_bases;
-    Ok(result)
+
+    fn end(&self, part: &mut Region<'a>, number: u64) -> bool {
+        let ends = part.records.first().zip(part.records.last());
+        let Some((first, last)) = ends.map(|(first, last)| (place(first), place(last))) else {
+            return self.joint.pass(number, |_| ()).is_some();
+        };
+        let open = part.records.iter().filter(|record| reaches(record, last));
+        let open: Vec<_> = open.map(|record| Arc::new(record.clone())).collect();
+        let before = self.joint.pass(number, |joint| {
+            let before = joint.clone();
+            joint.at = last;
+            joint.open.retain(|record| reaches(record, last));
+            joint.open.extend(open);
+            before
+        });
+        let most = self.options.locus_accumulation_cap;
+        before.is_some_and(|before| {
+            before.at <= first
+                && (before.open.len() as i64) < i64::from(most)
+                && self.walk(part, &before, last).unwrap_or(false)
+        })
+    }
+
+    fn stop(&self) {
+        self.joint.stop();
+    }
 }
 
 /// `IntervalList.uniqued()` over `(sequence, start, end)`: sorted, then overlapping AND abutting
@@ -1948,6 +2209,102 @@ pub fn wgs_metrics(
 mod tests {
     use super::*;
     use htsjdk_bam::cigar::Cigar;
+
+    #[test]
+    fn shared_out_the_loci_count_the_same() {
+        let dir = std::env::temp_dir().join(format!("wgs_shared.{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let at = |name: &str| dir.join(name).display().to_string();
+        let lengths = [170_000, 40_000, 9000];
+        let mut fasta = String::new();
+        for (name, length) in ["a", "b", "c"].iter().zip(lengths) {
+            let base = |i: i32| char::from(b"ACGTGCANAC"[((i / 7 * 3 + i) % 10) as usize]);
+            fasta += &format!(">{name}\n{}\n", (0..length).map(base).collect::<String>());
+        }
+        std::fs::write(at("r.fasta"), fasta).unwrap();
+        let reference = Reference::open(&at("r.fasta")).unwrap();
+        let head = "@HD\tVN:1.6\tSO:unsorted\n@SQ\tSN:a\tLN:170000\n@SQ\tSN:b\tLN:40000\n\
+                    @SQ\tSN:c\tLN:9000\n";
+        // The last read placed is at `last`, or where it is less than none a hundred are at one start.
+        let write = |name: &str, last: i32| {
+            crate::bam_pieces::tests::write_bam(&at(name), head, |i, bases, qualities| {
+                // Mates that are over one another, reads left out, and two gaps in the coverage.
+                let name = if i / 3 % 2 == 0 { i } else { i - 3 };
+                let flags = 0x1 + 0x400 * i32::from(i % 13 == 0) + 0x200 * i32::from(i % 17 == 0);
+                let flags = flags + (0x40 << (i / 3 % 2));
+                let quality = if i % 11 == 0 { 3 } else { 60 };
+                let (contig, start) = match i as i32 {
+                    ..20_000 => ("a", 1 + i as i32 * 6 + 40_000 * i32::from(i > 9000)),
+                    29_999 if last > 0 => ("b", last),
+                    29_000.. => ("*", 0),
+                    28_900.. if last < 0 => ("b", 36_100),
+                    i => ("b", 500 + (i - 20_000) * 4),
+                };
+                let cigar = match i % 5 {
+                    _ if contig == "*" => "*".to_string(),
+                    0 => format!("5S{}M", bases.len() - 5),
+                    1 => format!("30M90D{}M", bases.len() - 30),
+                    2 => format!("30M2I{}M", bases.len() - 32),
+                    _ => format!("{}M", bases.len()),
+                };
+                let (flags, quality, mate) = match contig {
+                    "*" => (0x4, 0, "*"),
+                    _ => (flags, quality, "="),
+                };
+                format!(
+                    "r{name}\t{flags}\t{contig}\t{start}\t{quality}\t{cigar}\t{mate}\t{start}\t0\t\
+                     {bases}\t{qualities}\n"
+                )
+            });
+        };
+        write("in_order.bam", 0);
+        write("not.bam", 7);
+        write("piled.bam", -1);
+        let intervals = [(0, 5, 600), (0, 7000, 70_100), (1, 3000, 3001), (2, 8, 90)];
+        let within = |indexed| Source::Intervals {
+            intervals: &intervals,
+            indexed,
+        };
+        let read = |name: &str| crate::bam_stream::Input::open(&at(name)).unwrap();
+        for (source, coverage_cap, most, stop_after, file) in [
+            (Source::WholeFile, 250, 1000, -1, "in_order.bam"),
+            (Source::WholeFile, 3, 1000, -1, "in_order.bam"),
+            (within(true), 4, 1000, -1, "in_order.bam"),
+            (within(false), 250, 1000, -1, "in_order.bam"),
+            (Source::WholeFile, 250, 10, -1, "in_order.bam"),
+            (Source::WholeFile, 250, 60, -1, "piled.bam"),
+            (Source::WholeFile, 250, 1000, 5000, "in_order.bam"),
+            (Source::WholeFile, 250, 1000, -1, "not.bam"),
+        ] {
+            let options = WalkOptions {
+                minimum_mapping_quality: 20,
+                minimum_base_quality: 20,
+                coverage_cap,
+                locus_accumulation_cap: most,
+                stop_after,
+                count_unpaired: true,
+                use_fast_algorithm: false,
+                fast_collector: false,
+                read_length: 100,
+            };
+            let records = read(file).into_parts().1;
+            let shared = walk_shared(records, &reference, &lengths, source, &options);
+            let shareable = most > 10 && stop_after < 0 && file != "not.bam";
+            assert_eq!(shared.is_ok(), shareable, "{most} {stop_after} {file}");
+            let Ok(shared) = shared else { continue };
+            let spares = Spares::default();
+            let records = read(file).into_parts().1.lend().taken(&spares);
+            let in_turn = walk(records, spares, &reference, &lengths, source, &options).unwrap();
+            assert_eq!(format!("{:?}", shared.unwrap()), format!("{in_turn:?}"));
+            assert!(in_turn.excluded_by_overlap > 1000 && in_turn.excluded_by_dupe > 1000);
+            assert_eq!(in_turn.excluded_by_capping > 0, coverage_cap < 20);
+            let depths = &in_turn.unfiltered_depth;
+            let deepest = depths.iter().rposition(|&loci| loci > 0).unwrap();
+            // The cap is on the locus before where they start, which those at one start are not over.
+            assert_eq!(deepest > 60, most == 60, "{deepest}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     /// `CollectWgsMetrics.WgsMetricsCollector.addInfo` over the pileups themselves, for as many
     /// loci as `STOP_AFTER` leaves.

@@ -18,7 +18,7 @@ use htsjdk_metrics::format::format_double;
 
 use crate::bam_stream::Spares;
 use crate::wgs_walk::{
-    uniqued, walk, wgs_metrics, Source, WalkOptions, WgsMetricsRow, WGS_COLUMNS,
+    uniqued, walk, walk_shared, wgs_metrics, Source, WalkOptions, WgsMetricsRow, WGS_COLUMNS,
 };
 
 /// Which of the three tools is running.
@@ -400,19 +400,34 @@ pub fn main_for(tool: Tool) {
             indexed,
         },
     };
-    // `queryOverlapping` on an indexed BAM reads the regions' chunks alone. A file the stream
-    // could not take is read as before, whole, for the answer the whole-file read gives.
+    // `queryOverlapping` on an indexed BAM reads the regions' chunks alone, which is less work than
+    // to share out the whole file only where they are not most of it. A file the stream could not
+    // take is read as before, whole, for the answer the whole-file read gives.
+    let bases = |list: &[(i32, i32, i32)]| -> i64 {
+        (list
+            .iter()
+            .map(|&(_, start, end)| i64::from(end) - i64::from(start) + 1))
+        .sum()
+    };
+    let genome: i64 = lengths.iter().map(|&length| i64::from(length)).sum();
     let queried = match &intervals {
-        Some(list) if indexed && streams => crate::bam_query::Query::open(&input, &header, list),
+        Some(list) if indexed && streams && 2 * bases(list) < genome => {
+            crate::bam_query::Query::open(&input, &header, list)
+        }
         _ => None,
     };
     let spares = Spares::default();
-    let records: Box<dyn Iterator<Item = htsjdk_bam::record::BamRecord>> = match queried {
-        Some(query) => Box::new(query),
-        None => Box::new(records.keeping_tags(&[]).lend().taken(&spares)),
+    let result = match queried {
+        Some(query) => walk(query, spares, &contigs, &lengths, source, &options),
+        None => match walk_shared(records, &contigs, &lengths, source, &options) {
+            Ok(result) => result,
+            Err(records) => {
+                let records = records.lend().taken(&spares);
+                walk(records, spares, &contigs, &lengths, source, &options)
+            }
+        },
     };
-    let result =
-        walk(records, spares, &contigs, &lengths, source, &options).unwrap_or_else(|e| thrown(&e));
+    let result = result.unwrap_or_else(|e| thrown(&e));
 
     let class_name = tool.class_name();
     let mut columns: Vec<&'static str> = Vec::new();
