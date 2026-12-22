@@ -23,6 +23,7 @@
 #![allow(clippy::needless_range_loop)]
 
 use rayon::prelude::*;
+use std::cell::Cell;
 use std::sync::Arc;
 
 use crate::java_hash_map::string_hash_code;
@@ -100,13 +101,32 @@ fn max(values: &[f64]) -> f64 {
     best
 }
 
+/// `StrictMath.pow(10, exponent)`. The last ones are held, as many come again: those of the whole
+/// numbers a VCF has its PLs in, and those of three log-likelihoods in another order.
+fn pow10(exponent: f64) -> f64 {
+    const HELD: usize = 1024;
+    thread_local! {
+        // The bits of an exponent, those of 0 at first, and its power.
+        static POWERS: [Cell<(u64, f64)>; HELD] = const { [const { Cell::new((0, 1.0)) }; HELD] };
+    }
+    let bits = exponent.to_bits();
+    let at = bits.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - HELD.ilog2());
+    POWERS.with(|powers| {
+        let held = &powers[at as usize];
+        if held.get().0 != bits {
+            held.set((bits, jmath::strict_math::pow(10.0, exponent)));
+        }
+        held.get().1
+    })
+}
+
 /// `MathUtil.pNormalizeLogProbability`.
 pub fn p_normalize_log_probability(values: [f64; 3]) -> [f64; 3] {
     let bump = 300.0 - max(&values);
     let mut tmp = [0.0; 3];
     let mut total = 0.0;
     for i in 0..3 {
-        tmp[i] = jmath::strict_math::pow(10.0, values[i] + bump);
+        tmp[i] = pow10(values[i] + bump);
         total += tmp[i];
     }
     let min_p = (1.0 - MAX_PROB_BELOW_ONE) / 2.0;
@@ -128,7 +148,7 @@ pub fn normalized_log_likelihoods(ll: [f64; 3]) -> [f64; 3] {
     let removed = [ll[0] - m, ll[1] - m, ll[2] - m];
     let mut sum = 0.0;
     for r in removed {
-        sum += jmath::strict_math::pow(10.0, r);
+        sum += pow10(r);
     }
     let shift = -jmath::math::log10(sum);
     [removed[0] + shift, removed[1] + shift, removed[2] + shift]
@@ -151,7 +171,7 @@ fn log10_math_sum(values: [f64; 3]) -> f64 {
     let scale = max(&values);
     let mut simple = 0.0;
     for v in values {
-        simple += jmath::strict_math::pow(10.0, v - scale);
+        simple += pow10(v - scale);
     }
     jmath::math::log(simple) / jmath::math::log(10.0) + scale
 }
@@ -2101,6 +2121,15 @@ mod tests {
     fn genotype_names_are_alphabetical() {
         assert_eq!(diploid_genotype(b'G', b'a'), "AG");
         assert_eq!(diploid_genotype(b'T', b'T'), "TT");
+    }
+
+    #[test]
+    fn a_power_held_is_the_one_worked_out() {
+        for exponent in (0..20_000).map(|n| f64::from(n % 3000) / -10.0) {
+            let power = jmath::strict_math::pow(10.0, exponent);
+            assert_eq!(pow10(exponent).to_bits(), power.to_bits());
+        }
+        assert_eq!(pow10(0.0), 1.0);
     }
 
     #[test]
