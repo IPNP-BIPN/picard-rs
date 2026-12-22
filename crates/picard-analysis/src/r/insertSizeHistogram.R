@@ -13,14 +13,8 @@ histogram_width = ifelse(length(args) < 4, 0, as.numeric(args[4]))
 
 histogram = ReadMetricsHistogram(metrics_file, check.names=FALSE)
 
-#Each column is "<level>.<orientation>_count". GATK's copy strips the orientation before it looks
-#for duplicated names, so a level with pairs in two orientations stops it drawing anything. Picard's
-#own copy has since drawn those as one page per level, and so does this; what is left to refuse is
-#two columns of one name, two levels named alike.
-if (any(duplicated(names(histogram)))) {
-    print(paste("Not creating insert size PDF as there are duplicated header names:", names(histogram)[which(duplicated(names(histogram)))]))
-    quit(save="no", status=0, runLast=FALSE)
-}
+#Each column is "<level>.<orientation>_count". A sample and its library named alike give two columns
+#of one name: Picard draws one page for the two, from the first column, and so does this.
 levels = unique(sub("\\.(fr|rf|tandem)_count$", "", names(histogram)[-1]))
 colors = c("FR"="red", "RF"="blue", "TANDEM"="orange")
 

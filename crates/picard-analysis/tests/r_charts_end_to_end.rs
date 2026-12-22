@@ -13,7 +13,7 @@ const LENGTH: usize = 4000;
 const READ: usize = 50;
 
 /// A reference, its index and dictionary, a coordinate-sorted SAM of perfect FR pairs in one read
-/// group of library `lib1`, and a refFlat with one two-exon gene.
+/// group of a sample and a library both named `lib1`, and a refFlat with one two-exon gene.
 fn fixture(dir: &Path) {
     let mut state = 7u64;
     let reference: Vec<u8> = (0..LENGTH)
@@ -82,7 +82,7 @@ fn fixture(dir: &Path) {
     }
     records.sort_by_key(|(at, _)| *at);
     let mut sam =
-        format!("@HD\tVN:1.6\tSO:coordinate\n{sq}@RG\tID:rg1\tSM:s1\tLB:lib1\tPL:ILLUMINA\n");
+        format!("@HD\tVN:1.6\tSO:coordinate\n{sq}@RG\tID:rg1\tSM:lib1\tLB:lib1\tPL:ILLUMINA\n");
     for (_, line) in records {
         sam.push_str(&line);
         sam.push('\n');
@@ -134,7 +134,16 @@ const CASES: &[Case] = &[
     Case {
         tool: "CollectInsertSizeMetrics",
         binary: env!("CARGO_BIN_EXE_CollectInsertSizeMetrics"),
-        args: &["I={d}/in.sam", "O={d}/out.txt", "H={d}/chart.pdf", "W=300"],
+        // Picard draws the two levels named alike as one page (CollectInsertSizeMetricsTest's
+        // testWithChimera, insertSizeHistogram.R:43).
+        args: &[
+            "I={d}/in.sam",
+            "O={d}/out.txt",
+            "H={d}/chart.pdf",
+            "W=300",
+            "LEVEL=SAMPLE",
+            "LEVEL=LIBRARY",
+        ],
         calls: &[(
             "insertSizeHistogram.R",
             "out.txt",
