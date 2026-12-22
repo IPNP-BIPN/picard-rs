@@ -33,6 +33,8 @@
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::error::Error;
+use std::sync::mpsc::sync_channel;
+use std::sync::Mutex;
 
 use htsjdk_bam::cigar::{clip_end_of_read, Cigar, CigarElement, Op};
 use htsjdk_bam::header::{ProgramRecord, SamHeader, SequenceRecord};
@@ -40,8 +42,8 @@ use htsjdk_bam::pair::set_mate_info;
 use htsjdk_bam::record::BamRecord;
 use htsjdk_bam::sequence::reverse_qualities;
 use htsjdk_bam::tag::{Tag, TagValue};
-use picard_analysis::bam_edit::{Editor, TagEdit};
-use picard_analysis::bam_stream::{AsRead, Input, Kept, Spares};
+use picard_analysis::bam_edit::Editor;
+use picard_analysis::bam_stream::{cores, Input, Kept, Spares};
 use picard_analysis::base_class::reverse_complement;
 use picard_analysis::fasta_records::{span, Reference, Stretch};
 use picard_analysis::insert_size::forward_mate_five_prime;
@@ -49,8 +51,9 @@ use picard_analysis::java_hash_map::string_hash_code;
 use picard_analysis::metrics_cli::{
     absolute, fail, open_input, read_input, refuse_validation, thrown,
 };
+use picard_analysis::rewrite::{Put, Thrown};
 use picard_analysis::set_nm_md_and_uq_tags::{fixed_tags, Options as NmOptions};
-use picard_analysis::sort_sam::{SortOrder, Sorting, DEFAULT_MAX_RECORDS_IN_RAM};
+use picard_analysis::sort_sam::{SortOrder, SortedRecords, Sorting, DEFAULT_MAX_RECORDS_IN_RAM};
 use picard_analysis::stream_output::Output;
 
 const TOOL: &str = "MergeBamAlignment";
@@ -70,6 +73,7 @@ const SUPPLEMENTARY: u16 = 0x800;
 const SEED: i64 = 0x5DEECE66D;
 
 /// `java.util.Random`.
+#[derive(Clone)]
 struct JavaRandom {
     seed: i64,
 }
@@ -1270,16 +1274,17 @@ struct Merger<'s> {
     settings: &'s Settings,
     header: SamHeader,
     program_id: Option<String>,
-    editor: std::cell::RefCell<Editor>,
+    /// The place in `header` of each sequence of the aligned reads' header, or -1.
+    places: Vec<i32>,
 }
 
 impl Merger<'_> {
     /// `setValuesFromAlignment`.
     fn set_values_from_alignment(
         &self,
+        editor: &mut Editor,
         rec: &mut BamRecord,
         alignment: &BamRecord,
-        aligned_header: &SamHeader,
     ) -> Result<(), Failure> {
         if !is_unmapped(rec) {
             return Err(picard(
@@ -1289,7 +1294,7 @@ impl Merger<'_> {
             ));
         }
         let transferred = |name| self.settings.transfers(name);
-        let merged = (self.editor.borrow_mut()).merged(&rec.tags, &alignment.tags, transferred);
+        let merged = editor.merged(&rec.tags, &alignment.tags, transferred);
         if let Some(tags) = merged {
             rec.tags = tags;
         } else {
@@ -1303,15 +1308,9 @@ impl Merger<'_> {
             }
         }
         set_flag(rec, UNMAPPED, is_unmapped(alignment));
-        rec.reference_index = if alignment.reference_index < 0 {
-            -1
-        } else {
-            let name = &aligned_header.sequences[alignment.reference_index as usize].name;
-            self.header
-                .sequences
-                .iter()
-                .position(|s| &s.name == name)
-                .map_or(-1, |i| i as i32)
+        rec.reference_index = match usize::try_from(alignment.reference_index) {
+            Ok(index) => self.places[index],
+            Err(_) => -1,
         };
         rec.alignment_start = alignment.alignment_start;
         set_flag(rec, NEGATIVE, flag(alignment, NEGATIVE));
@@ -1417,12 +1416,13 @@ impl Merger<'_> {
     /// `transferAlignmentInfoToFragment`.
     fn transfer_to_fragment(
         &self,
+        editor: &mut Editor,
         unaligned: &mut BamRecord,
         aligned: &BamRecord,
         aligned_header: &SamHeader,
         contaminant: bool,
     ) -> Result<(), Failure> {
-        self.set_values_from_alignment(unaligned, aligned, aligned_header)?;
+        self.set_values_from_alignment(editor, unaligned, aligned)?;
         self.update_cigar_for_trimmed_or_clipped_bases(unaligned, aligned)?;
         let beyond_end = || {
             let length = aligned_header
@@ -1481,18 +1481,17 @@ impl Merger<'_> {
     /// `transferAlignmentInfoToPairedRead`.
     fn transfer_to_pair(
         &self,
-        first: &mut BamRecord,
-        second: &mut BamRecord,
-        first_aligned: Option<&BamRecord>,
-        second_aligned: Option<&BamRecord>,
+        editor: &mut Editor,
+        (first, second): (&mut BamRecord, &mut BamRecord),
+        (first_aligned, second_aligned): (Option<&BamRecord>, Option<&BamRecord>),
         aligned_header: &SamHeader,
         contaminant: bool,
     ) -> Result<(), Failure> {
         if let Some(a) = first_aligned {
-            self.transfer_to_fragment(first, a, aligned_header, contaminant)?;
+            self.transfer_to_fragment(editor, first, a, aligned_header, contaminant)?;
         }
         if let Some(a) = second_aligned {
-            self.transfer_to_fragment(second, a, aligned_header, contaminant)?;
+            self.transfer_to_fragment(editor, second, a, aligned_header, contaminant)?;
         }
         if self.settings.clip_overlapping {
             clip_for_overlapping_reads(first, second, self.settings.hard_clip_overlapping)?;
@@ -1534,6 +1533,238 @@ impl Merger<'_> {
                 }
             },
         )
+    }
+
+    /// Gives `add` the records that a read or a pair goes out as, and has its hits back.
+    fn merge(
+        &self,
+        editor: &mut Editor,
+        fragment: Fragment,
+        aligned_header: &SamHeader,
+        add: &mut dyn FnMut(BamRecord) -> Result<(), Failure>,
+    ) -> Result<Option<Hits>, Failure> {
+        let settings = self.settings;
+        let Fragment {
+            first: mut rec,
+            second,
+            hits,
+        } = fragment;
+        self.maybe_set_pg_tag(&mut rec);
+        let mut second_of_pair = second;
+        if let Some(second) = &mut second_of_pair {
+            self.maybe_set_pg_tag(second);
+        }
+        let Some(hits) = hits else {
+            if !settings.aligned_reads_only {
+                add(rec)?;
+                if let Some(second) = second_of_pair {
+                    add(second)?;
+                }
+            }
+            return Ok(None);
+        };
+        let mut add_if_not_filtered = |rec: BamRecord| {
+            if settings.include_secondary || !flag(&rec, SECONDARY) {
+                add(rec)
+            } else {
+                Ok(())
+            }
+        };
+        let clone = hits.num_hits() > 1 || hits.has_supplemental_hits();
+        let contaminant = settings.unmap_contaminants && self.is_contaminant(&hits)?;
+        // The read itself where one alignment is all it goes to.
+        let copy_of = |rec: &mut BamRecord| {
+            if clone {
+                rec.clone()
+            } else {
+                std::mem::take(rec)
+            }
+        };
+        if flag(&rec, PAIRED) {
+            let mut second = second_of_pair.take().expect("paired");
+            let mut r1_primary: Option<BamRecord> = None;
+            let mut r2_primary: Option<BamRecord> = None;
+            for i in 0..hits.num_hits() {
+                let first_aligned = hits.first_of_pair(i);
+                let second_aligned = hits.second_of_pair(i);
+                let is_primary = first_aligned.is_some_and(|r| !is_secondary_or_supplementary(r))
+                    || second_aligned.is_some_and(|r| !is_secondary_or_supplementary(r));
+                let mut first_out = copy_of(&mut rec);
+                let mut second_out = copy_of(&mut second);
+                self.transfer_to_pair(
+                    editor,
+                    (&mut first_out, &mut second_out),
+                    (first_aligned, second_aligned),
+                    aligned_header,
+                    contaminant,
+                )?;
+                if is_primary && hits.has_supplemental_hits() {
+                    r1_primary = Some(first_out.clone());
+                    r2_primary = Some(second_out.clone());
+                }
+                if !is_unmapped(&first_out) || is_primary {
+                    add_if_not_filtered(first_out)?;
+                }
+                if !is_unmapped(&second_out) || is_primary {
+                    add_if_not_filtered(second_out)?;
+                }
+            }
+            for is_read1 in [true, false] {
+                let supplementals = if is_read1 {
+                    &hits.supplemental_first
+                } else {
+                    &hits.supplemental_second
+                };
+                let source = if is_read1 { &rec } else { &second };
+                let mate_primary = if is_read1 { &r2_primary } else { &r1_primary };
+                for supplemental in supplementals {
+                    let mut out = source.clone();
+                    self.transfer_to_fragment(
+                        editor,
+                        &mut out,
+                        supplemental,
+                        aligned_header,
+                        contaminant,
+                    )?;
+                    if let Some(mate) = mate_primary {
+                        set_mate_information_on_supplemental(
+                            &mut out,
+                            mate,
+                            settings.add_mate_cigar,
+                        );
+                    }
+                    if !is_unmapped(&out) {
+                        add_if_not_filtered(out)?;
+                    }
+                }
+            }
+        } else {
+            // Indexed up to `num_hits()`, the larger of the two ends, as the Java does: an iterator over
+            // `first` alone would stop short where this panics.
+            #[allow(clippy::needless_range_loop)]
+            for i in 0..hits.num_hits() {
+                let fragment = hits.first[i].as_ref().expect("a fragment hit");
+                if flag(fragment, PAIRED) {
+                    return Err(Failure::Other(format!(
+                        "java.lang.UnsupportedOperationException: getFragment called for \
+                             paired read: {}",
+                        describe(fragment, aligned_header)
+                    )));
+                }
+                let mut out = copy_of(&mut rec);
+                let is_primary = !is_secondary_or_supplementary(fragment);
+                self.transfer_to_fragment(editor, &mut out, fragment, aligned_header, contaminant)?;
+                if !is_unmapped(&out) || is_primary {
+                    add_if_not_filtered(out)?;
+                }
+            }
+            for supplemental in &hits.supplemental_first {
+                let mut out = rec.clone();
+                self.transfer_to_fragment(
+                    editor,
+                    &mut out,
+                    supplemental,
+                    aligned_header,
+                    contaminant,
+                )?;
+                if !is_unmapped(&out) {
+                    add_if_not_filtered(out)?;
+                }
+            }
+        }
+        Ok(Some(hits))
+    }
+}
+
+/// A read of the unmapped BAM, or a pair of them, and what it was aligned to.
+struct Fragment {
+    first: BamRecord,
+    second: Option<BamRecord>,
+    hits: Option<Hits>,
+}
+
+/// The reads of the unmapped BAM in their order, beside those of the aligned one.
+struct Fragments<'a> {
+    unmapped: Box<dyn Iterator<Item = BamRecord> + 'a>,
+    aligned: AlignedIterator<'a>,
+    aligned_header: &'a SamHeader,
+    next_aligned: Option<Hits>,
+    /// Whether the last one took it.
+    taken: bool,
+}
+
+impl Fragments<'_> {
+    fn next(&mut self) -> Result<Option<Fragment>, Failure> {
+        if std::mem::take(&mut self.taken) {
+            self.next_aligned = self.aligned.next(self.aligned_header)?;
+        }
+        let Some(rec) = self.unmapped.next() else {
+            if self.aligned.has_next() {
+                let name = self
+                    .aligned
+                    .next(self.aligned_header)?
+                    .map(|hits| hits.read_name().to_string())
+                    .unwrap_or_default();
+                return Err(Failure::IllegalState(format!(
+                    "Reads remaining on alignment iterator: {name}!"
+                )));
+            }
+            return Ok(None);
+        };
+        let mut second_of_pair: Option<BamRecord> = None;
+        if flag(&rec, PAIRED) {
+            let Some(second) = self.unmapped.next() else {
+                return Err(Failure::Other(
+                    "java.util.NoSuchElementException".to_string(),
+                ));
+            };
+            if rec.read_name != second.read_name {
+                return Err(picard(format!(
+                    "Second read from pair not found in unmapped bam: {}, {}",
+                    rec.read_name, second.read_name
+                )));
+            }
+            if !flag(&rec, FIRST_OF_PAIR) {
+                return Err(picard(format!(
+                    "First record in unmapped bam is not first of pair: {}",
+                    rec.read_name
+                )));
+            }
+            if !flag(&second, PAIRED) {
+                return Err(picard(format!(
+                    "Second record in unmapped bam is not marked as paired: {}",
+                    second.read_name
+                )));
+            }
+            if !flag(&second, SECOND_OF_PAIR) {
+                return Err(picard(format!(
+                    "Second record in unmapped bam is not second of pair: {}",
+                    second.read_name
+                )));
+            }
+            second_of_pair = Some(second);
+        }
+
+        let matched = self
+            .next_aligned
+            .as_ref()
+            .is_some_and(|hits| hits.read_name() == rec.read_name);
+        if matched {
+            self.taken = true;
+        } else if let Some(hits) = &self.next_aligned {
+            if rec.read_name.as_str() > hits.read_name() {
+                return Err(Failure::IllegalState(format!(
+                    "Aligned record iterator ({}) is behind the unmapped reads ({})",
+                    hits.read_name(),
+                    rec.read_name
+                )));
+            }
+        }
+        Ok(Some(Fragment {
+            first: rec,
+            second: second_of_pair,
+            hits: self.next_aligned.take_if(|_| matched),
+        }))
     }
 }
 
@@ -1767,17 +1998,8 @@ impl Writer {
     }
 
     fn write(&mut self, rec: &BamRecord) {
-        self.write_with(|output| output.write(rec));
-    }
-
-    /// [`Self::write`] of `read` with `edits` made on its tags.
-    fn write_edited(&mut self, read: &mut AsRead, edits: &[TagEdit]) {
-        self.write_with(|output| output.write_edited(read, edits));
-    }
-
-    fn write_with(&mut self, write: impl FnOnce(&mut Output) -> Result<(), Box<dyn Error>>) {
         if let Some(output) = &mut self.output {
-            if let Err(e) = write(output) {
+            if let Err(e) = output.write(rec) {
                 self.output = None;
                 self.failed = Some(format!("htsjdk.samtools.SAMException: {e}"));
             }
@@ -1801,6 +2023,10 @@ impl Writer {
 enum Sink {
     Sort(Box<Sorting>),
     Write(Box<Writer>),
+    /// All of them, sorted.
+    Sorted(Box<SortedRecords>),
+    /// All of them are in the output, and that is finished.
+    Written,
 }
 
 impl Sink {
@@ -1814,11 +2040,94 @@ impl Sink {
                 writer.write(&rec);
                 Some(rec)
             }
+            Sink::Sorted(_) | Sink::Written => unreachable!("nothing comes after all of them"),
         };
         if let Some(rec) = done {
             spares.give(rec);
         }
         Ok(())
+    }
+
+    /// What `new` makes, with all the records that `merger` makes of `fragments`, on several threads.
+    /// `None` where one of either has something to throw: which comes first is for a merge in turn to
+    /// tell.
+    fn filled(
+        new: impl FnOnce() -> Sink + Send,
+        merger: &Merger,
+        fragments: &mut Fragments,
+        aligned_header: &SamHeader,
+        spares: &Spares,
+    ) -> Option<Sink> {
+        type Batch = (u64, Vec<Fragment>);
+        let (sender, batches) = sync_channel::<Option<Batch>>(cores());
+        let spent = Mutex::new(Vec::new());
+        let put = |(batch, editor): &mut (Vec<Fragment>, Editor), _: u64, out: &mut dyn Put| {
+            let mut done = Vec::new();
+            for fragment in batch.drain(..) {
+                let add = &mut |rec: BamRecord| {
+                    out.put(&rec).map_err(|e| Failure::Other(e.to_string()))?;
+                    done.push(rec);
+                    Ok(())
+                };
+                let hits = merger.merge(editor, fragment, aligned_header, add).ok()?;
+                done.extend(hits.into_iter().flat_map(Hits::into_records));
+            }
+            spent.lock().ok()?.append(&mut done);
+            Some(())
+        };
+        std::thread::scope(|scope| {
+            let filled = scope.spawn(move || {
+                let batches = Mutex::new(batches);
+                let next = |(batch, _): &mut (Vec<Fragment>, Editor)| {
+                    let next = batches.lock().ok()?.recv();
+                    Some(match next {
+                        Ok(next) => {
+                            let (number, fragments) = next?;
+                            *batch = fragments;
+                            Some(number)
+                        }
+                        // There are no more.
+                        Err(_) => None,
+                    })
+                };
+                // An open output stays on the thread that has opened it.
+                match new() {
+                    Sink::Sort(sorting) => Some(Some(sorting.fill(next, put)?.ok()?)),
+                    Sink::Write(mut writer) => {
+                        let filled = writer.output.as_mut()?.fill(next, put).ok()?;
+                        filled.then(|| {
+                            writer.finish();
+                            None
+                        })
+                    }
+                    Sink::Sorted(_) | Sink::Written => None,
+                }
+            });
+            for number in 0.. {
+                let mut batch = Vec::with_capacity(256);
+                let more = loop {
+                    match fragments.next() {
+                        Ok(Some(fragment)) => batch.push(fragment),
+                        Ok(None) => break Some(false),
+                        Err(_) => break None,
+                    }
+                    if batch.len() == 256 {
+                        break Some(true);
+                    }
+                };
+                let last = more != Some(true);
+                // Nobody is there to take it where a thread has given up.
+                if sender.send(more.map(|_| (number, batch))).is_err() || last {
+                    break;
+                }
+                let spent = spent.lock().map(|mut spent| std::mem::take(&mut *spent));
+                (spent.into_iter().flatten()).for_each(|rec| spares.give(rec));
+            }
+            drop(sender);
+            let filled = filled.join();
+            let sorted = filled.unwrap_or_else(|e| std::panic::resume_unwind(e))?;
+            Some(sorted.map_or(Sink::Written, |sorted| Sink::Sorted(Box::new(sorted))))
+        })
     }
 }
 
@@ -1836,7 +2145,8 @@ fn merge_pass(
     force_sort: bool,
     output: &str,
     spill: &Spill,
-) -> Result<Sink, Failure> {
+    shared: bool,
+) -> Result<Option<Sink>, Failure> {
     let settings = merger.settings;
     merger.header.read_groups = unmapped_header.read_groups.clone();
 
@@ -1881,8 +2191,12 @@ fn merge_pass(
 
     // `getDictionaryForMergedBam`.
     merger.header.sequences = merge_dictionaries(&aligned_header.sequences, reference_dictionary)?;
+    let merged = &merger.header.sequences;
+    let place_of = |s: &SequenceRecord| merged.iter().position(|other| other.name == s.name);
+    let places = aligned_header.sequences.iter().map(place_of);
+    merger.places = places.map(|at| at.map_or(-1, |at| at as i32)).collect();
 
-    let mut next_aligned = iterator.next(aligned_header)?;
+    let next_aligned = iterator.next(aligned_header)?;
 
     if let Some(id) = &merger.program_id {
         if unmapped_header.programs.iter().any(|pg| &pg.id == id) {
@@ -1892,203 +2206,48 @@ fn merge_pass(
         }
     }
 
-    let mut sink = if settings.sort_order == "coordinate" {
-        Sink::Sort(Box::new(
-            spill.collection(SortOrder::Coordinate, &merger.header),
-        ))
-    } else {
-        let mut header = merger.header.clone();
-        header.set_sort_order(&settings.sort_order);
-        Sink::Write(Box::new(Writer::create(output, &header)))
-    };
-    let add_if_not_filtered = |sink: &mut Sink, rec: BamRecord| {
-        if settings.include_secondary || !flag(&rec, SECONDARY) {
-            sink.add(rec, &spares)
+    let merger = &*merger;
+    let sink = || {
+        if settings.sort_order == "coordinate" {
+            Sink::Sort(Box::new(
+                spill.collection(SortOrder::Coordinate, &merger.header),
+            ))
         } else {
-            Ok(())
+            let mut header = merger.header.clone();
+            header.set_sort_order(&settings.sort_order);
+            Sink::Write(Box::new(Writer::create(output, &header)))
         }
     };
 
     // A read that nothing is set on goes out as it came.
-    let mut unmapped = if merger.program_id.is_some() && settings.add_pg_tag {
+    let unmapped = if merger.program_id.is_some() && settings.add_pg_tag {
         unmapped.records_with(&spares, |_| true)
     } else {
         unmapped.records()
     };
-    while let Some(mut rec) = unmapped.next() {
-        merger.maybe_set_pg_tag(&mut rec);
-        let mut second_of_pair: Option<BamRecord> = None;
-        if flag(&rec, PAIRED) {
-            let Some(mut second) = unmapped.next() else {
-                return Err(Failure::Other(
-                    "java.util.NoSuchElementException".to_string(),
-                ));
-            };
-            merger.maybe_set_pg_tag(&mut second);
-            if rec.read_name != second.read_name {
-                return Err(picard(format!(
-                    "Second read from pair not found in unmapped bam: {}, {}",
-                    rec.read_name, second.read_name
-                )));
-            }
-            if !flag(&rec, FIRST_OF_PAIR) {
-                return Err(picard(format!(
-                    "First record in unmapped bam is not first of pair: {}",
-                    rec.read_name
-                )));
-            }
-            if !flag(&second, PAIRED) {
-                return Err(picard(format!(
-                    "Second record in unmapped bam is not marked as paired: {}",
-                    second.read_name
-                )));
-            }
-            if !flag(&second, SECOND_OF_PAIR) {
-                return Err(picard(format!(
-                    "Second record in unmapped bam is not second of pair: {}",
-                    second.read_name
-                )));
-            }
-            second_of_pair = Some(second);
-        }
-
-        let matched = next_aligned
-            .as_ref()
-            .is_some_and(|hits| hits.read_name() == rec.read_name);
-        if matched {
-            let hits = next_aligned.take().expect("matched");
-            let clone = hits.num_hits() > 1 || hits.has_supplemental_hits();
-            let contaminant = settings.unmap_contaminants && merger.is_contaminant(&hits)?;
-            // The read itself where one alignment is all it goes to.
-            let copy_of = |rec: &mut BamRecord| {
-                if clone {
-                    rec.clone()
-                } else {
-                    std::mem::take(rec)
-                }
-            };
-            if flag(&rec, PAIRED) {
-                let mut second = second_of_pair.take().expect("paired");
-                let mut r1_primary: Option<BamRecord> = None;
-                let mut r2_primary: Option<BamRecord> = None;
-                for i in 0..hits.num_hits() {
-                    let first_aligned = hits.first_of_pair(i);
-                    let second_aligned = hits.second_of_pair(i);
-                    let is_primary = first_aligned
-                        .is_some_and(|r| !is_secondary_or_supplementary(r))
-                        || second_aligned.is_some_and(|r| !is_secondary_or_supplementary(r));
-                    let mut first_out = copy_of(&mut rec);
-                    let mut second_out = copy_of(&mut second);
-                    merger.transfer_to_pair(
-                        &mut first_out,
-                        &mut second_out,
-                        first_aligned,
-                        second_aligned,
-                        aligned_header,
-                        contaminant,
-                    )?;
-                    if is_primary && hits.has_supplemental_hits() {
-                        r1_primary = Some(first_out.clone());
-                        r2_primary = Some(second_out.clone());
-                    }
-                    if !is_unmapped(&first_out) || is_primary {
-                        add_if_not_filtered(&mut sink, first_out)?;
-                    }
-                    if !is_unmapped(&second_out) || is_primary {
-                        add_if_not_filtered(&mut sink, second_out)?;
-                    }
-                }
-                for is_read1 in [true, false] {
-                    let supplementals = if is_read1 {
-                        &hits.supplemental_first
-                    } else {
-                        &hits.supplemental_second
-                    };
-                    let source = if is_read1 { &rec } else { &second };
-                    let mate_primary = if is_read1 { &r2_primary } else { &r1_primary };
-                    for supplemental in supplementals {
-                        let mut out = source.clone();
-                        merger.transfer_to_fragment(
-                            &mut out,
-                            supplemental,
-                            aligned_header,
-                            contaminant,
-                        )?;
-                        if let Some(mate) = mate_primary {
-                            set_mate_information_on_supplemental(
-                                &mut out,
-                                mate,
-                                settings.add_mate_cigar,
-                            );
-                        }
-                        if !is_unmapped(&out) {
-                            add_if_not_filtered(&mut sink, out)?;
-                        }
-                    }
-                }
-            } else {
-                // Indexed up to `num_hits()`, the larger of the two ends, as the Java does: an iterator over
-                // `first` alone would stop short where this panics.
-                #[allow(clippy::needless_range_loop)]
-                for i in 0..hits.num_hits() {
-                    let fragment = hits.first[i].as_ref().expect("a fragment hit");
-                    if flag(fragment, PAIRED) {
-                        return Err(Failure::Other(format!(
-                            "java.lang.UnsupportedOperationException: getFragment called for \
-                             paired read: {}",
-                            describe(fragment, aligned_header)
-                        )));
-                    }
-                    let mut out = copy_of(&mut rec);
-                    let is_primary = !is_secondary_or_supplementary(fragment);
-                    merger.transfer_to_fragment(&mut out, fragment, aligned_header, contaminant)?;
-                    if !is_unmapped(&out) || is_primary {
-                        add_if_not_filtered(&mut sink, out)?;
-                    }
-                }
-                for supplemental in &hits.supplemental_first {
-                    let mut out = rec.clone();
-                    merger.transfer_to_fragment(
-                        &mut out,
-                        supplemental,
-                        aligned_header,
-                        contaminant,
-                    )?;
-                    if !is_unmapped(&out) {
-                        add_if_not_filtered(&mut sink, out)?;
-                    }
-                }
-            }
-            hits.into_records().for_each(|rec| spares.give(rec));
-            next_aligned = iterator.next(aligned_header)?;
-        } else {
-            if let Some(hits) = &next_aligned {
-                if rec.read_name.as_str() > hits.read_name() {
-                    return Err(Failure::IllegalState(format!(
-                        "Aligned record iterator ({}) is behind the unmapped reads ({})",
-                        hits.read_name(),
-                        rec.read_name
-                    )));
-                }
-            }
-            if !settings.aligned_reads_only {
-                sink.add(rec, &spares)?;
-                if let Some(second) = second_of_pair {
-                    sink.add(second, &spares)?;
-                }
-            }
-        }
+    let mut fragments = Fragments {
+        unmapped,
+        aligned: iterator,
+        aligned_header,
+        next_aligned,
+        taken: false,
+    };
+    if shared {
+        return Ok(Sink::filled(
+            sink,
+            merger,
+            &mut fragments,
+            aligned_header,
+            &spares,
+        ));
     }
-    if iterator.has_next() {
-        let name = iterator
-            .next(aligned_header)?
-            .map(|hits| hits.read_name().to_string())
-            .unwrap_or_default();
-        return Err(Failure::IllegalState(format!(
-            "Reads remaining on alignment iterator: {name}!"
-        )));
+    let (mut sink, mut editor) = (sink(), Editor::default());
+    while let Some(fragment) = fragments.next()? {
+        let add = &mut |rec| sink.add(rec, &spares);
+        let hits = merger.merge(&mut editor, fragment, aligned_header, add)?;
+        (hits.into_iter().flat_map(Hits::into_records)).for_each(|rec| spares.give(rec));
     }
-    Ok(sink)
+    Ok(Some(sink))
 }
 
 /// `SAMSequenceDictionary.mergeDictionaries(aligned, reference, [M5, LN])`.
@@ -2774,33 +2933,34 @@ fn main() {
         settings: &settings,
         header,
         program_id,
-        editor: Default::default(),
+        places: Vec::new(),
     };
-    let mut result = merge_pass(
-        &mut merger,
-        &mut picker,
-        &unmapped_header,
-        &unmapped,
-        &aligned_header,
-        &aligned,
-        &reference_dictionary,
-        false,
-        &output,
-        &spill,
-    );
+    let mut merge = |force_sort: bool| -> Result<Sink, Failure> {
+        let random = picker.random.clone();
+        for shared in [cores() > 1, false] {
+            picker.random = random.clone();
+            let sink = merge_pass(
+                &mut merger,
+                &mut picker,
+                &unmapped_header,
+                &unmapped,
+                &aligned_header,
+                &aligned,
+                &reference_dictionary,
+                force_sort,
+                &output,
+                &spill,
+                shared,
+            )?;
+            if let Some(sink) = sink {
+                return Ok(sink);
+            }
+        }
+        unreachable!("a merge in turn has an answer")
+    };
+    let mut result = merge(false);
     if let Err(Failure::IllegalState(_)) = result {
-        result = merge_pass(
-            &mut merger,
-            &mut picker,
-            &unmapped_header,
-            &unmapped,
-            &aligned_header,
-            &aligned,
-            &reference_dictionary,
-            true,
-            &output,
-            &spill,
-        );
+        result = merge(true);
     }
     let sink = match result {
         Ok(sink) => sink,
@@ -2810,22 +2970,25 @@ fn main() {
         Err(Failure::Other(message)) => thrown(&message),
     };
 
-    let sorting = match sink {
+    let sorted = match sink {
         Sink::Write(writer) => return writer.finish(),
-        Sink::Sort(sorting) => sorting,
+        Sink::Written => return,
+        Sink::Sort(sorting) => sorting.into_sorted(),
+        Sink::Sorted(sorted) => Ok(*sorted),
     };
     let mut header = merger.header.clone();
     header.set_sort_order("coordinate");
     // The FASTA's contig for each sequence of the header, by name.
     let named = contigs.places_of(header.sequences.iter().map(|s| &s.name[..]));
-    let mut contigs = contigs.spots();
-    let failed = |e| -> ! { thrown(&format!("htsjdk.samtools.util.RuntimeIOException: {e}")) };
-    let mut sorted = sorting.into_sorted().unwrap_or_else(|e| failed(e));
-    let mut writer = Writer::create(&output, &header);
-    let mut kept = Kept::default();
-    while sorted.next_over(&mut kept).unwrap_or_else(|e| failed(e)) {
-        let mut edits = Vec::new();
-        if !is_unmapped(&kept.record) {
+    let retag = |next: &mut dyn FnMut(&mut Kept) -> std::io::Result<bool>, out: &mut dyn Put| {
+        let mut contigs = contigs.spots();
+        let mut kept = Kept::default();
+        while next(&mut kept)? {
+            let mut edits = Vec::new();
+            if is_unmapped(&kept.record) {
+                out.put_edited(&mut kept.as_read(), &edits)?;
+                continue;
+            }
             kept.read_sequence();
             let rec = &kept.record;
             let reference_bases = named[rec.reference_index as usize]
@@ -2834,7 +2997,7 @@ fn main() {
             // `calculateMdAndNmTags` stops where the reference does, but not where the read
             // does: a cigar consuming more bases than the read holds reads past its end.
             if let Some(failure) = md_out_of_bounds(rec, reference_bases) {
-                thrown(&failure);
+                return Err(Thrown(failure).into());
             }
             // The bisulfite NM is counted base by base against the reference.
             if settings.bisulfite
@@ -2847,15 +3010,16 @@ fn main() {
                 // exception names the record with it.
                 let mut rec = kept.whole();
                 picard_analysis::set_nm_md_and_uq_tags::set_md(&mut rec, reference_bases);
-                thrown(&format!(
+                let failure = format!(
                     "htsjdk.samtools.SAMException: Exception counting mismatches for read {}",
                     describe(&rec, &header)
-                ));
+                );
+                return Err(Thrown(failure).into());
             }
             // `fixUq` after it: `sumQualitiesOfMismatches` has no bound on either array.
             if !rec.base_qualities.is_empty() {
                 if let Some(failure) = uq_out_of_bounds(rec, reference_bases) {
-                    thrown(&failure);
+                    return Err(Thrown(failure).into());
                 }
             }
             let options = NmOptions {
@@ -2863,10 +3027,23 @@ fn main() {
                 set_only_uq: false,
             };
             edits = fixed_tags(rec, reference_bases, options);
+            out.put_edited(&mut kept.as_read(), &edits)?;
         }
-        writer.write_edited(&mut kept.as_read(), &edits);
+        Ok(())
+    };
+    let written = || -> Result<(), Box<dyn Error>> {
+        let sorted = sorted?;
+        let mut out = Output::create(&output, &header, false)?;
+        sorted.edit_into(&mut out, retag)?;
+        out.finish(false, false)
+    };
+    if let Err(e) = Thrown::uncaught(written()) {
+        let class = match e.is::<std::io::Error>() {
+            true => "htsjdk.samtools.util.RuntimeIOException",
+            false => "htsjdk.samtools.SAMException",
+        };
+        thrown(&format!("{class}: {e}"));
     }
-    writer.finish();
 }
 
 /// A `TreeSet<String>`'s contents: sorted, without duplicates.
