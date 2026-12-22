@@ -88,63 +88,40 @@ impl Transcript {
         self.length
     }
 
-    /// `utr(locus)`: outside the coding range on either side.
-    fn is_utr(&self, locus: i32) -> bool {
-        locus < self.coding_start || locus > self.coding_end
-    }
-
-    /// `inExon(locus)`.
-    ///
-    /// The early return on `exon.start > locus` assumes the exons are sorted ascending, which
-    /// the reader guarantees (and rejects a refFlat where they are not). It is not a mere
-    /// optimisation: it is the reason a locus before the first exon is intronic rather than
-    /// scanned against every exon.
-    fn in_exon(&self, locus: i32) -> bool {
-        for exon in &self.exons {
-            if exon.start > locus {
-                return false;
-            }
-            if locus >= exon.start && locus <= exon.end {
-                return true;
-            }
-        }
-        false
-    }
-
     /// `assignLocusFunctionForRange(start, locusFunctions)`.
     ///
     /// Writes the per-base `LocusFunction` for the window beginning at genome position `start`,
     /// taking the **max** by ordinal so a stronger classification from another transcript is not
-    /// overwritten. The `> CODING` guard skips positions already at the ceiling (only RIBOSOMAL
-    /// is higher, and that comes from the ribosomal interval list, not from a transcript).
+    /// overwritten. Picard asks each position whether it is in an exon and in the coding range;
+    /// here each range raises the positions it covers. The exons are in ascending order, which the
+    /// reader guarantees (and rejects a refFlat where they are not), and `inExon` relies on too.
     pub fn assign_locus_function_for_range(
         &self,
         start: i32,
         locus_functions: &mut [LocusFunction],
     ) {
         let window_end = start + locus_functions.len() as i32 - 1;
-        let from = start.max(self.transcription_start);
-        let to = self.transcription_end.min(window_end);
-        let mut i = from;
-        while i <= to {
-            let idx = (i - start) as usize;
-            if locus_functions[idx] > LocusFunction::Coding {
-                i += 1;
-                continue;
-            }
-            let lf = if self.in_exon(i) {
-                if self.is_utr(i) {
-                    LocusFunction::Utr
-                } else {
-                    LocusFunction::Coding
+        let mut raise = |from: i32, to: i32, function: LocusFunction| {
+            let from = from.max(self.transcription_start).max(start);
+            let to = to.min(self.transcription_end).min(window_end);
+            if from <= to {
+                for held in &mut locus_functions[(from - start) as usize..=(to - start) as usize] {
+                    *held = (*held).max(function);
                 }
-            } else {
-                LocusFunction::Intronic
-            };
-            if lf > locus_functions[idx] {
-                locus_functions[idx] = lf;
             }
-            i += 1;
+        };
+        raise(start, window_end, LocusFunction::Intronic);
+        for exon in &self.exons {
+            if exon.start > window_end {
+                break;
+            }
+            raise(exon.start, exon.end, LocusFunction::Utr);
+            let (from, to) = (self.coding_start, self.coding_end);
+            raise(
+                exon.start.max(from),
+                exon.end.min(to),
+                LocusFunction::Coding,
+            );
         }
     }
 
@@ -169,13 +146,22 @@ impl Transcript {
     /// coverage. Reproduced exactly; it is the kind of boundary a reimplementation silently
     /// "fixes".
     pub fn add_coverage_counts(&self, genome_start: i32, genome_end: i32, coverage: &mut [i32]) {
-        let mut i = genome_start;
-        while i < genome_end {
-            let tx_base = self.transcript_coordinate(i);
-            if tx_base > 0 {
-                coverage[(tx_base - 1) as usize] += 1;
+        // Where the exon starts in the transcript, and the first position not yet counted: one two
+        // exons share is the first one's.
+        let (mut offset, mut next) = (0, genome_start);
+        for exon in &self.exons {
+            if exon.start >= genome_end {
+                break;
             }
-            i += 1;
+            let (from, to) = (exon.start.max(next), genome_end.min(exon.end + 1));
+            if from < to {
+                let place = |position: i32| (position - exon.start + offset) as usize;
+                for count in &mut coverage[place(from)..place(to)] {
+                    *count += 1;
+                }
+                next = to;
+            }
+            offset += exon.end - exon.start + 1;
         }
     }
 }

@@ -30,8 +30,6 @@
 //! The four `MEDIAN_*` metrics, by contrast, come from `Histogram.getMedian`, which sorts, so they
 //! are order-independent regardless.
 
-use std::collections::HashMap;
-
 use htsjdk_bam::alignment_block::alignment_blocks;
 use htsjdk_bam::interval::Interval;
 use htsjdk_bam::overlap::OverlapDetector;
@@ -207,7 +205,9 @@ pub struct RnaSeqMetricsCollector<'a> {
     metrics: RnaSeqMetrics,
     /// Coverage arrays keyed by the identity of the `Transcript` they belong to, expressed as
     /// `(gene pointer, transcript index)` since the genes live in `gene_overlap` for the whole run.
-    coverage_by_transcript: HashMap<(usize, usize), Vec<i32>>,
+    coverage_by_transcript: foldhash::HashMap<(usize, usize), Vec<i32>>,
+    /// What each base of the block at hand is, reused.
+    locus_functions: Vec<LocusFunction>,
 }
 
 impl<'a> RnaSeqMetricsCollector<'a> {
@@ -236,7 +236,8 @@ impl<'a> RnaSeqMetricsCollector<'a> {
                 ribosomal_bases: ribosomal_initial_value,
                 ..Default::default()
             },
-            coverage_by_transcript: HashMap::new(),
+            coverage_by_transcript: Default::default(),
+            locus_functions: Vec::new(),
         }
     }
 
@@ -254,7 +255,7 @@ impl<'a> RnaSeqMetricsCollector<'a> {
         self
     }
 
-    fn reference_name(&self, index: i32) -> &str {
+    fn reference_name(&self, index: i32) -> &'a str {
         &self.seq_names[index as usize]
     }
 
@@ -293,7 +294,7 @@ impl<'a> RnaSeqMetricsCollector<'a> {
             return;
         }
 
-        let contig = self.reference_name(rec.reference_index).to_string();
+        let contig = self.reference_name(rec.reference_index);
         let read_start = rec.alignment_start;
         let read_end = rec.alignment_end();
 
@@ -314,7 +315,7 @@ impl<'a> RnaSeqMetricsCollector<'a> {
             let mut intersection_length = 0;
             for interval in self
                 .ribosomal_overlap
-                .get_overlaps(&contig, frag_start, frag_end)
+                .get_overlaps(contig, frag_start, frag_end)
             {
                 // getIntersectionLength on same-contig overlapping intervals.
                 let this_len = interval.end.min(frag_end) - interval.start.max(frag_start) + 1;
@@ -331,22 +332,27 @@ impl<'a> RnaSeqMetricsCollector<'a> {
             }
         }
 
-        let overlapping_genes: Vec<&Gene> = self
-            .gene_overlap
-            .get_overlaps(&contig, read_start, read_end);
+        let overlapping_genes: Vec<&Gene> =
+            self.gene_overlap.get_overlaps(contig, read_start, read_end);
         let blocks = alignment_blocks(&rec.cigar, rec.alignment_start);
         let mut overlaps_exon = false;
 
         for block in &blocks {
             let len = block.length as usize;
-            let mut locus_functions = vec![LocusFunction::Intergenic; len];
+            self.metrics.pf_aligned_bases += len as i64;
+            if overlapping_genes.is_empty() {
+                self.metrics.intergenic_bases += len as i64;
+                continue;
+            }
+            self.locus_functions.clear();
+            self.locus_functions.resize(len, LocusFunction::Intergenic);
 
             for gene in &overlapping_genes {
                 let gene_ptr = *gene as *const Gene as usize;
                 for (tx_idx, transcript) in gene.transcripts.iter().enumerate() {
                     transcript.assign_locus_function_for_range(
                         block.reference_start,
-                        &mut locus_functions,
+                        &mut self.locus_functions,
                     );
                     // collectCoverageStatistics is always true for CollectRnaSeqMetrics.
                     let coverage = self
@@ -361,27 +367,16 @@ impl<'a> RnaSeqMetricsCollector<'a> {
                 }
             }
 
-            for lf in &locus_functions {
-                self.metrics.pf_aligned_bases += 1;
-                match lf {
-                    LocusFunction::Intergenic => self.metrics.intergenic_bases += 1,
-                    LocusFunction::Intronic => self.metrics.intronic_bases += 1,
-                    LocusFunction::Utr => {
-                        self.metrics.utr_bases += 1;
-                        overlaps_exon = true;
-                    }
-                    LocusFunction::Coding => {
-                        self.metrics.coding_bases += 1;
-                        overlaps_exon = true;
-                    }
-                    LocusFunction::Ribosomal => {
-                        // Unreachable via transcripts (they assign at most CODING); kept for parity.
-                        if let Some(rb) = self.metrics.ribosomal_bases.as_mut() {
-                            *rb += 1;
-                        }
-                    }
-                }
-            }
+            let count = |function| {
+                let functions = self.locus_functions.iter();
+                functions.filter(|held| **held == function).count() as i64
+            };
+            let (utr, coding) = (count(LocusFunction::Utr), count(LocusFunction::Coding));
+            self.metrics.intergenic_bases += count(LocusFunction::Intergenic);
+            self.metrics.intronic_bases += count(LocusFunction::Intronic);
+            self.metrics.utr_bases += utr;
+            self.metrics.coding_bases += coding;
+            overlaps_exon |= utr + coding > 0;
         }
 
         // Strandedness is charged per read, and only when the read hits exactly one gene's exon.
