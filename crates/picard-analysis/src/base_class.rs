@@ -51,9 +51,42 @@ pub fn all_match(bases: &[u8], under: &[u8]) -> bool {
     })
 }
 
+/// Whether each is an `A`, a `C`, a `G`, a `T` or an `N`, in either case: two of those are equal
+/// where they are the same letter.
+pub fn all_letters(bases: &[u8]) -> bool {
+    !any(bases, |base| {
+        let is = |letter: u8| u8::from(base & !0x20 == letter);
+        is(b'A') | is(b'C') | is(b'G') | is(b'T') | is(b'N') == 0
+    })
+}
+
+/// How many bases do not equal the reference under them, a `but.1` over a `but.0` not counted:
+/// the two of a bisulfite read, or the same twice.
+pub fn mismatches(bases: &[u8], under: &[u8], (from, to): (u8, u8)) -> i64 {
+    if all_match(bases, under) {
+        return 0;
+    }
+    if all_letters(bases) && all_letters(under) {
+        let mut count = 0;
+        // As many as a byte counts.
+        for (bases, under) in bases.chunks(255).zip(under.chunks(255)) {
+            let differ = |(&base, &under): (&u8, &u8)| {
+                let (base, under) = (base & !0x20, under & !0x20);
+                u8::from(base != under) & u8::from((under != from) | (base != to))
+            };
+            count += i64::from(bases.iter().zip(under).map(differ).sum::<u8>());
+        }
+        return count;
+    }
+    let classes = BaseClasses::get();
+    let differ = |(&base, &under): &(&u8, &u8)| {
+        !(classes.equal(base, under) || classes.equal(under, from) && classes.equal(base, to))
+    };
+    bases.iter().zip(under).filter(differ).count() as i64
+}
+
 /// `SequenceUtil.countMismatches` where nothing is bisulfite.
 pub fn count_mismatches(read: &[u8], blocks: &[AlignmentBlock], reference: Stretch) -> i64 {
-    let classes = BaseClasses::get();
     let of = |block: &AlignmentBlock| {
         let length = block.length as usize;
         let (at, on) = (
@@ -61,11 +94,7 @@ pub fn count_mismatches(read: &[u8], blocks: &[AlignmentBlock], reference: Stret
             block.reference_start as usize - 1,
         );
         let (bases, under) = (&read[at..at + length], reference.slice(on..on + length));
-        if all_match(bases, under) {
-            return 0;
-        }
-        let differ = |(&base, &under): &(&u8, &u8)| !classes.equal(base, under);
-        bases.iter().zip(under).filter(differ).count() as i64
+        mismatches(bases, under, (b'A', b'A'))
     };
     blocks.iter().map(of).sum()
 }
@@ -143,6 +172,24 @@ mod tests {
         assert!(super::all_match(b"ACGTacgt", b"acgtACGT"));
         assert!(!super::all_match(b"ACNT", b"ACNT"));
         assert!(!super::all_match(b"ACAT", b"ACGT"));
+    }
+
+    #[test]
+    fn mismatches_are_the_pairs_that_differ() {
+        for but in [(b'A', b'A'), (b'C', b'T'), (b'G', b'A')] {
+            for a in 0..=255u8 {
+                for b in 0..=255u8 {
+                    let equal = super::bases_equal;
+                    let same = equal(a, b) || equal(b, but.0) && equal(a, but.1);
+                    // Alone, and with a pair that takes the loop over any byte.
+                    let found = super::mismatches(&[a], &[b], but);
+                    assert_eq!(found, i64::from(!same), "{a} {b}");
+                    assert_eq!(super::mismatches(&[a, b'R'], &[b, b'Y'], but), found + 1);
+                }
+            }
+        }
+        let (read, under) = ([b'a'; 1000], [b'C'; 1000]);
+        assert_eq!(super::mismatches(&read, &under, (b'C', b'T')), 1000);
     }
 
     #[test]

@@ -26,7 +26,7 @@ use htsjdk_bam::header::ReadGroup;
 use htsjdk_bam::sequence::complement;
 use htsjdk_metrics::file::{MetricBean, MetricsFile, Value};
 use htsjdk_metrics::format::format_double;
-use picard_analysis::base_class::{all_match, BaseClasses};
+use picard_analysis::base_class::{self, all_letters, mismatches, BaseClasses};
 use picard_analysis::fasta_records::{Reference, Stretch};
 use picard_analysis::java_hash_map::JavaHashMap;
 use picard_analysis::metrics_cli::{
@@ -276,22 +276,87 @@ fn count_mismatches(
     reference: Stretch,
     negative: bool,
 ) -> i64 {
-    let classes = BaseClasses::get();
-    let (from, to) = if negative { (b'G', b'A') } else { (b'C', b'T') };
+    let bisulfite = if negative { (b'G', b'A') } else { (b'C', b'T') };
     let of = |block: &AlignmentBlock| {
         let length = block.length as usize;
         let read = &read[block.read_start as usize - 1..][..length];
         let start = block.reference_start as usize - 1;
-        let under = reference.slice(start..start + length);
-        if all_match(read, under) {
-            return 0;
-        }
-        let differ = |(&read, &under): &(&u8, &u8)| {
-            !(classes.equal(read, under) || classes.equal(under, from) && classes.equal(read, to))
-        };
-        read.iter().zip(under).filter(differ).count() as i64
+        mismatches(read, reference.slice(start..start + length), bisulfite)
     };
     blocks.iter().map(of).sum()
+}
+
+impl Unit {
+    fn add_site(&mut self, contig: usize, position: i32, converted: bool) {
+        if self.sites.len() <= contig {
+            self.sites.resize(contig + 1, Sites::default());
+        }
+        self.sites[contig].add(position, converted);
+    }
+}
+
+/// A CpG that counts, one that was converted, any other cytosine that counts, one converted.
+const CPG: u8 = 1;
+const CPG_CONVERTED: u8 = 2;
+const CYTOSINE: u8 = 4;
+const CONVERTED: u8 = 8;
+
+/// What each two bases of a block are, by the first of them on the reference, many at a time.
+/// `qualities` are the block's, `whole` as many from the read's first; the bases are
+/// [`all_letters`].
+fn call_each(
+    calls: &mut Vec<u8>,
+    bases: &[u8],
+    read: &[u8],
+    qualities: &[u8],
+    whole: &[u8],
+    negative: bool,
+    t: &Thresholds,
+) {
+    calls.clear();
+    let Some(count) = bases.len().checked_sub(1) else {
+        return;
+    };
+    calls.resize(count, 0);
+    // The letters on this strand of what was sequenced as a C, a T and a G, and where the first
+    // and the second of a pair begin.
+    let ([c, thymine, g], first, second) = if negative {
+        (*b"GAC", 1, 0)
+    } else {
+        (*b"CTG", 0, 1)
+    };
+    let (under, next_under) = (&bases[first..][..count], &bases[second..][..count]);
+    let (base, next_base) = (&read[first..][..count], &read[second..][..count]);
+    let (quality, next) = (&qualities[first..][..count], &qualities[second..][..count]);
+    // The other cytosines' are read by the place on the strand sequenced.
+    let mut turned = Vec::new();
+    let whole = if negative {
+        turned.extend(whole.iter().rev());
+        &turned
+    } else {
+        whole
+    };
+    let (own, own_next) = (&whole[first..][..count], &whole[second..][..count]);
+    // More than any quality where the threshold is.
+    let least = |threshold: i64| threshold.min(128) as u8;
+    let (c_quality, next_quality) = (least(t.c_quality), least(t.next_quality));
+    let above = |quality: u8, next: u8| {
+        u8::from(quality < 128)
+            & u8::from(next < 128)
+            & u8::from(quality >= c_quality)
+            & u8::from(next >= next_quality)
+    };
+    for (i, call) in calls.iter_mut().enumerate() {
+        let is = |base: u8, letter: u8| u8::from(base & !0x20 == letter);
+        let converted = is(base[i], thymine);
+        let cytosine = is(under[i], c) & (converted | is(base[i], c));
+        let same = u8::from(next_under[i] & !0x20 == next_base[i] & !0x20);
+        let before_g = is(next_under[i], g);
+        let cpg = cytosine & before_g & same & above(quality[i], next[i]);
+        let next_same = same | is(next_under[i], c) & is(next_base[i], thymine);
+        let other = cytosine & (1 - before_g) & next_same & above(own[i], own_next[i]);
+        *call = (cpg | (cpg & converted) << 1) | (other << 2 | (other & converted) << 3);
+    }
 }
 
 /// `PerUnitRrbsMetricsCollector.acceptRecord`.
@@ -317,6 +382,7 @@ fn accept(
     }
     let classes = BaseClasses::get();
     let equal = |lhs, rhs| classes.equal(lhs, rhs);
+    let mut calls = Vec::new();
     // A base on the strand the read was sequenced from.
     let sequenced = |base: u8| if negative { complement(base) } else { base };
     let cytosine = sequenced(b'C');
@@ -328,6 +394,26 @@ fn accept(
         let bases = reference.slice(ref_start..ref_start + length);
         let read = &record.read_bases[read_start..read_start + length];
         let qualities = &record.base_qualities[read_start..read_start + length];
+        if all_letters(bases) && all_letters(read) {
+            let whole = &record.base_qualities[..length];
+            call_each(&mut calls, bases, read, qualities, whole, negative, t);
+            let sum = |bit: u8| base_class::count(&calls, |call| call & bit != 0);
+            unit.cyto_total += sum(CYTOSINE);
+            unit.cyto_converted += sum(CONVERTED);
+            for (eight, eight_calls) in calls.chunks(8).enumerate() {
+                if !base_class::any(eight_calls, |call| call & CPG != 0) {
+                    continue;
+                }
+                for (at, call) in eight_calls.iter().enumerate() {
+                    if call & CPG != 0 {
+                        record_cpgs += 1;
+                        let position = ref_start + 8 * eight + at;
+                        unit.add_site(contig, position as i32, call & CPG_CONVERTED != 0);
+                    }
+                }
+            }
+            continue;
+        }
         // Every site begins at a C, one with a base after it: before it, on the other strand.
         let places = usize::from(negative)..length - usize::from(!negative);
         for at in places {
@@ -343,11 +429,8 @@ fn accept(
             if equal(under, b'G') {
                 if equal(under, base) && above_threshold(qualities[at], qualities[next], t) {
                     record_cpgs += 1;
-                    if unit.sites.len() <= contig {
-                        unit.sites.resize(contig + 1, Sites::default());
-                    }
                     let position = ref_start + at.min(next);
-                    unit.sites[contig].add(position as i32, converted);
+                    unit.add_site(contig, position as i32, converted);
                 }
                 continue;
             }
