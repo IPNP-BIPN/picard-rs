@@ -284,7 +284,12 @@ def set_up(row, picard, inputs, base):
 
 
 def kept(row, options):
-    return Path(options.keep) / row["id"].replace("/", "_") if options.keep else None
+    """Where `--keep` holds a run: by its id and what it ran, which another `picard.json` or set-up may change."""
+    if not options.keep:
+        return None
+    ran = {k: v for k, v in row.items() if k not in ("source", "captured", *EXPECTATIONS)}
+    digest = hashlib.sha256(json.dumps(ran, sort_keys=True).encode()).hexdigest()[:8]
+    return Path(options.keep) / f"{row['id'].replace('/', '_')}-{digest}"
 
 
 def reference(row, picard, out_dir, options, math=None):
@@ -633,6 +638,7 @@ def self_check():
     second = amended(first, entry, re.fullmatch(r"T#t\[(\d)\]\.0", first["id"]), {first["id"]: first})
     assert second["args"] == ["I=/d", "O=/c", "L=1", "L=2"] and second["delete"] == ["/c"] and second["copy"] == []
     assert second["after"] is first and second["expected_exit"] == 1 and "expects_exception" not in second
+    assert kept(first, argparse.Namespace(keep="/k")) != kept(second, argparse.Namespace(keep="/k"))
     assert fasta_index(b">a x\nACGT\nAC\n>b\nA\n") == "a\t6\t5\t4\t5\nb\t1\t16\t1\t2\n"
     # One record of 40 bytes at 10, in blocks of 100 inflated bytes that two libraries deflated to 30 and to 28.
     index = [b"BAI\1", (1).to_bytes(4, "little"), (1).to_bytes(4, "little"), (4681).to_bytes(4, "little"), (1).to_bytes(4, "little")]

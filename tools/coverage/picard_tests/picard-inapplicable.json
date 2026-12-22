@@ -78,7 +78,9 @@
   "PosParserTest#multiTileDataTest": "A Java-API test of PosParser: it builds the class under test in Java and runs no tool, so there is no command line to replay.",
   "RevertSamTest#testCloud": "In TestNG group 'cloud', which Picard 3.5.0's default test task excludes (build.gradle: excludes.addAll(\"cloud\", \"bucket\")) and only .github/workflows/cloud_tests.yml runs, with Google Cloud credentials: its inputs are gs:// objects the replay cannot read offline.",
   "SimpleMarkDuplicatesWithMateCigarTest#testOpticalDuplicateClusterSamePositionNoOpticalDuplicates": "Overridden with @Test(enabled = false) in SimpleMarkDuplicatesWithMateCigarTest (Picard 3.5.0): Picard's own build never runs it.",
-  "UmiAwareMarkDuplicatesWithMateCigarTest#testOpticalDuplicateClusterSamePositionNoOpticalDuplicates": "Overridden with @Test(enabled = false) in SimpleMarkDuplicatesWithMateCigarTest, which UmiAwareMarkDuplicatesWithMateCigarTest extends (Picard 3.5.0): Picard's own build never runs it."
+  "UmiAwareMarkDuplicatesWithMateCigarTest#testOpticalDuplicateClusterSamePositionNoOpticalDuplicates": "Overridden with @Test(enabled = false) in SimpleMarkDuplicatesWithMateCigarTest, which UmiAwareMarkDuplicatesWithMateCigarTest extends (Picard 3.5.0): Picard's own build never runs it.",
+  "MarkDuplicatesTestQueryNameSorted#testOpticalDuplicateDetection[0]": "Java API: builds an OpticalDuplicateFinder through MarkDuplicates.setupOpticalDuplicateFinder and asserts on it; MarkDuplicates is never run.",
+  "MarkDuplicatesTestQueryNameSorted#testOpticalDuplicateDetection[1]": "Java API: builds an OpticalDuplicateFinder through MarkDuplicates.setupOpticalDuplicateFinder and asserts on it; MarkDuplicates is never run."
  },
  "excluded": {}
 }

@@ -15,14 +15,18 @@
   "$NAME": "in any of these, the value of NAME in the command line"
  },
  "rows": [
-  {"id": ".*#(test(Chart|Histogram)FailureGATKLite|testFailureGatkLiteDocker|testInsertSizeFailureGatkLiteDocker\\.1)",
+  {"id": ".*#(test(Chart|Histogram)FailureGATKLite|testFailureGatkLiteDocker|testInsertSizeFailureGatkLiteDocker)",
    "why": "The test sets the property that RExecutor.java:127-132 reads, there or in the environment (MeanQualityByCycleTest.java, testFailureGatkLiteDocker).",
    "env": {"IN_GATKLITE_DOCKER": "true"}},
 
-  {"id": "CollectMultipleMetricsTest#.*\\.[01]",
-   "why": "CollectMultipleMetricsTest.java:623-698 builds the unsorted BAM before the class.",
-   "before": [{"make": ["CollectMultipleMetricsTest", "/work/out/checkout/testdata/picard/sam/CollectGcBiasMetrics/CollectGcBias2.bam",
-                        "/work/fixtures/testdata/picard/reference/chrM.reference.dict"]}]},
+  {"id": "CollectMultipleMetricsTest#setupBuilder",
+   "why": "CollectMultipleMetricsTest.java:623-698 builds the unsorted BAM in the checkout, read-only here, and the capture does not hold it.",
+   "args": ["INPUT=/work/out/CollectGcBias2.bam", "OUTPUT=/work/out/CollectGcBias1.bam", "SORT_ORDER=coordinate"],
+   "before": [{"make": ["CollectMultipleMetricsTest", "$INPUT", "/work/fixtures/testdata/picard/reference/chrM.reference.dict"]}]},
+  {"id": "CollectMultipleMetricsTest#testGcBiasMetrics",
+   "why": "The BAM that setupBuilder sorts before the class.",
+   "before": [{"make": ["CollectMultipleMetricsTest", "/work/out/CollectGcBias2.bam", "/work/fixtures/testdata/picard/reference/chrM.reference.dict"]},
+              {"tool": "SortSam", "args": ["INPUT=/work/out/CollectGcBias2.bam", "OUTPUT=$INPUT", "SORT_ORDER=coordinate"]}]},
 
   {"id": "CollectWgsMetricsWithNonZeroCoverageTest#testNoCoverage",
    "why": "The BAM the test builds is in the checkout, read-only here, and the capture does not hold it.",
@@ -66,7 +70,7 @@
    "copy": [["/work/fixtures/testdata/picard/sam/special.fasta", "/work/out/special.fasta"]]},
 
   {"id": "AccumulateVariantCallingMetricsTest#testMerge\\[0\\]",
-   "why": "AccumulateVariantCallingMetricsTest.java:57 and 72: the inputs are set on a field.",
+   "why": "AccumulateVariantCallingMetricsTest.java:57 and 72: the prefix of files of the checkout.",
    "set": {"INPUT": ["/work/fixtures/testdata/picard/vcf/mergeTest.shard1", "/work/fixtures/testdata/picard/vcf/mergeTest.shard2"]}},
   {"id": "AccumulateVariantCallingMetricsTest#testMerge\\[1\\]",
    "why": "AccumulateVariantCallingMetricsTest.java:58 and 72.",
@@ -93,12 +97,6 @@
   {"id": "CreateVerifyIDIntensityContaminationMetricsFileTest#testFailCreateVerifyIDIntensityContaminationMetricsFile",
    "why": "CreateVerifyIDIntensityContaminationMetricsFileTest.java:67: the output is set on a field.",
    "set": {"OUTPUT": "/work/out/testFailCreateVerifyIDIntensityContaminationMetricsFile1"}},
-  {"id": "GenotypeConcordanceGA4GHSchemeWithMissingTest#testMissingHomRefSchemeWithIntervals",
-   "why": "GenotypeConcordanceGA4GHSchemeWithMissingTest.java:46: the intervals are set on a field.",
-   "set": {"INTERVALS": "/work/fixtures/testdata/picard/vcf/IntervalList1PerChrom.interval_list"}},
-  {"id": "GenotypeConcordanceGA4GHSchemeTest#testGA4GHScheme(DiffSamples)?WithIntervals",
-   "why": "GenotypeConcordanceGA4GHSchemeTest.java:45: the intervals are set on a field.",
-   "set": {"INTERVALS": "/work/fixtures/testdata/picard/vcf/IntervalListChr1Small.interval_list"}},
 
   {"id": "CollectIndependentReplicatesMetricTest#simpleTest\\[0\\]",
    "why": "CollectIndependentReplicatesMetricTest.java:77; prepareBams makes each BAM with MergeSamFiles before the tests.",
@@ -262,7 +260,7 @@
   {"id": "PositionBasedDownsampleSamTest#TestInvalidTwice\\[1\\]\\.1",
    "why": "PositionBasedDownsampleSamTest.java:197-203: the exception is caught.",
    "expects_exception": true},
-  {"id": "(BuildBamIndexTest#testBuildBamIndexFail\\.0|CollectSamErrorMetricsTest#testTooManyDirectives\\.[0-5])",
+  {"id": "BuildBamIndexTest#testBuildBamIndexFail\\.0",
    "why": "The exception the test expects is its last run's.",
    "expected_exit": 0}
  ]
