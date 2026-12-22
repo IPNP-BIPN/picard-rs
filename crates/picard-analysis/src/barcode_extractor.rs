@@ -498,7 +498,7 @@ pub fn parse_input_file(
 
 /// `HashSet<>(n)` iteration order for keys with these hashes, in insertion order.
 pub fn hash_set_order<T>(items: Vec<(i32, T)>, initial: usize) -> Vec<T> {
-    crate::java_hash_map::order_of_puts(items, initial.max(1).next_power_of_two())
+    crate::java_hash_table::order_of_puts(items, initial.max(1).next_power_of_two())
 }
 
 /// `ExtractBarcodesProgram.finalizeMetrics`.

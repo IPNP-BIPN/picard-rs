@@ -33,7 +33,7 @@ pub const MAX_PROB_BELOW_ONE: f64 = 0.9999999999999999;
 /// The order a default `java.util.HashMap` iterates entries put in this order under these hashes.
 /// Keys are assumed distinct.
 pub fn java_hash_order<T>(items: Vec<(i32, T)>) -> Vec<T> {
-    crate::java_hash_map::order_of_puts(items, 16)
+    crate::java_hash_table::order_of_puts(items, 16)
 }
 
 /// `Objects.hashCode` of an optional string.

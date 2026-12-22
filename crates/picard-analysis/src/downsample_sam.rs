@@ -24,7 +24,8 @@ use htsjdk_bam::sam_file::{read_sam_with, write_sam};
 use htsjdk_bam::text_parse::{ParseError, ValidationStringency};
 use rayon::prelude::*;
 
-use crate::java_hash_map::{order_of_puts, string_hash_code};
+use crate::java_hash_map::string_hash_code;
+use crate::java_hash_table::order_of_puts;
 
 /// `RANDOM_SEED`'s default.
 pub const DEFAULT_SEED: i32 = 1;

@@ -19,7 +19,8 @@ use crate::fingerprint::{
     java_hash_order, load_vcf_fingerprints, BlockTerms, Fingerprint, HaplotypeMap, IdDetails,
     MatchResults, Probs, SamOptions, SharedRandom,
 };
-use crate::java_hash_map::{order_of_computes, string_hash_code};
+use crate::java_hash_map::string_hash_code;
+use crate::java_hash_table::order_of_computes;
 use rayon::prelude::*;
 
 /// `CrosscheckMetric.DataType`.
