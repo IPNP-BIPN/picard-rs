@@ -31,6 +31,7 @@ import json
 import os
 import shlex
 import shutil
+import subprocess
 import sys
 from pathlib import Path
 
@@ -128,6 +129,23 @@ def set_up(invocation, picard, inputs, base):
             earlier + "true"], side="reference", container=container)
 
 
+def kept(invocation, options):
+    return Path(options.keep) / invocation["id"].replace("/", "_") if options.keep else None
+
+
+def reference(invocation, picard, out_dir, entry, options):
+    """The reference's run or, with `--keep`, the one an earlier replay of this row kept there."""
+    store = kept(invocation, options)
+    if store and (store / "run.json").exists():
+        shutil.copytree(store / "reference", out_dir, symlinks=True, dirs_exist_ok=True)
+        return subprocess.CompletedProcess([], **json.loads((store / "run.json").read_text())), lambda text: text
+    result, back = tr.oracle(invocation, picard, out_dir, entry)
+    if store:
+        shutil.copytree(out_dir, store / "reference", symlinks=True)
+        (store / "run.json").write_text(json.dumps({k: getattr(result, k) for k in ("returncode", "stdout", "stderr")}))
+    return result, back
+
+
 def port(invocation, picard, out_dir, entry, options):
     """The port in a container at the reference's mounts, with the reference's working directory:
     every path it prints or writes, a BAM's `@PG CL` inside BGZF blocks included, is the one the
@@ -152,14 +170,18 @@ def replay(invocation, options, entry):
         invocation = writable(invocation, picard, base)
         shutil.copytree(base, theirs, symlinks=True)
         shutil.copytree(base, ours, symlinks=True)
-        code, reference = tr.side_answer(lambda: tr.oracle(invocation, picard, theirs, entry), invocation, theirs, entry)
+        code, reference_answer = tr.side_answer(
+            lambda: reference(invocation, picard, theirs, entry, options), invocation, theirs, entry)
         port_code, answer = tr.side_answer(lambda: port(invocation, picard, ours, entry, options), invocation, ours, entry)
+        if options.keep:
+            shutil.rmtree(kept(invocation, options) / "port", ignore_errors=True)
+            shutil.copytree(ours, kept(invocation, options) / "port", symlinks=True)
     result = {"id": invocation["id"], "tool": invocation["tool"], "reference_exit": code, "port_exit": port_code,
-              "matched": answer == reference, "reproduced": reproduced(invocation, code),
-              "reference": reference[:4000], "port": answer[:4000]}
-    if answer != reference:
+              "matched": answer == reference_answer, "reproduced": reproduced(invocation, code),
+              "reference": reference_answer[:4000], "port": answer[:4000]}
+    if answer != reference_answer:
         # `canonical` escapes a metrics file's newlines: part the answers on both.
-        result["first_difference"] = tr.first_difference(reference.replace("\\n", "\n"), answer.replace("\\n", "\n"))
+        result["first_difference"] = tr.first_difference(reference_answer.replace("\\n", "\n"), answer.replace("\\n", "\n"))
     return result
 
 
@@ -313,6 +335,7 @@ def main(argv):
     two.add_argument("--jobs", type=int, default=2)
     two.add_argument("--tool", action="append")
     two.add_argument("--id", action="append")
+    two.add_argument("--keep", help="a directory that keeps each row's outputs, and whose reference runs are not run again")
     two.add_argument("--out", default="picard-tests-shard.json")
     three = commands.add_parser("merge")
     three.add_argument("shards", nargs="+")
