@@ -15,7 +15,8 @@
 //! * each unit's CpG sites in `CpgLocation` order: contig name as a string, then the 0-based
 //!   position.
 //!
-//! The chart is R's and is not drawn; the reference ignores R's exit status.
+//! The chart is drawn by R unless `DO_NOT_CREATE_PLOTS`, and skipped with a warning where there is
+//! no R (`r_charts`); the reference ignores R's exit status.
 
 use std::collections::BTreeMap;
 
@@ -353,10 +354,9 @@ fn main() {
     if t.min_read_length <= 0 {
         messages.push("MINIMUM_READ_LENGTH must be > 0".to_string());
     }
-    // DO_NOT_CREATE_PLOTS, new in Picard 3.5.0. No chart is written here either way.
-    if !args.bool("DO_NOT_CREATE_PLOTS", false)
-        && picard_analysis::metrics_cli::running_in_gatk_lite_docker()
-    {
+    // DO_NOT_CREATE_PLOTS, new in Picard 3.5.0.
+    let plots = !args.bool("DO_NOT_CREATE_PLOTS", false);
+    if plots && picard_analysis::metrics_cli::running_in_gatk_lite_docker() {
         messages.push(picard_analysis::metrics_cli::NO_R_IN_GATK_LITE.to_string());
     }
     if !messages.is_empty() {
@@ -506,5 +506,21 @@ fn main() {
         if let Err(e) = std::fs::write(path, file.write()) {
             fail(&format!("{e}"));
         }
+    }
+    if plots {
+        use picard_analysis::r_charts as r;
+        // Picard ignores the script's return code.
+        let _ = r::run(
+            TOOL,
+            r::Script::RrbsQc,
+            &[
+                r::absolute(&details_out),
+                r::absolute(&summary_out),
+                r::chart_path(&format!(
+                    "{prefix}{}",
+                    picard_analysis::collect_rrbs_metrics::PDF_FILE_EXTENSION
+                )),
+            ],
+        );
     }
 }

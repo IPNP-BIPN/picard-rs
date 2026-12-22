@@ -9,7 +9,7 @@
 //! comparator: `SAMRecordCoordinateComparator` for `coordinate`, `SAMRecordQueryNameComparator` for
 //! `queryname`. Both comparators treat records that agree on every field as equal, so the sort must
 //! be **stable** to be byte-identical (decision 0021); Rust's `sort_by` is. Where the queryname
-//! comparator is not an order at all, [`sort_records`] sorts as Java does.
+//! comparator is not an order at all, [`sort_records`] refuses (decision 0016).
 //!
 //! This ports the `coordinate` and `queryname` orders, and the precondition the `duplicate` order
 //! is refused on. A duplicate sort compares records by, among other things, their MATE's unclipped
@@ -289,20 +289,62 @@ fn carry<R>(
 
 type Compare = fn(&BamRecord, &BamRecord) -> Ordering;
 
+/// Whether a record with these flags can make `SAMRecordQueryNameComparator` intransitive: paired,
+/// and flagged both first and second of pair or neither.
+pub fn orders_loosely(flags: u16) -> bool {
+    const PAIRED: u16 = 0x1;
+    const FIRST: u16 = 0x40;
+    const SECOND: u16 = 0x80;
+    flags & PAIRED != 0 && (flags & FIRST != 0) == (flags & SECOND != 0)
+}
+
+/// The refusal for records the comparator cannot order. Picard sorts them, in an order that is its
+/// sort algorithm's and not a specification's, or throws; that order is not ported (decision 0016).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UnorderableRecords;
+
+impl std::fmt::Display for UnorderableRecords {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(
+            "picard-rs does not sort paired records flagged both or neither first and second of \
+             pair under the queryname comparator, which cannot order them; Picard's order for them \
+             depends on its sort algorithm and is not ported (decision 0016)",
+        )
+    }
+}
+
+impl std::error::Error for UnorderableRecords {}
+
+impl From<UnorderableRecords> for std::io::Error {
+    fn from(refused: UnorderableRecords) -> Self {
+        std::io::Error::other(refused)
+    }
+}
+
 /// `Arrays.parallelSort`, which is all a `SortingCollection` does to the records in RAM: any stable
-/// sort while the comparator orders them, Java's own once a record's flags mean it may not.
-pub fn sort_records(
-    records: &mut Vec<BamRecord>,
-    compare: Compare,
-) -> Result<(), crate::java_sort::ContractViolated> {
-    if records
-        .iter()
-        .any(|record| crate::java_sort::orders_loosely(record.flags))
-    {
-        return crate::java_sort::sort(records, compare);
+/// sort while the comparator orders the records, and a refusal once it cannot.
+pub fn sort_records(records: &mut [BamRecord], compare: Compare) -> Result<(), UnorderableRecords> {
+    if let Some(loose) = records.iter().find(|record| orders_loosely(record.flags)) {
+        if !orders_consistently(loose, compare) {
+            return Err(UnorderableRecords);
+        }
     }
     records.sort_by(compare);
     Ok(())
+}
+
+/// Whether `compare` orders `record` consistently against itself and against copies of it flagged
+/// only first and only second of pair. The coordinate comparator does. The queryname comparator puts
+/// a record flagged both before itself, and finds one flagged neither equal to both copies while
+/// the copies differ.
+fn orders_consistently(record: &BamRecord, compare: Compare) -> bool {
+    let (mut first, mut second) = (record.clone(), record.clone());
+    first.flags = (record.flags & !0xc0) | 0x40;
+    second.flags = (record.flags & !0xc0) | 0x80;
+    let reflexive = compare(record, record) == Ordering::Equal;
+    let equal_through_record =
+        compare(&first, record) == Ordering::Equal && compare(record, &second) == Ordering::Equal;
+    reflexive && !(equal_through_record && compare(&first, &second) != Ordering::Equal)
 }
 
 /// htsjdk's `SortingCollection` of records, spilling to disk as `BAMRecordCodec` encodes them.

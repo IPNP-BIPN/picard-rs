@@ -556,14 +556,16 @@ impl Distributors {
             .collect()
     }
 
-    /// Writes the metrics file under `headers`, none when no unit produced a row, and returns
-    /// what the tool prints before failing after the write: the chart's own failures.
+    /// Writes the metrics file under `headers`, none when no unit produced a row, draws the chart
+    /// when `chart` names it and the input, and returns what the tool prints before failing after
+    /// the write: the chart's own failures.
     pub fn write(
         self,
         output: &str,
         headers: &[String],
         histogram_width: Option<i32>,
         min_histogram_width: Option<i32>,
+        chart: Option<(&str, &str)>,
     ) -> std::io::Result<Option<String>> {
         let results = self.finish();
         if results.is_empty() {
@@ -578,6 +580,9 @@ impl Distributors {
             file.histograms.push(histogram);
         }
         std::fs::write(output, file.write())?;
+        let Some((chart, input)) = chart else {
+            return Ok(None);
+        };
         // With no `HISTOGRAM_WIDTH` but a `MIN_HISTOGRAM_WIDTH`, the chart's width is the largest
         // bin over every histogram, and `Histogram.getMax` on one with no bins left throws.
         if histogram_width.is_none()
@@ -590,7 +595,8 @@ impl Distributors {
         }
         // The chart reads the histogram section back, and a width that trimmed every histogram to
         // nothing leaves the file without one: R stops, and the tool fails after writing its
-        // metrics.
+        // metrics. Picard's script's failure is given here without running R, so it does not
+        // depend on R being installed.
         if file.histograms.iter().all(|histogram| histogram.is_empty()) {
             return Ok(Some(
                 "ERROR\tProcessExecutor\tError in read.table(metricsFile, header = TRUE, sep = \"\\t\", skip = secondBlankLine,  : \n\
@@ -600,7 +606,29 @@ impl Distributors {
                     .to_string(),
             ));
         }
-        Ok(None)
+        let mut args = vec![
+            crate::r_charts::absolute(output),
+            crate::r_charts::chart_path(chart),
+            crate::r_charts::input_name(input),
+        ];
+        if let Some(width) = histogram_width {
+            args.push(width.to_string());
+        } else if let Some(min) = min_histogram_width {
+            // `Histogram.getMax`: the largest bin, over every histogram.
+            let largest = file
+                .histograms
+                .iter()
+                .filter_map(|histogram| histogram.bins.last()?.0.parse::<f64>().ok())
+                .fold(f64::NEG_INFINITY, f64::max);
+            args.push((largest as i32).max(min).to_string());
+        }
+        Ok(crate::r_charts::run(
+            "CollectInsertSizeMetrics",
+            crate::r_charts::Script::InsertSizeHistogram,
+            &args,
+        )
+        .err()
+        .map(|thrown| format!("Exception in thread \"main\" {thrown}\n")))
     }
 }
 

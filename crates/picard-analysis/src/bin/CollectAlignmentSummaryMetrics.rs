@@ -40,10 +40,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let input = arg(&args, "INPUT=").ok_or("INPUT= is required")?;
     let output = arg(&args, "OUTPUT=").ok_or("OUTPUT= is required")?;
     let reference = arg(&args, "REFERENCE_SEQUENCE=");
+    let chart = arg(&args, "HISTOGRAM_FILE=").or_else(|| arg(&args, "H="));
     // Picard 3.5.0 refuses a chart where there is no R.
     picard_analysis::metrics_cli::refuse_chart_without_r(
         "CollectAlignmentSummaryMetrics",
-        arg(&args, "HISTOGRAM_FILE=").is_some() || arg(&args, "H=").is_some(),
+        chart.is_some(),
     );
 
     let mut options = Options::default();
@@ -143,5 +144,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     std::fs::write(&output, file.write())?;
     phase("write_metrics", t);
+    if let Some(chart) = chart {
+        if file.histograms.iter().all(|histogram| histogram.is_empty()) {
+            eprintln!("WARN\tCollectAlignmentSummaryMetrics\tNo Read length histograms to plot.");
+        } else {
+            use picard_analysis::r_charts as r;
+            r::draw(
+                "CollectAlignmentSummaryMetrics",
+                r::Script::ReadLengthDistribution,
+                &[
+                    r::absolute(&output),
+                    r::chart_path(&chart),
+                    r::input_name(&input),
+                ],
+            );
+        }
+    }
     Ok(())
 }

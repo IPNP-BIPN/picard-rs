@@ -678,6 +678,7 @@ checksum = "626d4928326b646e70f65ed36fc7cf9f206bdb68a0019ee7c6b4709da4e084c4"
 dependencies = [
  "crc32fast",
  "libz-sys",
+ "zlib-rs",
 ]
 
 [[package]]
@@ -1494,15 +1495,14 @@ dependencies = [
 
 [[package]]
 name = "noodles-bgzf"
-version = "0.54.0"
+version = "0.55.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7db3607b7eae53a5b5daf67bbcf8171b08869cff1d884bf486a11b0dc0bfa9bd"
+checksum = "10805729505b2f6d378b045a47ef1bd4c2f52e343e263447a7b0e7901a60eba6"
 dependencies = [
  "bytes",
  "crc32fast",
  "crossbeam-channel",
  "libdeflater",
- "rayon",
  "zlib-rs",
 ]
 

@@ -19,7 +19,9 @@
 //! attempts have failed. The draws are consumed in the order the Java consumes them -- sample by
 //! sample, summand by summand -- because a different order is a different estimate.
 //!
-//! Ported from `picard.analysis.TheoreticalSensitivity` (Picard 3.4.0) and `java.util.Random`.
+//! Ported from `picard.analysis.TheoreticalSensitivity` (Picard 3.4.0). The generator is
+//! `java.util.Random` as its Javadoc specifies it: the seed scramble, `next`, `nextInt` and
+//! `nextGaussian` are each given there.
 
 /// `java.util.Random`: the 48-bit linear congruential generator.
 #[derive(Debug, Clone)]
