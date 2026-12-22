@@ -291,7 +291,8 @@ pub fn main_for(tool: Tool) {
 
     let opened = crate::bam_stream::Input::open(&input).unwrap_or_else(|e| fail(&e.message()));
     let streams = opened.streams();
-    let (header, records) = opened.into_parts();
+    // The walk reads no tag.
+    let (header, records) = opened.keeping_tags(&[]).into_parts();
     let indexed = !is_sam(&input) && has_index(&input);
 
     // CollectWgsMetricsWithNonZeroCoverage builds its collector up front, so the collector's own

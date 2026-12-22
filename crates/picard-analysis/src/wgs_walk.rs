@@ -17,6 +17,10 @@
 //!   locus processes an edge decides what `STOP_AFTER` cuts and what the overlap test sees.
 //! * **The accumulation cap counts the head locus**, whichever locus that happens to be.
 //!
+//! The slow iterator's pileup is not built: what `WgsMetricsCollector.addInfo` counts at a locus is
+//! counted there as each read comes, in the same order. What was counted at the loci still to come
+//! when `STOP_AFTER` ends the walk is taken back, as the collector never sees them.
+//!
 //! Ported from htsjdk 4.2.0 `AbstractLocusIterator`, `SamLocusIterator`, `EdgeReadIterator`,
 //! `EdgingRecordAndOffset`, `IntervalListReferenceSequenceMask`,
 //! `WholeGenomeReferenceSequenceMask`, `FilteringSamIterator`, `PeekableIterator`,
@@ -25,7 +29,8 @@
 
 use crate::fasta_records::{Reference, Spots};
 use std::cell::Cell;
-use std::collections::{HashSet, VecDeque};
+use std::collections::VecDeque;
+use std::hash::BuildHasher;
 use std::ops::Index;
 
 use htsjdk_bam::alignment_block::alignment_blocks;
@@ -144,35 +149,53 @@ impl Filters {
 
 /// The records the walk still refers to, numbered in the order they passed the filters: what the
 /// walk used to index a whole-file slice with, without holding the file. A record is held for each
-/// pileup entry or overlap-set entry that names it, and dropped from the front once nothing does
-/// and the iterator has moved past it.
+/// pileup entry or overlap-set entry that names it, or until the walk has passed its end, and
+/// dropped from the front once nothing holds it and the iterator has moved past it.
 #[derive(Default)]
 struct Window {
     start: usize,
-    records: VecDeque<(BamRecord, Cell<u32>)>,
+    records: VecDeque<Slot>,
+    /// The last record accumulated of each name in the window, by the name's hash.
+    names: foldhash::HashMap<u64, usize>,
+}
+
+struct Slot {
+    record: BamRecord,
+    refs: Cell<u32>,
+    /// The last place of a record whose bases were counted.
+    end: Option<(i32, i32)>,
+    /// The hash of that record's name, and the record accumulated before it with the same one.
+    name: u64,
+    previous: Option<usize>,
 }
 
 impl Index<usize> for Window {
     type Output = BamRecord;
 
     fn index(&self, index: usize) -> &BamRecord {
-        &self.records[index - self.start].0
+        &self.records[index - self.start].record
     }
 }
 
 impl Window {
     fn push(&mut self, record: BamRecord) -> usize {
-        self.records.push_back((record, Cell::new(0)));
+        self.records.push_back(Slot {
+            record,
+            refs: Cell::new(0),
+            end: None,
+            name: 0,
+            previous: None,
+        });
         self.start + self.records.len() - 1
     }
 
     fn hold(&self, index: usize) {
-        let refs = &self.records[index - self.start].1;
+        let refs = &self.records[index - self.start].refs;
         refs.set(refs.get() + 1);
     }
 
     fn release(&self, index: usize) {
-        let refs = &self.records[index - self.start].1;
+        let refs = &self.records[index - self.start].refs;
         refs.set(refs.get() - 1);
     }
 
@@ -182,15 +205,40 @@ impl Window {
         }
     }
 
-    /// Drops the records before `limit` that nothing holds any more.
-    fn trim(&mut self, limit: usize) {
+    /// Keeps a record until the walk has passed `end`, and where records of its name find it.
+    fn keep_until(&mut self, index: usize, end: (i32, i32)) {
+        let slot = &mut self.records[index - self.start];
+        slot.end = Some(end);
+        slot.name = foldhash::fast::FixedState::default().hash_one(&slot.record.read_name);
+        slot.previous = self.names.insert(slot.name, index);
+    }
+
+    /// The records of the same name accumulated before `index` that are still in the window.
+    fn earlier_of_name(&self, index: usize) -> impl Iterator<Item = &BamRecord> {
+        let slot = |index: usize| self.records.get(index.checked_sub(self.start)?);
+        let this = slot(index);
+        std::iter::successors(this, move |later| slot(later.previous?))
+            .skip(1)
+            .map(|earlier| &earlier.record)
+            .filter(move |earlier| {
+                this.is_some_and(|this| {
+                    this.record.reference_index == earlier.reference_index
+                        && this.record.read_name == earlier.read_name
+                })
+            })
+    }
+
+    /// Drops the records before `limit` that nothing holds any more, the walk being at `passed`.
+    fn trim(&mut self, limit: usize, passed: (i32, i32)) {
         while self.start < limit
-            && self
-                .records
-                .front()
-                .is_some_and(|(_, refs)| refs.get() == 0)
+            && (self.records.front()).is_some_and(|slot| {
+                slot.refs.get() == 0 && slot.end.is_none_or(|end| end <= passed)
+            })
         {
-            self.records.pop_front();
+            let slot = self.records.pop_front().expect("a front");
+            if slot.end.is_some() && self.names.get(&slot.name) == Some(&self.start) {
+                self.names.remove(&slot.name);
+            }
             self.start += 1;
         }
     }
@@ -244,8 +292,8 @@ impl<'a> SamStream<'a> {
     }
 
     /// Drops what no entry holds, short of the record the iterator has yet to accumulate.
-    fn trim(&mut self) {
-        self.window.trim(self.outer.unwrap_or(usize::MAX));
+    fn trim(&mut self, passed: (i32, i32)) {
+        self.window.trim(self.outer.unwrap_or(usize::MAX), passed);
     }
 }
 
@@ -326,6 +374,28 @@ impl Mask {
         Mask::Whole { lengths }
     }
 
+    /// The parts of `start..=end` that are in the mask.
+    fn within(&self, sequence: i32, start: i32, end: i32) -> impl Iterator<Item = (i32, i32)> + '_ {
+        let whole;
+        let ranges: &[(i32, i32)] = match self {
+            Mask::Whole { lengths } => {
+                whole = lengths.get(sequence as usize).map(|&length| (1, length));
+                &[]
+            }
+            Mask::Intervals { per_sequence, .. } => {
+                whole = None;
+                per_sequence.get(sequence as usize).map_or(&[], |r| r)
+            }
+        };
+        let first = ranges.partition_point(|&(_, e)| e < start);
+        (whole.into_iter())
+            .chain(ranges[first..].iter().copied())
+            .take_while(move |&(s, _)| s <= end)
+            .map(move |(s, e)| (s.max(start), e.min(end)))
+            .filter(|(s, e)| s <= e)
+    }
+
+    /// `intervals` are [`uniqued`].
     fn intervals(sequences: usize, intervals: &[(i32, i32, i32)]) -> Mask {
         let mut per_sequence = vec![Vec::new(); sequences];
         for &(seq, start, end) in intervals {
@@ -379,7 +449,8 @@ impl Mask {
                         .get(sequence as usize)
                         .map(Vec::as_slice)
                         .unwrap_or(&[]);
-                    Ok(ranges.iter().any(|&(s, e)| s <= position && position <= e))
+                    let at = ranges.partition_point(|&(_, e)| e < position);
+                    Ok(ranges.get(at).is_some_and(|&(s, _)| s <= position))
                 } else {
                     unreachable!()
                 }
@@ -404,16 +475,8 @@ impl Mask {
                         .map(Vec::as_slice)
                         .unwrap_or(&[]);
                     let from = position + 1;
-                    let mut best = -1;
-                    for &(s, e) in ranges {
-                        if e >= from {
-                            let candidate = s.max(from);
-                            if best == -1 || candidate < best {
-                                best = candidate;
-                            }
-                        }
-                    }
-                    Ok(best)
+                    let at = ranges.partition_point(|&(_, e)| e < from);
+                    Ok(ranges.get(at).map_or(-1, |&(s, _)| s.max(from)))
                 } else {
                     unreachable!()
                 }
@@ -457,8 +520,255 @@ pub struct Entry {
 pub struct Locus {
     pub sequence: i32,
     pub position: i32,
+    /// The fast iterator's edges here.
     pub entries: Vec<Entry>,
     id: usize,
+    /// What [`Depths`] had here.
+    depth: Depth,
+}
+
+/// How many bases of the slow iterator are at a locus, and how many of them the collector counts
+/// before and after its quality and overlap tests.
+#[derive(Debug, Default, Clone, Copy)]
+struct Depth {
+    all: i32,
+    unfiltered: i32,
+    pileup: i32,
+}
+
+/// The [`Depth`] of each locus being accumulated, in the slow iterator's order. A list each, so
+/// that a read is added to many loci at a time.
+#[derive(Default)]
+struct Depths {
+    /// Where the first locus is: those before it are done with.
+    head: usize,
+    all: Vec<i32>,
+    unfiltered: Vec<i32>,
+    pileup: Vec<i32>,
+}
+
+impl Depths {
+    fn lists(&mut self) -> [&mut Vec<i32>; 3] {
+        [&mut self.all, &mut self.unfiltered, &mut self.pileup]
+    }
+
+    /// Makes room for `loci`, those that are new at zero.
+    fn extend_to(&mut self, loci: usize) {
+        let head = std::mem::take(&mut self.head);
+        // What is done with goes once it is most of the lists.
+        let keep = if head > 1 << 12 { head } else { 0 };
+        self.head = head - keep;
+        let length = self.head + loci;
+        for list in self.lists() {
+            list.drain(..keep);
+            list.resize(length, 0);
+        }
+    }
+
+    fn at(&self, locus: usize) -> Depth {
+        let at = self.head + locus;
+        self.all.get(at).map_or(Depth::default(), |&all| Depth {
+            all,
+            unfiltered: self.unfiltered[at],
+            pileup: self.pileup[at],
+        })
+    }
+
+    /// Lets the first `loci` go.
+    fn pass(&mut self, loci: usize) {
+        self.head = (self.head + loci).min(self.all.len());
+    }
+}
+
+/// What the slow collector counts of each base, whatever its locus.
+struct BaseCounts {
+    unfiltered_baseq: Vec<i64>,
+    /// The bases counted many at a time by their quality, those not over 2 too: in four lists, as
+    /// bases that follow one another mostly share theirs.
+    qualities: Box<[[i64; 256]; 4]>,
+    excluded_by_baseq: i64,
+    excluded_by_overlap: i64,
+}
+
+impl BaseCounts {
+    fn sized() -> BaseCounts {
+        BaseCounts {
+            unfiltered_baseq: vec![0; 127],
+            qualities: Box::new([[0; 256]; 4]),
+            excluded_by_baseq: 0,
+            excluded_by_overlap: 0,
+        }
+    }
+
+    /// `unfilteredBaseQHistogramArray`'s count of a quality.
+    fn of_quality(&self, quality: usize) -> i64 {
+        let many = if quality > 2 {
+            &self.qualities[..]
+        } else {
+            &[]
+        };
+        self.unfiltered_baseq[quality] + many.iter().map(|counts| counts[quality]).sum::<i64>()
+    }
+}
+
+/// Counts the slow collector's bases at the loci they are over.
+struct BaseCounter<'a> {
+    reference: Spots<'a>,
+    minimum_base_quality: i32,
+    coverage_cap: i32,
+    counts: BaseCounts,
+    /// Whether each place a record spans has a base that counted of its mate.
+    taken: Vec<bool>,
+}
+
+impl BaseCounter<'_> {
+    /// Whether a base passes the quality tests.
+    fn counts(&self, record: &BamRecord, offset: usize) -> bool {
+        let quality = i32::from(record.base_qualities[offset] as i8);
+        quality > 2
+            && quality >= self.minimum_base_quality
+            && !is_no_call(record.read_bases[offset])
+    }
+
+    /// `CollectWgsMetrics.WgsMetricsCollector.addInfo` for one record at every one of the loci in
+    /// `depths`, which are contiguous from `head`: those before it are not looked at.
+    fn add(&mut self, window: &Window, index: usize, mask: &Mask, head: i32, depths: &mut Depths) {
+        let record = &window[index];
+        let start = record.alignment_start;
+        // `names.add(name)` fails where a record of the name has passed the tests before.
+        let mut taken = std::mem::take(&mut self.taken);
+        taken.clear();
+        for earlier in window.earlier_of_name(index) {
+            for block in alignment_blocks(&earlier.cigar, earlier.alignment_start) {
+                for i in 0..block.length {
+                    let Ok(at) = usize::try_from(block.reference_start + i - start) else {
+                        continue;
+                    };
+                    if self.counts(earlier, (block.read_start + i - 1) as usize) {
+                        if taken.len() <= at {
+                            taken.resize(at + 1, false);
+                        }
+                        taken[at] = true;
+                    }
+                }
+            }
+        }
+        for block in alignment_blocks(&record.cigar, start) {
+            let from = block.reference_start.max(head);
+            let to = block.reference_start + block.length - 1;
+            if from > to {
+                continue;
+            }
+            let loci = |from: i32, to: i32| {
+                let at = depths.head + (from - head) as usize;
+                at..at + (to - from + 1) as usize
+            };
+            let whole = loci(from, to);
+            let runs: Vec<_> = (mask.within(record.reference_index, from, to))
+                .map(|(from, to)| (from, loci(from, to)))
+                .collect();
+            for all in &mut depths.all[whole] {
+                *all += 1;
+            }
+            for (from, loci) in runs {
+                // The locus itself refuses a place that the reference does not have.
+                let at = from as usize - 1;
+                let Some(bases) =
+                    (self.reference).get(record.reference_index as usize, at..at + loci.len())
+                else {
+                    continue;
+                };
+                let offset = (block.read_start + from - block.reference_start - 1) as usize;
+                let run = Run {
+                    bases,
+                    qualities: &record.base_qualities,
+                    read: &record.read_bases,
+                    offset,
+                    taken: taken.get((from - start) as usize..).unwrap_or(&[]),
+                    unfiltered: &mut depths.unfiltered[loci.clone()],
+                    pileup: &mut depths.pileup[loci],
+                };
+                run.count(
+                    &mut self.counts,
+                    self.minimum_base_quality,
+                    self.coverage_cap,
+                );
+            }
+        }
+        self.taken = taken;
+    }
+}
+
+/// Bases of a read over loci that follow one another.
+struct Run<'a> {
+    /// The reference's.
+    bases: &'a [u8],
+    /// The whole read's, and where in it the run begins.
+    qualities: &'a [u8],
+    read: &'a [u8],
+    offset: usize,
+    /// Whether each locus has a base of the read's mate, as far as this goes.
+    taken: &'a [bool],
+    unfiltered: &'a mut [i32],
+    pileup: &'a mut [i32],
+}
+
+impl Run<'_> {
+    fn count(self, counts: &mut BaseCounts, minimum_base_quality: i32, cap: i32) {
+        let length = self.bases.len();
+        let within = self.offset..self.offset + length;
+        let no_call = (self.bases.iter()).fold(false, |any, &base| any | is_no_call(base));
+        let deepest = self
+            .unfiltered
+            .iter()
+            .fold(0, |most, &depth| depth.max(most));
+        if let (false, true, true, Some(qualities), Some(read)) = (
+            no_call,
+            deepest < cap,
+            self.taken.is_empty(),
+            self.qualities.get(within.clone()),
+            self.read.get(within),
+        ) {
+            // Nothing sets one base apart from the next, so they are counted many at a time.
+            let minimum = minimum_base_quality.clamp(3, 128);
+            let mut passed = 0;
+            for ((&quality, &base), (unfiltered, pileup)) in (qualities.iter().zip(read))
+                .zip(self.unfiltered.iter_mut().zip(self.pileup.iter_mut()))
+            {
+                let quality = i32::from(quality as i8);
+                *unfiltered += i32::from(quality > 2);
+                let passes = i32::from((quality >= minimum) & !is_no_call(base));
+                *pileup += passes;
+                passed += passes;
+            }
+            counts.excluded_by_baseq += length as i64 - i64::from(passed);
+            for (at, &quality) in qualities.iter().enumerate() {
+                counts.qualities[at % 4][usize::from(quality)] += 1;
+            }
+            return;
+        }
+        for i in 0..length {
+            if is_no_call(self.bases[i]) {
+                continue;
+            }
+            let quality = i32::from(self.qualities[self.offset + i] as i8);
+            if quality <= 2 {
+                counts.excluded_by_baseq += 1;
+                continue;
+            }
+            if self.unfiltered[i] < cap {
+                counts.unfiltered_baseq[quality as usize] += 1;
+                self.unfiltered[i] += 1;
+            }
+            if quality < minimum_base_quality || is_no_call(self.read[self.offset + i]) {
+                counts.excluded_by_baseq += 1;
+            } else if self.taken.get(i) == Some(&true) {
+                counts.excluded_by_overlap += 1;
+            } else {
+                self.pileup[i] += 1;
+            }
+        }
+    }
 }
 
 /// `LocusComparator.compare`, which returns a difference rather than a sign.
@@ -493,6 +803,8 @@ struct LocusIterator<'a> {
     finished_aligned_reads: bool,
     next_id: usize,
     edge_intervals: Option<EdgeIntervals<'a>>,
+    bases: BaseCounter<'a>,
+    depths: Depths,
 }
 
 impl<'a> LocusIterator<'a> {
@@ -503,6 +815,7 @@ impl<'a> LocusIterator<'a> {
             position,
             entries: Vec::new(),
             id: self.next_id,
+            depth: Depth::default(),
         }
     }
 
@@ -604,7 +917,10 @@ impl<'a> LocusIterator<'a> {
 
     fn surpassed_accumulation_threshold(&mut self) -> bool {
         let surpasses = match self.accumulator.front() {
-            Some(head) => head.entries.len() as i64 >= self.max_reads_per_locus as i64,
+            Some(head) => {
+                head.entries.len() as i64 + i64::from(self.depths.at(0).all)
+                    >= i64::from(self.max_reads_per_locus)
+            }
             None => false,
         };
         if surpasses && !self.enforced_limit {
@@ -644,6 +960,7 @@ impl<'a> LocusIterator<'a> {
         let mut skipped = 0;
         while skipped < self.accumulator.len()
             && self.accumulator[skipped].entries.is_empty()
+            && self.depths.at(skipped).all == 0
             && compare(
                 (
                     self.accumulator[skipped].sequence,
@@ -655,6 +972,7 @@ impl<'a> LocusIterator<'a> {
             skipped += 1;
         }
         self.accumulator.drain(..skipped);
+        self.depths.pass(skipped);
 
         let Some(head) = self.accumulator.front() else {
             return Ok(());
@@ -667,7 +985,9 @@ impl<'a> LocusIterator<'a> {
             self.complete.push_back(zero);
             return Ok(());
         }
-        let locus = self.accumulator.pop_front().expect("non-empty");
+        let mut locus = self.accumulator.pop_front().expect("non-empty");
+        locus.depth = self.depths.at(0);
+        self.depths.pass(1);
         let (sequence, position) = (locus.sequence, locus.position);
         if self.mask.get(sequence, position)? {
             self.complete.push_back(locus);
@@ -685,7 +1005,6 @@ impl<'a> LocusIterator<'a> {
         let sequence = record.reference_index;
         let alignment_start = record.alignment_start;
         let alignment_end = record.alignment_end();
-        let blocks = alignment_blocks(&record.cigar, record.alignment_start);
         let alignment_length = alignment_end - alignment_start;
         let acc_index_where_read_starts = match self.accumulator.front() {
             None => 0,
@@ -700,23 +1019,36 @@ impl<'a> LocusIterator<'a> {
             i += 1;
         }
         let head = self.accumulator[0].position;
-        for block in blocks {
-            let block_start = block.reference_start - head;
-            for i in 0..block.length {
-                let read_offset = block.read_start + i - 1;
-                self.sam.window.hold(index);
-                self.accumulator[(block_start + i) as usize]
-                    .entries
-                    .push(Entry {
-                        record: index,
-                        offset: read_offset,
-                        length: 1,
-                        ref_pos: 0,
-                        begin: true,
-                        id: 0,
-                    });
+        assert!(alignment_start >= head, "records in coordinate order");
+        self.sam.window.keep_until(index, (sequence, alignment_end));
+        self.depths.extend_to(self.accumulator.len());
+        (self.bases).add(&self.sam.window, index, &self.mask, head, &mut self.depths);
+    }
+
+    /// What the slow collector counted of the loci it was given: all but those still accumulating.
+    fn into_counts(mut self) -> (BaseCounts, Filters) {
+        let counted = std::mem::replace(&mut self.bases.counts, BaseCounts::sized());
+        if let Some(head) = self.accumulator.front() {
+            let mut depths = Depths::default();
+            depths.extend_to(self.accumulator.len());
+            let window = &self.sam.window;
+            for (at, slot) in window.records.iter().enumerate() {
+                if slot.end.is_some() {
+                    let index = window.start + at;
+                    (self.bases).add(window, index, &self.mask, head.position, &mut depths);
+                }
             }
         }
+        let ahead = &self.bases.counts;
+        let counts = BaseCounts {
+            unfiltered_baseq: (0..counted.unfiltered_baseq.len())
+                .map(|quality| counted.of_quality(quality) - ahead.of_quality(quality))
+                .collect(),
+            excluded_by_baseq: counted.excluded_by_baseq - ahead.excluded_by_baseq,
+            excluded_by_overlap: counted.excluded_by_overlap - ahead.excluded_by_overlap,
+            ..BaseCounts::sized()
+        };
+        (counts, self.sam.filters)
     }
 
     /// `EdgeReadIterator.advanceCurrentIntervalAndCheckIfIntervalContainsRead`.
@@ -941,13 +1273,8 @@ impl<'a> Collector<'a> {
         })
     }
 
-    /// `CollectWgsMetrics.WgsMetricsCollector.addInfo`.
-    fn add_info_slow(
-        &mut self,
-        locus: &Locus,
-        reference_n: bool,
-        records: &Window,
-    ) -> Result<(), Thrown> {
+    /// `CollectWgsMetrics.WgsMetricsCollector.addInfo`, its bases already counted.
+    fn add_info_slow(&mut self, locus: &Locus, reference_n: bool) -> Result<(), Thrown> {
         if reference_n {
             return Ok(());
         }
@@ -966,34 +1293,7 @@ impl<'a> Collector<'a> {
             }
         }
         let cap = self.options.coverage_cap;
-        // Looked up at every base of every read, so the fast hash; never iterated.
-        let mut names: foldhash::HashSet<&str> =
-            HashSet::with_capacity_and_hasher(locus.entries.len(), Default::default());
-        let mut pileup = 0i32;
-        let mut unfiltered = 0i32;
-        for entry in &locus.entries {
-            let record = &records[entry.record];
-            let quality = record.base_qualities[entry.offset as usize] as i8 as i32;
-            if quality <= 2 {
-                self.result.excluded_by_baseq += 1;
-                continue;
-            }
-            if unfiltered < cap {
-                self.result.unfiltered_baseq[quality as usize] += 1;
-                unfiltered += 1;
-            }
-            if quality < self.options.minimum_base_quality
-                || is_no_call(record.read_bases[entry.offset as usize])
-            {
-                self.result.excluded_by_baseq += 1;
-                continue;
-            }
-            if !names.insert(record.read_name.as_str()) {
-                self.result.excluded_by_overlap += 1;
-                continue;
-            }
-            pileup += 1;
-        }
+        let (pileup, unfiltered) = (locus.depth.pileup, locus.depth.unfiltered);
         let high_quality = pileup.min(cap);
         if high_quality < pileup {
             self.result.excluded_by_capping += (pileup - cap) as i64;
@@ -1207,6 +1507,14 @@ pub fn walk(
         } else {
             None
         },
+        bases: BaseCounter {
+            reference: reference.spots(),
+            minimum_base_quality: options.minimum_base_quality,
+            coverage_cap: options.coverage_cap,
+            counts: BaseCounts::sized(),
+            taken: Vec::new(),
+        },
+        depths: Depths::default(),
     };
     let cap = options.coverage_cap.max(0) as usize;
     let mut collector = Collector {
@@ -1231,10 +1539,12 @@ pub fn walk(
         if options.fast_collector {
             collector.add_info_fast(&locus, reference_n, &iterator.sam.window)?;
         } else {
-            collector.add_info_slow(&locus, reference_n, &iterator.sam.window)?;
+            collector.add_info_slow(&locus, reference_n)?;
         }
         iterator.sam.window.release_locus(&locus);
-        iterator.sam.trim();
+        iterator
+            .sam
+            .trim((iterator.last_sequence, iterator.last_position));
         if reference_n {
             continue;
         }
@@ -1246,7 +1556,16 @@ pub fn walk(
     }
 
     let mut result = collector.result;
-    let filters = &iterator.sam.filters;
+    let (bases, filters) = iterator.into_counts();
+    for (total, bases) in result
+        .unfiltered_baseq
+        .iter_mut()
+        .zip(bases.unfiltered_baseq)
+    {
+        *total += bases;
+    }
+    result.excluded_by_baseq += bases.excluded_by_baseq;
+    result.excluded_by_overlap += bases.excluded_by_overlap;
     result.excluded_by_adapter = filters.adapter_bases;
     result.excluded_by_mapq = filters.mapq_bases;
     result.excluded_by_dupe = filters.dupe_bases;
@@ -1432,6 +1751,158 @@ pub fn wgs_metrics(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use htsjdk_bam::cigar::Cigar;
+
+    /// `CollectWgsMetrics.WgsMetricsCollector.addInfo` over the pileups themselves, for as many
+    /// loci as `STOP_AFTER` leaves.
+    fn over_pileups(
+        records: &[BamRecord],
+        bases: &[&[u8]],
+        options: &WalkOptions,
+        masked: impl Fn(i32, i32) -> bool,
+    ) -> WalkResult {
+        let cap = options.coverage_cap;
+        let mut result = WalkResult {
+            high_quality_depth: vec![0; cap as usize + 1],
+            unfiltered_depth: vec![0; cap as usize + 1],
+            unfiltered_baseq: vec![0; 127],
+            ..WalkResult::default()
+        };
+        let mut counted = 0;
+        for (sequence, bases) in bases.iter().enumerate() {
+            for (position, base) in (1..).zip(*bases) {
+                if is_no_call(*base) || !masked(sequence as i32, position) {
+                    continue;
+                }
+                let mut names = std::collections::HashSet::new();
+                let (mut pileup, mut unfiltered) = (0, 0);
+                let here = records
+                    .iter()
+                    .filter(|r| r.reference_index == sequence as i32);
+                for record in here {
+                    for block in alignment_blocks(&record.cigar, record.alignment_start) {
+                        let into = position - block.reference_start;
+                        if !(0..block.length).contains(&into) {
+                            continue;
+                        }
+                        let offset = (block.read_start - 1 + into) as usize;
+                        let quality = i32::from(record.base_qualities[offset]);
+                        if quality > 2 && unfiltered < cap {
+                            result.unfiltered_baseq[quality as usize] += 1;
+                            unfiltered += 1;
+                        }
+                        if quality <= 2
+                            || quality < options.minimum_base_quality
+                            || is_no_call(record.read_bases[offset])
+                        {
+                            result.excluded_by_baseq += 1;
+                        } else if !names.insert(&record.read_name) {
+                            result.excluded_by_overlap += 1;
+                        } else {
+                            pileup += 1;
+                        }
+                    }
+                }
+                result.excluded_by_capping += i64::from((pileup - cap).max(0));
+                result.high_quality_depth[pileup.min(cap) as usize] += 1;
+                result.unfiltered_depth[unfiltered as usize] += 1;
+                counted += 1;
+                if counted == options.stop_after {
+                    return result;
+                }
+            }
+        }
+        result
+    }
+
+    #[test]
+    fn counting_as_reads_come_is_counting_over_pileups() {
+        let mut state = 11u32;
+        let mut any = |of: u32| {
+            state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            (state >> 16) % of
+        };
+        let mut draw = |length: usize| -> Vec<u8> {
+            (0..length)
+                .map(|_| b"ACGTACGTACGTN"[any(13) as usize])
+                .collect()
+        };
+        let (first, second) = (draw(300), draw(40));
+        let dir = std::env::temp_dir().join(format!("wgs_walk.{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("r.fasta");
+        let fasta = [b">a\n", &first[..], b"\n>b\n", &second[..], b"\n"].concat();
+        std::fs::write(&path, fasta).unwrap();
+        let reference = Reference::open(path.to_str().unwrap()).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        let cigars = ["20M", "5S15M", "8M3D12M", "6M2I12M", "10M40N10M"];
+        let mut records: Vec<BamRecord> = (0..120)
+            .map(|n| BamRecord {
+                read_name: format!("read{}", n / 2),
+                flags: PAIRED,
+                reference_index: i32::from(n >= 110),
+                // Pairs that overlap, and a stretch that no read covers.
+                alignment_start: if n < 110 {
+                    1 + (n / 2 * 2) + any(9) as i32 + if n > 60 { 90 } else { 0 }
+                } else {
+                    3
+                },
+                mapping_quality: 60,
+                cigar: htsjdk_bam::text_parse::parse_cigar(
+                    cigars[any(5) as usize * usize::from(n < 110)],
+                )
+                .unwrap_or_else(|_| Cigar::default()),
+                read_bases: (0..20)
+                    .map(|_| b"ACGTACGTACGTN"[any(13) as usize])
+                    .collect(),
+                base_qualities: (0..20).map(|_| [2, 10, 25, 37][any(4) as usize]).collect(),
+                ..BamRecord::default()
+            })
+            .collect();
+        records.sort_by_key(|r| (r.reference_index, r.alignment_start));
+        let lengths = [300, 40];
+        let intervals = [(0, 5, 60), (0, 70, 71), (0, 130, 260), (1, 10, 12)];
+        for stop_after in [-1, 1, 2, 17, 40, 41, 42, 90, 150, 230, 285] {
+            let options = WalkOptions {
+                minimum_mapping_quality: 0,
+                minimum_base_quality: 20,
+                coverage_cap: 4,
+                locus_accumulation_cap: 1_000,
+                stop_after,
+                count_unpaired: true,
+                use_fast_algorithm: false,
+                fast_collector: false,
+                read_length: 20,
+            };
+            let walked = |source| {
+                let records = records.iter().cloned();
+                walk(records, &reference, &lengths, source, &options).unwrap()
+            };
+            let whole = walked(Source::WholeFile);
+            let expected = over_pileups(&records, &[&first, &second], &options, |_, _| true);
+            assert_eq!(
+                format!("{whole:?}"),
+                format!("{expected:?}"),
+                "{stop_after}"
+            );
+            let within = walked(Source::Intervals {
+                intervals: &intervals,
+                indexed: true,
+            });
+            let expected = over_pileups(&records, &[&first, &second], &options, |seq, at| {
+                (intervals.iter()).any(|&(s, start, end)| s == seq && (start..=end).contains(&at))
+            });
+            assert_eq!(
+                format!("{within:?}"),
+                format!("{expected:?}"),
+                "{stop_after}"
+            );
+            assert!(
+                stop_after > 0 || whole.excluded_by_overlap > 50 && whole.excluded_by_capping > 0
+            );
+        }
+    }
 
     #[test]
     fn the_window_drops_only_unheld_records_before_the_limit() {
@@ -1440,11 +1911,11 @@ mod tests {
             window.push(BamRecord::default());
         }
         window.hold(1);
-        window.trim(3);
+        window.trim(3, (0, 0));
         // Record 0 goes; record 1 is held, so it and everything after it stay.
         assert_eq!((window.start, window.records.len()), (1, 3));
         window.release(1);
-        window.trim(3);
+        window.trim(3, (0, 0));
         // Records 1 and 2 go; record 3 is the one the iterator has yet to accumulate.
         assert_eq!((window.start, window.records.len()), (3, 1));
         assert_eq!(window.push(BamRecord::default()), 4);
