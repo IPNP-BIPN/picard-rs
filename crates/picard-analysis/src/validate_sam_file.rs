@@ -64,6 +64,7 @@ use htsjdk_bam::text_parse::{ParseError, ValidationStringency};
 
 use crate::bam_stream::Records;
 use crate::java_hash_map::JavaHashMap;
+use crate::mates::Mates;
 
 /// Why `ValidateSamFile` could not run: the input failed to parse, or the reference FASTA did.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -126,33 +127,23 @@ const ERROR: &str = "ERROR";
 /// per error; in summary mode nothing is printed per error, but `counts` (keyed by the histogram
 /// string `SEVERITY:TYPE`, ordered as htsjdk's `TreeMap` orders it) drives the summary histogram.
 /// `count` is `errorsByType.getCount()`, which decides whether `No errors found` is printed.
-struct Report {
+struct Report<'a> {
+    options: &'a Options,
     out: String,
     count: usize,
-    verbose: bool,
-    counts: BTreeMap<String, f64>,
-    /// `errorsToIgnore`: types dropped before they are counted at all.
-    ignore: Vec<String>,
-    /// `ignoreWarnings`: a warning is dropped before it is counted, exactly as an ignored type is.
-    ignore_warnings: bool,
-    /// `maxVerboseOutput`, 100 by default. In verbose mode, reaching it throws
-    /// `MaxOutputExceededException`, which ends the whole validation.
-    max_output: usize,
+    counts: BTreeMap<(&'static str, &'static str), f64>,
     exceeded: bool,
     errors: usize,
     warnings: usize,
 }
 
-impl Report {
-    fn new(verbose: bool) -> Self {
+impl<'a> Report<'a> {
+    fn new(options: &'a Options) -> Self {
         Report {
+            options,
             out: String::new(),
             count: 0,
-            verbose,
             counts: BTreeMap::new(),
-            ignore: Vec::new(),
-            ignore_warnings: false,
-            max_output: 100,
             exceeded: false,
             errors: 0,
             warnings: 0,
@@ -164,29 +155,24 @@ impl Report {
     /// here) when verbose.
     fn add(
         &mut self,
-        severity: &str,
-        ty: &str,
+        severity: &'static str,
+        ty: &'static str,
         record_number: Option<i64>,
         read_name: Option<&str>,
         message: &str,
     ) {
-        // `addError`: an ignored type never reaches the counters, and neither does a warning when
-        // warnings are ignored. Once the verbose cap has been reached htsjdk is unwinding through
+        // Once the verbose cap has been reached htsjdk is unwinding through
         // `MaxOutputExceededException`, so nothing further is recorded at all.
-        if self.exceeded || self.ignore.iter().any(|t| t == ty) {
+        if self.exceeded || self.options.drops(severity, ty) {
             return;
         }
-        if severity == WARNING {
-            if self.ignore_warnings {
-                return;
-            }
-            self.warnings += 1;
-        } else {
-            self.errors += 1;
+        match severity {
+            WARNING => self.warnings += 1,
+            _ => self.errors += 1,
         }
         self.count += 1;
-        *self.counts.entry(format!("{severity}:{ty}")).or_insert(0.0) += 1.0;
-        if !self.verbose {
+        *self.counts.entry((severity, ty)).or_insert(0.0) += 1.0;
+        if !self.options.verbose {
             return;
         }
         self.out.push_str(severity);
@@ -203,8 +189,75 @@ impl Report {
         }
         self.out.push_str(message);
         self.out.push('\n');
-        if self.count >= self.max_output {
+        if self.count >= self.options.max_output {
             self.exceeded = true;
+        }
+    }
+
+    /// Counts what `other` has too, for a summary.
+    fn merge(&mut self, other: Report) {
+        self.count += other.count;
+        self.errors += other.errors;
+        self.warnings += other.warnings;
+        for (which, n) in other.counts {
+            *self.counts.entry(which).or_insert(0.0) += n;
+        }
+    }
+}
+
+/// An error of a verbose report, until those of the records before it are all there.
+struct Found {
+    /// The record at which it is found, and at which of the checks on it, in htsjdk's order.
+    at: (i64, u8),
+    severity: &'static str,
+    ty: &'static str,
+    record_number: Option<i64>,
+    read_name: Option<String>,
+    message: String,
+}
+
+/// What is wrong with a stretch of the records.
+struct Findings<'a> {
+    /// The place of the check that is being made.
+    at: (i64, u8),
+    /// Counts what goes in a summary, where the order is nothing.
+    counted: Report<'a>,
+    /// What goes in a verbose report.
+    found: Vec<Found>,
+}
+
+impl Findings<'_> {
+    /// As [`Report::add`].
+    fn add(
+        &mut self,
+        severity: &'static str,
+        ty: &'static str,
+        record_number: Option<i64>,
+        read_name: Option<&str>,
+        message: &str,
+    ) {
+        let options = self.counted.options;
+        if !options.verbose {
+            (self.counted).add(severity, ty, record_number, read_name, message);
+        } else if !options.drops(severity, ty) {
+            self.found.push(Found {
+                at: self.at,
+                severity,
+                ty,
+                record_number,
+                read_name: read_name.map(str::to_string),
+                message: message.to_string(),
+            });
+        }
+    }
+
+    /// Has the report say what was found of the records after those it has.
+    fn tell(&mut self, report: &mut Report) {
+        self.found.sort_by_key(|found| found.at);
+        for found in self.found.drain(..) {
+            let name = found.read_name.as_deref();
+            let (severity, ty) = (found.severity, found.ty);
+            report.add(severity, ty, found.record_number, name, &found.message);
         }
     }
 }
@@ -373,7 +426,12 @@ fn is_text_of(text: &str, cigar: &Cigar) -> bool {
 
 /// `PairEndInfo.validateMateFields(end1, end2)`: the mate fields `end1` asserts must agree with
 /// `end2`'s own fields. All errors carry `end1`'s record number.
-fn validate_mate_fields(end1: &PairEndInfo, end2: &PairEndInfo, read_name: &str, rep: &mut Report) {
+fn validate_mate_fields(
+    end1: &PairEndInfo,
+    end2: &PairEndInfo,
+    read_name: &str,
+    rep: &mut Findings,
+) {
     let rn = Some(end1.record_number);
     if end1.mate_alignment_start != end2.read_alignment_start {
         rep.add(
@@ -424,7 +482,7 @@ fn validate_mate_fields(end1: &PairEndInfo, end2: &PairEndInfo, read_name: &str,
 
 /// `PairEndInfo.validateMates`: both directions, then the both-marked-same-end check (reported once,
 /// against the first-seen read's record number).
-fn validate_mates(first: &PairEndInfo, second: &PairEndInfo, read_name: &str, rep: &mut Report) {
+fn validate_mates(first: &PairEndInfo, second: &PairEndInfo, read_name: &str, rep: &mut Findings) {
     validate_mate_fields(first, second, read_name, rep);
     validate_mate_fields(second, first, read_name, rep);
     if first.first_of_pair == second.first_of_pair {
@@ -454,7 +512,7 @@ fn is_valid_record(
     header: &SamHeader,
     rec: &BamRecord,
     record_number: i64,
-    rep: &mut Report,
+    rep: &mut Findings,
 ) -> bool {
     let rn = Some(record_number);
     let name = Some(rec.read_name.as_str());
@@ -567,12 +625,21 @@ fn is_valid_record(
     })
 }
 
-/// What the sort-order check keeps of a record for the next.
+/// What the sort-order check asks of a record.
 #[derive(Default)]
 struct Place {
     read_name: String,
     reference_index: i32,
     alignment_start: i32,
+}
+
+impl Place {
+    /// Makes this the place of `rec`, in the space the last one took.
+    fn set(&mut self, rec: &BamRecord) {
+        self.read_name.clone_from(&rec.read_name);
+        self.reference_index = rec.reference_index;
+        self.alignment_start = rec.alignment_start;
+    }
 }
 
 /// The header sort orders that carry a comparator (`SortOrder.getComparatorInstance`). `unsorted`,
@@ -602,7 +669,7 @@ impl SortOrder {
 
     /// `SAMRecordCoordinateComparator` / `SAMRecordQueryNameComparator` `fileOrderCompare`. `prev` is
     /// in order iff this is `<= 0`.
-    fn file_order_compare(&self, prev: &Place, rec: &BamRecord) -> i32 {
+    fn file_order_compare(&self, prev: &Place, rec: &Place) -> i32 {
         match self {
             SortOrder::Coordinate => {
                 let (r1, r2) = (prev.reference_index, rec.reference_index);
@@ -644,6 +711,14 @@ pub struct Options {
     pub max_output: usize,
 }
 
+impl Options {
+    /// `addError`: an ignored type never reaches the counters, and neither does a warning when
+    /// warnings are ignored.
+    fn drops(&self, severity: &str, ty: &str) -> bool {
+        severity == WARNING && self.ignore_warnings || self.ignore.iter().any(|t| t == ty)
+    }
+}
+
 impl Default for Options {
     fn default() -> Self {
         Options {
@@ -676,98 +751,147 @@ impl Validation {
     }
 }
 
-/// A mapped record's `NM` by the reference, or `None` where the reference has not its contig.
-pub type NmOf<'a> = dyn FnMut(&BamRecord) -> Option<i32> + 'a;
+/// A read whose mate has not come.
+#[derive(Default)]
+struct Waiting {
+    end: PairEndInfo,
+    /// Which of the [`Stretch::steps`] is its.
+    step: usize,
+}
 
-/// `ValidateSamFile` over already-parsed records, with the tool's arguments; `nm_of` when there is
-/// a reference to count by.
-pub fn validate_records(
-    header: &SamHeader,
-    records: Records,
-    mut nm_of: Option<&mut NmOf>,
-    options: &Options,
-) -> Validation {
-    let verbose = options.verbose;
+/// What a thread has of a stretch of the records, or of the one that was read last.
+struct Stretch<'a, N> {
+    findings: Findings<'a>,
+    nm_of: Option<N>,
+    /// The first record's number, and the places of the first and the last.
+    ends: Option<(i64, Place, Place)>,
+    /// The reads whose mates have not come within the stretch.
+    waiting: Mates<Waiting>,
+    /// What each read that has a mate to wait for adds to the number that wait: one, or it is the
+    /// mate of one of them and takes it away.
+    steps: Vec<i32>,
+    /// Done with, to be written over.
+    spare: Vec<Waiting>,
+    /// Reused.
+    place: Place,
+    second: PairEndInfo,
+    /// The first mapped record's number, asked for where the dictionary is empty.
+    mapped: Option<i64>,
+}
 
-    let mut rep = Report::new(verbose);
-    rep.ignore = options.ignore.clone();
-    rep.ignore_warnings = options.ignore_warnings;
-    rep.max_output = options.max_output;
-    validate_header(header, &mut rep);
+/// What a stretch of the records leaves to the next one.
+struct Sofar<'a> {
+    /// The verbose report, or that of the header.
+    report: Report<'a>,
+    prev: Option<Place>,
+    waiting: Mates<Waiting>,
+    /// The most that have waited at a time.
+    most: usize,
+    /// Armed by an empty dictionary, disarmed by the first mapped read it reports on.
+    dict_empty_pending: bool,
+}
 
-    // Armed by an empty dictionary, disarmed by the first mapped read it reports on.
-    let mut dict_empty_pending = header.sequences.is_empty();
+struct Checks<'a> {
+    header: &'a SamHeader,
+    options: &'a Options,
+    /// The comparator from the header's `SO`.
+    sort_order: SortOrder,
+}
 
-    // Sort-order checking: the comparator from the header's SO, and the previous record seen.
-    let sort_order = SortOrder::of(header);
-    let (mut prev, mut has_prev) = (Place::default(), false);
+impl<'a> Checks<'a> {
+    fn new(header: &'a SamHeader, options: &'a Options) -> Checks<'a> {
+        Checks {
+            header,
+            options,
+            sort_order: SortOrder::of(header),
+        }
+    }
 
-    // Reads awaiting their mate. htsjdk keeps them in an `InMemoryPairEndInfoMap`, which is a
-    // `java.util.HashMap<String, PairEndInfo>` keyed on the read name alone -- its `remove` takes a
-    // reference index and ignores it -- and reports the leftovers by ITERATING that map. So the
-    // order of the `MATE_NOT_FOUND` lines is Java's bucket order, which is why this is a
-    // [`JavaHashMap`] and not a vector: the names are the same either way and the file is not.
-    let mut pending: JavaHashMap<PairEndInfo> = JavaHashMap::new();
+    /// What there is before any record.
+    fn first(&self) -> Sofar<'a> {
+        let mut report = Report::new(self.options);
+        validate_header(self.header, &mut report);
+        Sofar {
+            report,
+            prev: None,
+            waiting: Mates::default(),
+            most: 0,
+            dict_empty_pending: self.header.sequences.is_empty(),
+        }
+    }
 
-    // The view of the record being read, and those of pairs done with, to be written over.
-    let (mut second, mut spare) = (PairEndInfo::default(), Vec::new());
+    fn begin<N>(&self, nm_of: Option<N>) -> Stretch<'a, N> {
+        Stretch {
+            findings: Findings {
+                at: (0, 0),
+                counted: Report::new(self.options),
+                found: Vec::new(),
+            },
+            nm_of,
+            ends: None,
+            waiting: Mates::default(),
+            steps: Vec::new(),
+            spare: Vec::new(),
+            place: Place::default(),
+            second: PairEndInfo::default(),
+            mapped: None,
+        }
+    }
 
-    let mut records = records.keeping_tags(&[b"RG", b"MC", b"NM"]).lend();
-    let mut record_number = 0;
-    // `MaxOutputExceededException` ends the run at the error that reaches the cap.
-    while !rep.exceeded {
-        let Some(rec) = records.next_record() else {
-            break;
-        };
-        record_number += 1;
+    /// Makes the checks on a record, but for those that ask for one before the stretch.
+    fn look<N: FnMut(&BamRecord) -> Option<i32>>(
+        &self,
+        own: &mut Stretch<N>,
+        rec: &BamRecord,
+        record_number: i64,
+    ) {
+        let rep = &mut own.findings;
         let unmapped = rec.flags & READ_UNMAPPED != 0;
 
         // isValid(): the per-record flag / mapping / CIGAR / read-group checks, emitted first.
-        let read_group_present = is_valid_record(header, rec, record_number, &mut rep);
+        rep.at = (record_number, 0);
+        let read_group_present = is_valid_record(self.header, rec, record_number, rep);
 
         // validateMateFields: only for paired, primary reads, and only when the caller has not
         // asked for the mate checks to be skipped. (The MC-as-valid-cigar check is deferred; the
         // corpus MC tags are valid cigars.)
-        if !options.skip_mate_validation
+        rep.at.1 = MATES;
+        if !self.options.skip_mate_validation
             && rec.flags & READ_PAIRED != 0
             && rec.flags & (SECONDARY | SUPPLEMENTARY) == 0
         {
-            match pending.remove(&rec.read_name) {
-                Some(first) => {
-                    second.set(rec, record_number);
-                    validate_mates(&first, &second, &rec.read_name, &mut rep);
-                    spare.push(first);
-                }
-                None => {
-                    let mut first = spare.pop().unwrap_or_default();
-                    first.set(rec, record_number);
-                    pending.put(&rec.read_name, first);
-                }
+            let (steps, spare) = (&mut own.steps, &mut own.spare);
+            let waits = own.waiting.meet(&rec.read_name, || {
+                let mut first: Waiting = spare.pop().unwrap_or_default();
+                first.end.set(rec, record_number);
+                first.step = steps.len();
+                first
+            });
+            steps.push(if waits.is_some() { -1 } else { 1 });
+            if let Some(first) = waits {
+                own.second.set(rec, record_number);
+                validate_mates(&first.end, &own.second, &rec.read_name, rep);
+                spare.push(first);
             }
         }
 
         // validateSortOrder: compare against the previous record under the header's comparator.
-        if has_prev && sort_order.file_order_compare(&prev, rec) > 0 {
-            rep.add(
-                    ERROR,
-                    "RECORD_OUT_OF_ORDER",
-                    Some(record_number),
-                    Some(&rec.read_name),
-                    &format!(
-                        "The record is out of [{}] order, prior read name [{}], prior coodinates [{}:{}]",
-                        sort_order.name(),
-                        prev.read_name,
-                        prev.reference_index,
-                        prev.alignment_start,
-                    ),
-                );
+        rep.at.1 = ORDER;
+        own.place.set(rec);
+        match &mut own.ends {
+            Some((_, _, last)) => {
+                self.compare(last, &own.place, record_number, rep);
+                std::mem::swap(last, &mut own.place);
+            }
+            ends => {
+                let mut last = Place::default();
+                last.set(rec);
+                *ends = Some((record_number, std::mem::take(&mut own.place), last));
+            }
         }
-        prev.read_name.clone_from(&rec.read_name);
-        prev.reference_index = rec.reference_index;
-        prev.alignment_start = rec.alignment_start;
-        has_prev = true;
 
         // validateReadGroup
+        rep.at.1 = 3;
         if !read_group_present {
             rep.add(
                 WARNING,
@@ -780,7 +904,9 @@ pub fn validate_records(
 
         // validateNmTag: the tag must be present (MISSING_TAG_NM) and, when a reference is given,
         // must equal the value recomputed from the reference (INVALID_TAG_NM).
+        rep.at.1 = 4;
         if !unmapped {
+            own.mapped.get_or_insert(record_number);
             match rec.tags.find(Tag::new(b"NM")).as_deref() {
                 None => rep.add(
                     WARNING,
@@ -790,7 +916,7 @@ pub fn validate_records(
                     "NM tag (nucleotide differences) is missing",
                 ),
                 Some(htsjdk_bam::tag::TagValue::Int(tag_nm)) => {
-                    if let Some(actual) = nm_of.as_mut().and_then(|nm_of| nm_of(rec)) {
+                    if let Some(actual) = own.nm_of.as_mut().and_then(|nm_of| nm_of(rec)) {
                         if *tag_nm != actual as i64 {
                             rep.add(
                                 ERROR,
@@ -808,19 +934,8 @@ pub fn validate_records(
             }
         }
 
-        // Empty dictionary reported once, on the first mapped read.
-        if dict_empty_pending && !unmapped {
-            rep.add(
-                ERROR,
-                "MISSING_SEQUENCE_DICTIONARY",
-                None,
-                None,
-                "Sequence dictionary is empty",
-            );
-            dict_empty_pending = false;
-        }
-
         // QUAL == '*' (no stored qualities).
+        rep.at.1 = 6;
         if rec.base_qualities.is_empty() {
             rep.add(
                 WARNING,
@@ -833,8 +948,137 @@ pub fn validate_records(
         }
     }
 
+    fn compare(&self, prev: &Place, rec: &Place, record_number: i64, rep: &mut Findings) {
+        if self.sort_order.file_order_compare(prev, rec) > 0 {
+            rep.add(
+                ERROR,
+                "RECORD_OUT_OF_ORDER",
+                Some(record_number),
+                Some(&rec.read_name),
+                &format!(
+                    "The record is out of [{}] order, prior read name [{}], prior coodinates [{}:{}]",
+                    self.sort_order.name(),
+                    prev.read_name,
+                    prev.reference_index,
+                    prev.alignment_start,
+                ),
+            );
+        }
+    }
+
+    /// Makes the checks of a stretch that ask for the records before it. `false` where nothing is
+    /// known of it but one record after the other: a name it has a pair of was waiting before it.
+    fn settle<N>(&self, own: &mut Stretch<N>, sofar: &mut Sofar) -> bool {
+        let Stretch {
+            findings: rep,
+            steps,
+            spare,
+            ..
+        } = own;
+        let before = sofar.waiting.len();
+        let met = |name: &str, first: Waiting, second: Waiting| {
+            rep.at = (second.end.record_number, MATES);
+            validate_mates(&first.end, &second.end, name, rep);
+            steps[second.step] = -1;
+            spare.extend([first, second]);
+        };
+        if !sofar.waiting.take(&mut own.waiting, met) {
+            return false;
+        }
+        let rep = &mut own.findings;
+        let mut waited = before as i64;
+        for step in own.steps.drain(..) {
+            waited += i64::from(step);
+            sofar.most = sofar.most.max(waited as usize);
+        }
+
+        if let Some((number, first, last)) = own.ends.take() {
+            if let Some(prev) = sofar.prev.replace(last) {
+                rep.at = (number, ORDER);
+                self.compare(&prev, &first, number, rep);
+            }
+        }
+
+        // Empty dictionary reported once, on the first mapped read.
+        if let Some(number) = own.mapped.take().filter(|_| sofar.dict_empty_pending) {
+            rep.at = (number, 5);
+            rep.add(
+                ERROR,
+                "MISSING_SEQUENCE_DICTIONARY",
+                None,
+                None,
+                "Sequence dictionary is empty",
+            );
+            sofar.dict_empty_pending = false;
+        }
+        rep.tell(&mut sofar.report);
+        // `MaxOutputExceededException` ends the run at the error that reaches the cap.
+        !sofar.report.exceeded
+    }
+}
+
+/// Which of the checks on a record these are, in htsjdk's order.
+const MATES: u8 = 1;
+const ORDER: u8 = 2;
+
+/// `ValidateSamFile` over already-parsed records, with the tool's arguments; `nm_of`, when there is
+/// a reference to count by, gives each thread what answers a mapped record's `NM` by it, or `None`
+/// where it has not the record's contig.
+pub fn validate_records<N: FnMut(&BamRecord) -> Option<i32> + Send>(
+    header: &SamHeader,
+    records: Records,
+    nm_of: Option<impl Fn() -> N + Sync>,
+    options: &Options,
+) -> Validation {
+    let checks = Checks::new(header, options);
+    let begin = || checks.begin(nm_of.as_ref().map(|nm_of| nm_of()));
+    let shared = records.keeping_tags(&[b"RG", b"MC", b"NM"]).fold_in_turn(
+        begin,
+        |own, read| {
+            checks.look(own, read.record, read.number as i64 + 1);
+            true
+        },
+        checks.first(),
+        |own, sofar| checks.settle(own, sofar),
+        |_| true,
+    );
+    let (all, sofar) = shared.unwrap_or_else(|records| {
+        let (mut own, mut sofar) = (begin(), checks.first());
+        let mut records = records.lend();
+        let mut record_number = 0;
+        while !sofar.report.exceeded {
+            let Some(rec) = records.next_record() else {
+                break;
+            };
+            record_number += 1;
+            checks.look(&mut own, rec, record_number);
+            checks.settle(&mut own, &mut sofar);
+        }
+        (vec![own], sofar)
+    });
+    validation(all, sofar)
+}
+
+/// What is said of the records once all have been looked at.
+fn validation<N>(all: Vec<Stretch<N>>, sofar: Sofar) -> Validation {
+    let mut rep = sofar.report;
+    let options = rep.options;
+    for own in all {
+        rep.merge(own.findings.counted);
+    }
+
     // validateUnmatchedPairs: reads marked paired whose mate never arrived. Skipped with the mate
-    // checks, because `pending` is only filled when they run.
+    // checks, because none waits unless they run. htsjdk keeps them in an `InMemoryPairEndInfoMap`,
+    // which is a `java.util.HashMap<String, PairEndInfo>` keyed on the read name alone -- its
+    // `remove` takes a reference index and ignores it -- and reports the leftovers by ITERATING
+    // that map. So the order of the `MATE_NOT_FOUND` lines is Java's bucket order, in a table as
+    // wide as the most that waited at a time made it.
+    let mut left: Vec<(String, Waiting)> = sofar.waiting.into_waiting().collect();
+    left.sort_unstable_by_key(|(_, waits)| waits.end.record_number);
+    let mut pending = JavaHashMap::grown_for(sofar.most);
+    for (name, _) in &left {
+        pending.put(name, ());
+    }
     for (name, _) in pending.iter() {
         rep.add(
             ERROR,
@@ -855,13 +1099,13 @@ pub fn validate_records(
             warnings,
         };
     }
-    if verbose {
+    if options.verbose {
         let mut report = rep.out;
         if rep.exceeded {
             // The catch in `validateSamFileVerbose`, which is where the run ends.
             report.push_str(&format!(
                 "Maximum output of [{}] errors reached.\n",
-                rep.max_output
+                options.max_output
             ));
         }
         return Validation {
@@ -875,7 +1119,9 @@ pub fn validate_records(
         bin_label: "Error Type".to_string(),
         value_label: "Count".to_string(),
         key_class: "java.lang.String".to_string(),
-        bins: rep.counts.into_iter().collect(),
+        bins: (rep.counts.into_iter())
+            .map(|((severity, ty), n)| (format!("{severity}:{ty}"), n))
+            .collect(),
     });
     Validation {
         report: metrics.write(),
@@ -928,12 +1174,12 @@ fn validate(input_sam: &str, fasta: Option<&[u8]>, verbose: bool) -> Result<Stri
         .iter()
         .map(|c| (c.name.as_str(), c.bases.as_slice()))
         .collect();
-    let mut nm_of = |rec: &BamRecord| {
+    let nm_of = |rec: &BamRecord| {
         let name = &header.sequences[rec.reference_index as usize].name;
         let bases = by_name.get(name.as_str())?;
         Some(md_and_nm(rec, (*bases).into()).1)
     };
-    let nm_of = fasta.is_some().then_some(&mut nm_of as &mut NmOf);
+    let nm_of = fasta.is_some().then_some(|| nm_of);
     let records = Records::Decoded(records.into_iter(), None);
     Ok(validate_records(&header, records, nm_of, &options).report)
 }
@@ -994,6 +1240,95 @@ mod tests {
             validate_sam_file_summary(clean).unwrap(),
             "No errors found\n"
         );
+    }
+
+    /// Stretches of the records on three threads are reported as the records one after the other.
+    #[test]
+    fn stretches_of_the_records_are_reported_as_each_in_turn() {
+        let mut x = 7u64;
+        let mut next = |n: usize| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x as usize % n
+        };
+        const READS: usize = 4000;
+        for recurring in [false, true] {
+            // Mates near and far, and some reads without.
+            let mut names: Vec<usize> = (0..READS).map(|i| i / 2).collect();
+            for i in 0..READS {
+                names.swap(i, (i + next(600)).min(READS - 1));
+            }
+            for i in (0..READS).step_by(97) {
+                names[i] = if recurring {
+                    names[next(READS)]
+                } else {
+                    READS + i
+                };
+            }
+            let mut sam = String::from("@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:chr1\tLN:90000\n");
+            sam += "@RG\tID:a\tSM:s\tPL:illumina\n";
+            for (i, name) in names.iter().enumerate() {
+                let rarely =
+                    |one_in: usize, of: &[&'static str], next: &mut dyn FnMut(usize) -> usize| {
+                        of[if next(one_in) == 0 {
+                            1 + next(of.len() - 1)
+                        } else {
+                            0
+                        }]
+                    };
+                let flag = rarely(
+                    50,
+                    &["99", "147", "65", "129", "1", "0", "2", "77"],
+                    &mut next,
+                );
+                let group = rarely(100, &["\tRG:Z:a", "", "\tRG:Z:b"], &mut next);
+                let nm = rarely(300, &["\tNM:i:0", ""], &mut next);
+                let start = 10 * i + 1 - if next(900) == 0 { i } else { 0 };
+                sam += &format!("n{name}\t{flag}\tchr1\t{start}\t60\t4M\t=\t{start}\t0\t");
+                sam += &format!("ACGT\tIIII{group}{nm}\n");
+            }
+            let (header, records) = read_sam_with(&sam, ValidationStringency::Silent).unwrap();
+            for (verbose, max_output) in [(false, 100), (true, 100), (true, 1 << 20)] {
+                let options = Options {
+                    verbose,
+                    max_output,
+                    ..Options::default()
+                };
+                let checks = Checks::new(&header, &options);
+                type NoReference = fn(&BamRecord) -> Option<i32>;
+                let in_stretches = |length: usize| {
+                    let mut threads = [(); 3].map(|()| checks.begin(None::<NoReference>));
+                    let mut sofar = checks.first();
+                    for (n, stretch) in records.chunks(length).enumerate() {
+                        let own = &mut threads[n * 7 % 3];
+                        for (i, rec) in stretch.iter().enumerate() {
+                            checks.look(own, rec, (n * length + i + 1) as i64);
+                        }
+                        if !checks.settle(own, &mut sofar) {
+                            return sofar.report.exceeded.then_some(sofar.report.out);
+                        }
+                    }
+                    Some(validation(threads.into(), sofar).report)
+                };
+                let each = in_stretches(1).expect("one after the other");
+                if !(verbose && max_output == 100) {
+                    for ty in [
+                        "MATE_NOT_FOUND",
+                        "RECORD_OUT_OF_ORDER",
+                        "MATES_ARE_SAME_END",
+                    ] {
+                        assert!(each.contains(ty), "{ty}");
+                    }
+                }
+                for length in [2, 100, 1000, READS] {
+                    match in_stretches(length) {
+                        Some(report) => assert_eq!(report, each, "{length}"),
+                        None => assert!(recurring),
+                    }
+                }
+            }
+        }
     }
 
     #[test]

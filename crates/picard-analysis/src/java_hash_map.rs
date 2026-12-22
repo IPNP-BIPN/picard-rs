@@ -134,6 +134,29 @@ impl<V> JavaHashMap<V> {
         }
     }
 
+    /// An empty map whose table is as wide as that of one that has held `entries` at a time.
+    ///
+    /// `ValidateSamFile` writes a line for each read whose mate never came, in the order of the map
+    /// they waited in. Most mates are near each other in the file, and the port pairs those off
+    /// without this map; what it knows in the end is which reads are left and the most that ever
+    /// waited at once. That is enough. The table never shrinks, so its width is the one it reached
+    /// at the most, and within a bucket the entries that stay keep the order they came in, whatever
+    /// came and went between them. So a map of this width, given what is left in the order it came,
+    /// iterates as the one Java has after all its puts and removes.
+    pub fn grown_for(entries: usize) -> Self {
+        // The first table has 16 buckets and a full one, three quarters of its width, is doubled.
+        // `put` tests each count on the way up; only the largest matters, since the limit it is
+        // held against goes up with the width and is never passed again on the way down.
+        let mut width = 16;
+        while entries > width * 3 / 4 {
+            width *= 2;
+        }
+        JavaHashMap {
+            table: (0..width).map(|_| Vec::new()).collect(),
+            size: 0,
+        }
+    }
+
     pub fn len(&self) -> usize {
         self.size
     }
@@ -296,6 +319,29 @@ mod tests {
             inserted.iter().map(String::as_str).collect::<Vec<_>>(),
             "these keys do not land in insertion order, which is the point"
         );
+    }
+
+    /// A map that held `entries` keys and lost two of every three, against one that was made as
+    /// wide and given only those that are left. 12 and 13 are the two sides of the first doubling,
+    /// 24 and 25 those of the second; none at all leaves a table that Java has not made yet, and no
+    /// line.
+    #[test]
+    fn what_is_left_is_in_the_order_of_a_table_grown_for_the_most() {
+        for entries in [0, 1, 12, 13, 24, 25, 1000] {
+            let mut map = JavaHashMap::new();
+            (0..entries).for_each(|i| map.put(&format!("k{i}"), i));
+            let mut left = JavaHashMap::grown_for(entries);
+            for i in 0..entries {
+                // One of every three stays, and goes into `left` in the order it came into `map`;
+                // the names that go are taken out one by one, as mates are when they are met.
+                if i % 3 == 0 {
+                    left.put(&format!("k{i}"), i);
+                } else {
+                    map.remove(&format!("k{i}"));
+                }
+            }
+            assert!(map.iter().eq(left.iter()), "{entries}");
+        }
     }
 
     #[test]

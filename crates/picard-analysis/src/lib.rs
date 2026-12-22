@@ -141,6 +141,7 @@ pub use picard_markduplicates as mark_duplicates;
 pub mod mark_illumina_adapters;
 pub mod mate_cigar_duplicates;
 pub mod mate_cigar_iterator;
+pub mod mates;
 pub mod math3;
 pub mod merge_ped_into_vcf;
 pub mod merge_sam_files;

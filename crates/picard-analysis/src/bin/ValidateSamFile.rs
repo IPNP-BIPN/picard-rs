@@ -14,7 +14,7 @@ use picard_analysis::args::{arg, every};
 use picard_analysis::fasta_records::{span, Reference, Stretch};
 use picard_analysis::set_nm_md_and_uq_tags::md_and_nm;
 use picard_analysis::validate_sam_file::{validate_records, Options};
-use std::collections::HashMap;
+use std::sync::OnceLock;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     picard_analysis::argument_check::check("ValidateSamFile");
@@ -65,7 +65,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     // The tool validates the records itself, so they are read as `BamReader` hands them over.
-    let (header, records) = picard_analysis::bam_stream::Input::open(&input)?
+    let (header, records) = picard_analysis::bam_stream::Input::open_to_fold(&input)?
         .unvalidated()
         .into_parts();
 
@@ -77,21 +77,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let sorted = header.attributes.get("SO") == Some("coordinate");
     let names = || header.sequences.iter().map(|s| &s.name[..]);
     let places = reference.as_ref().map(|r| r.places_of(names()));
-    let mut spots = reference.as_ref().map(Reference::spots);
-    let mut kept: HashMap<usize, Vec<u8>> = HashMap::new();
-    let mut nm_of = |record: &BamRecord| {
-        let contig = places.as_ref()?[record.reference_index as usize]?;
-        let bases = if sorted {
-            spots.as_mut()?.around(contig, span(record), 0)
-        } else {
-            let reference = reference.as_ref()?;
-            let bases = kept.entry(contig).or_insert_with(|| reference.read(contig));
-            Stretch::from(&bases[..])
-        };
-        Some(md_and_nm(record, bases).1)
-    };
+    let contigs = reference.as_ref().map_or(0, |r| r.names().len());
+    let kept: Vec<OnceLock<Vec<u8>>> = vec![OnceLock::new(); contigs];
+    let nm_of = reference.as_ref().zip(places.as_ref());
+    let nm_of = nm_of.map(|(reference, places)| {
+        let kept = &kept;
+        move || {
+            let mut spots = reference.spots();
+            move |record: &BamRecord| {
+                let contig = places[record.reference_index as usize]?;
+                let bases = if sorted {
+                    spots.around(contig, span(record), 0)
+                } else {
+                    Stretch::from(&kept[contig].get_or_init(|| reference.read(contig))[..])
+                };
+                Some(md_and_nm(record, bases).1)
+            }
+        }
+    });
 
-    let validation = validate_records(&header, records, Some(&mut nm_of), &options);
+    let validation = validate_records(&header, records, nm_of, &options);
 
     match &output {
         Some(path) => std::fs::write(path, &validation.report)?,
