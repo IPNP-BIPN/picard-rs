@@ -251,14 +251,24 @@ pub fn first_out_of_order(
     filename: &str,
 ) -> Option<(usize, String)> {
     // `windows(2)` walks every pair of neighbours, and `+ 1` turns the index of the first pair out
-    // of order into that of the pair's second record, the one `isSorted` rejects.
+    // of order into that of the pair's second record, the one `isSorted` rejects. `find_map` stops
+    // at the first pair the closure gives an answer for, as the exception ends the Java's loop, and
+    // the `?` inside leaves the closure with `None` for a pair that is in order.
     records.windows(2).enumerate().find_map(|(index, pair)| {
         let thrown = out_of_order(header, &pair[0], &pair[1], filename)?;
         Some((index + 1, thrown))
     })
 }
 
-/// [`first_out_of_order`] for a record and the one before it.
+/// [`first_out_of_order`] for a record and the one before it: the exception's message when
+/// `isSorted` rejects `record`, or `None`.
+///
+/// `SAMFileWriterImpl.addAlignment` makes this check for each record it is given and remembers only
+/// the last one, the `prev` of the Java quoted above. This is that one step, for a tool that writes
+/// its records while it reads them and so never has a list to hand to [`first_out_of_order`].
+/// `before` is `prev`. A file's first record has none, and then the caller does not ask, which is
+/// what `if (prev != null)` says. The filename and the header are those of the file being written,
+/// so the message is the one the list would have given.
 pub fn out_of_order(
     header: &SamHeader,
     before: &BamRecord,

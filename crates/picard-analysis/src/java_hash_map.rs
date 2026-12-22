@@ -54,11 +54,15 @@
 ///
 /// `encode_utf16` yields the same 16-bit `char` values a Java `String` holds, so a name outside
 /// ASCII hashes as it does in Java. Hashing the UTF-8 bytes of the `&str` would agree only on
-/// ASCII. Also called on its own by `fingerprint.rs` and `crosscheck_run.rs`.
+/// ASCII, which is why the function asks first and has a loop for each case. Also called on its own
+/// by `fingerprint.rs` and `crosscheck_run.rs`.
 pub fn string_hash_code(s: &str) -> i32 {
     let mut h: i32 = 0;
     if s.is_ascii() {
-        // One `char` a byte.
+        // One `char` a byte, of the same value, so the bytes are summed as they are. This changes
+        // no answer: the loop below gives the same for such a string, but it has to find out for
+        // each character how many bytes and how many `char`s it is, and read names, which are all
+        // ASCII, are hashed by the million.
         for &unit in s.as_bytes() {
             h = h.wrapping_mul(31).wrapping_add(unit as i32);
         }
@@ -80,6 +84,13 @@ fn spread(key: &str) -> u32 {
 
 /// An entry with its spread hash, which `HashMap.Node` keeps too: a bucket is searched and split by
 /// it, so that a key is read again only where it is most likely the one asked for.
+///
+/// The entries of a bucket share the low bits of their hashes and nothing else, so most of those a
+/// search walks past are told apart by one comparison of two numbers. A table that grows needs one
+/// more bit of each hash to place its entries, and has it here without going back to the names.
+///
+/// Java's node has a fourth field, the link to the next node of its bucket. The place in the
+/// bucket's `Vec` stands for it.
 struct Node<V> {
     hash: u32,
     key: String,
@@ -87,6 +98,11 @@ struct Node<V> {
 }
 
 impl<V> Node<V> {
+    /// Whether this is the entry of `key`, whose spread hash the caller has already.
+    ///
+    /// `&&` does not look at its right side when the left is false, as in Java, so the names are
+    /// compared only when the hashes agree. They still have to be: two names can have one hash, as
+    /// `Aa` and `BB` do, and are then two entries.
     fn is(&self, hash: u32, key: &str) -> bool {
         self.hash == hash && self.key == key
     }
@@ -145,6 +161,7 @@ impl<V> JavaHashMap<V> {
         if self.table.is_empty() {
             self.table = (0..16).map(|_| Vec::new()).collect();
         }
+        // Hashed once; the search, the bucket and the new entry all go by this number.
         let hash = spread(key);
         let index = self.index(hash);
         // `if let Some(slot) = ...` runs the block only when the search found an entry;
@@ -154,6 +171,8 @@ impl<V> JavaHashMap<V> {
             slot.value = value;
             return;
         }
+        // `to_string` copies the borrowed name into one the map owns, only now that it is known to
+        // be new. `Node { hash, key, value }` fills the fields from the variables of those names.
         let key = key.to_string();
         self.table[index].push(Node { hash, key, value });
         self.size += 1;
@@ -249,7 +268,8 @@ mod tests {
     use super::*;
 
     /// The hashes are Java's `String.hashCode`, each of which can be checked by hand from
-    /// `h = 31 * h + c`.
+    /// `h = 31 * h + c`. The last two are not ASCII and go through the other loop: `\u{e9}` is one
+    /// `char`, 233, and `\u{1f600}` is two, 55357 and 56832.
     #[test]
     fn string_hash_code_matches_java() {
         assert_eq!(string_hash_code(""), 0);
@@ -257,6 +277,8 @@ mod tests {
         assert_eq!(string_hash_code("Aa"), 2112);
         assert_eq!(string_hash_code("BB"), 2112); // the classic collision
         assert_eq!(string_hash_code("hello"), 99162322);
+        assert_eq!(string_hash_code("a\u{e9}"), 97 * 31 + 233);
+        assert_eq!(string_hash_code("\u{1f600}"), 55357 * 31 + 56832);
     }
 
     /// Eight keys in a table of sixteen, iterated in bucket order rather than insertion order.

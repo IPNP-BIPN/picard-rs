@@ -25,6 +25,12 @@
 /// Java's `TreeMap<Double, AtomicLong>` becomes a hash map by the bits of the value, which is a
 /// lookup and not a search for each value added; the pairs are sorted by `total_cmp` where a
 /// percentile is asked for, which gives the ascending walk the reference's `entrySet()` does.
+///
+/// The flow collector adds a value for every cycle of every read and asks for three percentiles of
+/// each series, when it writes its histograms, so the order is made then and not kept up at each
+/// addition. `foldhash` is a hash function for Rust's standard `HashMap`; the order such a map
+/// iterates in means nothing, and none of it is seen, because the only loop over it sorts what it
+/// takes out.
 #[derive(Debug, Clone, Default)]
 pub struct SeriesStats {
     /// `last`, the most recent value, which `getPercentile` returns for a one-value series.
@@ -111,6 +117,9 @@ impl SeriesStats {
             return self.last;
         }
         let percentile_index = (self.count as f64 * percentile / 100.0) as i64;
+        // The pairs of the map in ascending order of the value, which is what the `TreeMap` walks.
+        // `|(&bits, &n)|` is a lambda that takes a pair apart. An unstable sort may swap two equal
+        // elements; there are none, since a map has each key once.
         let bins = self
             .bins
             .iter()
