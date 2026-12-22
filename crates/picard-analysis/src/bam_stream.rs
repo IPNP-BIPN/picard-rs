@@ -1268,11 +1268,13 @@ pub fn header_only(path: &str) -> Option<SamHeader> {
 /// A BAM decoded in one pass, for a tool that can throw away what it made of the records: the
 /// header to `on_header`, then each record, validated, to `on_record`. `true` when the whole-file
 /// read would have handed over the same records and raised nothing; `false` at the first sign
-/// otherwise, for the caller to read the file whole for the answer it gave.
+/// otherwise, for the caller to read the file whole for the answer it gave. The records have the
+/// tags of `keep` alone, or all of them, and each is read over the last.
 pub fn one_pass(
     path: &str,
+    keep: Option<&'static [&'static [u8; 2]]>,
     on_header: impl FnOnce(&SamHeader),
-    mut on_record: impl FnMut(BamRecord),
+    mut on_record: impl FnMut(&BamRecord),
 ) -> bool {
     let Ok(file) = File::open(path) else {
         return false;
@@ -1282,10 +1284,45 @@ pub fn one_pass(
         return false;
     };
     let mut validator = Validator::new(&header, &stream.binary_sequences);
+    let how = Decoding {
+        validator: Validator::new(&header, &stream.binary_sequences),
+        keep,
+        over: true,
+        encoded: false,
+        used: Used::default(),
+    };
     on_header(&header);
+    let mut read = |record: &BamRecord| {
+        if how.validator.passes(record) {
+            validator.skip();
+        } else if validator.check(record).is_err() {
+            return false;
+        }
+        on_record(record);
+        true
+    };
+    let (mut scratch, mut record) = (Vec::new(), BamRecord::default());
+    loop {
+        let Ok((batches, tail)) = stream.cut(1, BATCH) else {
+            return false;
+        };
+        for mut raw in batches {
+            let mut at = 0;
+            while at < raw.len() {
+                match decode_next(&mut raw, at, &how, &mut scratch, &mut record) {
+                    Some((used, _)) if read(&record) => at += used,
+                    _ => return false,
+                }
+            }
+            CUT.give(raw);
+        }
+        if tail {
+            break;
+        }
+    }
     loop {
         match stream.record() {
-            Ok(Some(record)) if validator.check(&record).is_ok() => on_record(record),
+            Ok(Some(record)) if read(&record) => {}
             Ok(None) => break,
             _ => return false,
         }

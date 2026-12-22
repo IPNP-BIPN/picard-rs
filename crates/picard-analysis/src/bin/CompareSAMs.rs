@@ -15,7 +15,9 @@ use htsjdk_bam::text_parse::ValidationStringency;
 use htsjdk_metrics::file::{Histogram, MetricsFile};
 use picard_analysis::args::arg;
 use picard_analysis::compare_sams::SamComparisonMetric;
-use picard_analysis::compare_sams::{compare_records, CompareError, CompareOptions};
+use picard_analysis::compare_sams::{
+    compare_records, CompareError, CompareOptions, Compared, Keyed,
+};
 use std::sync::mpsc;
 
 /// How many records a decoding thread hands over at a time, and how many handfuls it may get
@@ -68,8 +70,8 @@ fn streamed(
         }
     }
     std::thread::scope(|scope| {
-        let (h1, left, left_clean) = decode(scope, files[0]);
-        let (h2, right, right_clean) = decode(scope, files[1]);
+        let (h1, left, left_clean) = decode(scope, files[0], options);
+        let (h2, right, right_clean) = decode(scope, files[1], options);
         // The closure owns the record channels, and dropping them lets the decoders run on to
         // their answers whether or not the comparison read every record.
         let metric = (move || {
@@ -89,24 +91,27 @@ fn streamed(
 fn decode<'scope>(
     scope: &'scope std::thread::Scope<'scope, '_>,
     path: &'scope str,
+    options: &'scope CompareOptions,
 ) -> (
     Option<SamHeader>,
-    impl Iterator<Item = BamRecord> + 'scope,
+    impl Iterator<Item = Keyed> + 'scope,
     std::thread::ScopedJoinHandle<'scope, bool>,
 ) {
     let (header_tx, header_rx) = mpsc::sync_channel(1);
-    let (tx, rx) = mpsc::sync_channel::<Vec<BamRecord>>(AHEAD);
+    let (tx, rx) = mpsc::sync_channel::<Vec<Keyed>>(AHEAD);
     let decoder = scope.spawn(move || {
         let mut batch = Vec::with_capacity(BATCH);
         let mut sending = true;
         let clean = picard_analysis::bam_stream::one_pass(
             path,
+            // The tags are read only of the records `LENIENT_DUP` keeps.
+            (!options.lenient_dup).then_some(&[]),
             |header| drop(header_tx.send(header.clone())),
             |record| {
                 if !sending {
                     return;
                 }
-                batch.push(record);
+                batch.extend(Compared::of(record, options));
                 if batch.len() == BATCH {
                     let full = std::mem::replace(&mut batch, Vec::with_capacity(BATCH));
                     sending = tx.send(full).is_ok();
@@ -135,11 +140,15 @@ fn whole(
     let unsend = |e: Box<dyn std::error::Error + Send + Sync>| -> Box<dyn std::error::Error> { e };
     let (left, right) = (left.map_err(unsend)?, right.map_err(unsend)?);
     let (left, right) = (parsed(left)?, parsed(right)?);
+    let compared = |records: &[BamRecord]| {
+        let kept = records.iter().filter_map(|rec| Compared::of(rec, options));
+        kept.collect::<Vec<_>>().into_iter()
+    };
     Ok(compare_records(
         &left.0,
-        left.1.into_iter(),
+        compared(&left.1),
         &right.0,
-        right.1.into_iter(),
+        compared(&right.1),
         names[0],
         names[1],
         options,
