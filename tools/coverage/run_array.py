@@ -57,6 +57,40 @@ RUN_FRAME = re.compile(
     r"|To get help, see http://broadinstitute\.github\.io/picard/index\.html#GettingHelp"
     r"|\d\d:\d\d:\d\d\.\d{3} INFO  NativeLibraryLoader - .*)\n?")
 
+# Every rewrite of an answer before the two sides are compared, declared here and nowhere else:
+# `note` refuses a rule that is not in this table, so the set stays closed. `decode` reads a
+# container and compares all of what it holds; `mask` sets something aside, and gatk-rs's
+# tools/reports/generate.py counts it against the tool's 100% unless a limit in its
+# tools/reports/limits.json, with its proof, names it. The summary line prints those that fired.
+NORMALISATIONS = {
+    "bgzf-content": ("decode", "a BGZF file compared as the bytes it inflates to (decisions 0001, 0029)"),
+    "program-records": ("mask", "the @PG lines of a BAM's or an interval list's header"),
+    "metrics-command-line": ("mask", "a metrics file's `# <tool> <command line>` line"),
+    "start-time": ("mask", "a metrics file's `# Started on` line"),
+    "line-prefixes": ("mask", "the lines the manifest's strip_line_prefixes names (`##fileDate=`)"),
+    "error-log-time": ("mask", "the time stamp of an htsjdk `Log` line"),
+    "run-frame": ("mask", "the run's banners, memory report and help footer around a log answer"),
+    "stderr-frame": ("mask", "the frame lines around an answer printed on stderr"),
+    "hashset-order": ("mask", "a Java HashSet printed in a refusal, compared as a set"),
+}
+FIRED = set()
+
+
+def note(rule):
+    """Record that a declared normalisation changed something on this run."""
+    if rule not in NORMALISATIONS:
+        raise KeyError(f"undeclared normalisation {rule!r}: declare it in NORMALISATIONS")
+    FIRED.add(rule)
+    return True
+
+
+def noted(rule, before, after):
+    """`after`, noting `rule` when it differs from `before`."""
+    if after != before:
+        note(rule)
+    return after
+
+
 # Values that mean "the argument is absent", so a held-at value carrying one must not be passed.
 ABSENT = {"None", "null", "[]", ""}
 
@@ -311,7 +345,9 @@ def run_oracle(tool, row_args, workdir, on_stdout=False, strip_pg=False, output_
         container=container,
     )
     text = stream_answer(result, on_stdout) if on_stdout else read_output(out_dir, strip_pg, output_name)
-    return result.returncode, text, first_error(result.stderr or result.stdout)
+    # The refusal's line is read only for a refusal: an accepted row compares its output, and reading
+    # its log anyway would report the masks of a line nothing compares.
+    return result.returncode, text, first_error(result.stderr or result.stdout) if result.returncode else ""
 
 
 # The lines Picard's command line wraps every run in on standard error: htsjdk's start-up log
@@ -334,11 +370,10 @@ def stream_answer(result, on_stdout):
         return result.stdout
     # A log line keeps its level, class and message; the second it was written at is dropped, as
     # `first_error` drops it.
-    kept = [
-        LOG_TIME.sub(r"\1\t", line)
-        for line in result.stderr.split("\n")
-        if line and not STDERR_FRAME.match(line)
-    ]
+    lines = [line for line in result.stderr.split("\n") if line]
+    kept = [noted("error-log-time", line, LOG_TIME.sub(r"\1\t", line)) for line in lines if not STDERR_FRAME.match(line)]
+    if len(kept) < len(lines):
+        note("stderr-frame")
     return "\n".join(kept) + "\n" if kept else ""
 
 
@@ -408,11 +443,13 @@ def read_output(out_dir, strip_program_records=False, output_name="output.txt"):
         # from the same place for the same reason, and removes nothing else: every other line,
         # `@HD`, `@SQ`, `@CO` and every interval, is compared as it was written.
         if strip_program_records:
-            text = "".join(
+            text = noted("program-records", text, "".join(
                 line + "\n" for line in text.splitlines() if not line.startswith("@PG\t")
-            )
+            ))
         return text
     payload, kind = decompressed(raw)
+    if kind == "BGZF-CONTENT":
+        note("bgzf-content")
     if output_name.endswith(WRITTEN_AS_IS):
         # A compressed VCF and its tabix index are compared as written. The port deflates them
         # as the reference does (GKL by default, libdeflate under USE_JDK_DEFLATER), and the
@@ -423,7 +460,7 @@ def read_output(out_dir, strip_program_records=False, output_name="output.txt"):
             f"{kind} sha256={hashlib.sha256(payload).hexdigest()} bytes={len(payload)}"
         )
     if strip_program_records:
-        payload = without_program_records(payload)
+        payload = noted("program-records", payload, without_program_records(payload))
     return f"{kind} sha256={hashlib.sha256(payload).hexdigest()} bytes={len(payload)}"
 
 
@@ -483,7 +520,7 @@ def first_error(text):
     # `log.error` and returns 1 (GatherVcfs catches every RuntimeException that way) has that
     # line as its answer, and no two runs share the second. The time field, and only that field,
     # is removed; the level, the class and the whole message are compared as they were written.
-    text = LOG_TIME.sub(r"\1\t", text)
+    text = noted("error-log-time", text, LOG_TIME.sub(r"\1\t", text))
     if text.lstrip().startswith("USAGE:"):
         tail = text.rstrip().split("\n\n")[-1].strip()
         if tail:
@@ -493,7 +530,7 @@ def first_error(text):
             return line.strip()
     # A tool that ran and returned a code (CheckFingerprint's EXIT_CODE_WHEN_EXPECTED_SAMPLE_NOT_FOUND)
     # printed its log between the run's banners; the banners are the clock's, the log the answer.
-    text = RUN_FRAME.sub("", text)
+    text = noted("run-frame", text, RUN_FRAME.sub("", text))
     # Neither a stack trace nor a usage dump: the refusal is whatever was printed last, and a tool
     # that failed two checks printed two lines. Taking only the last one recorded half the answer
     # -- the reference's `FilterSamReads` prints both the argument that does not belong to the
@@ -552,7 +589,7 @@ def run_port(binary, row_args, workdir, on_stdout=False, strip_pg=False, output_
     # afterwards left a message that had been truncated mid-path.
     raw = (result.stderr or result.stdout)
     raw = raw.replace(str(fixtures), "/work/fixtures").replace(str(out_dir), "/work/out")
-    message = first_error(raw)
+    message = first_error(raw) if result.returncode else ""
     # The port ran against host paths because that is where the fixtures were mounted, so a
     # refusal that names its input names a path the reference could never print. MergeSamFiles is
     # the first tool to reproduce one ("Merging with interval but file is not indexed: <file>"),
@@ -581,7 +618,7 @@ UNORDERED = re.compile(r"(Could not find a format with available files for the f
 
 
 def unordered(answer):
-    return UNORDERED.sub(lambda m: m[1] + ", ".join(sorted(m[2].split(", "))), answer)
+    return noted("hashset-order", answer, UNORDERED.sub(lambda m: m[1] + ", ".join(sorted(m[2].split(", "))), answer))
 
 
 def outcome(code, text, error, tool, exit_code_is_a_result=False):
@@ -618,16 +655,13 @@ EXTRA_PREFIXES = []
 
 def canonical(text, tool):
     """Strip the two lines every metrics file carries that no two runs can share."""
-    spec = {
-        "rules": [
-            {
-                "rule": "strip_line_prefixes",
-                "prefixes": [f"# {tool}", "# Started on:", *EXTRA_PREFIXES],
-            }
-        ]
-    }
     payload = "\\n".join(text.split("\n"))
-    return comparator.canonicalize("output", payload, spec["rules"])
+    for rule, prefixes in (("metrics-command-line", [f"# {tool}"]), ("start-time", ["# Started on:"]),
+                           ("line-prefixes", EXTRA_PREFIXES)):
+        if prefixes:
+            stripped = [{"rule": "strip_line_prefixes", "prefixes": list(prefixes)}]
+            payload = noted(rule, payload, comparator.canonicalize("output", payload, stripped))
+    return payload
 
 
 def main(argv):
@@ -806,6 +840,7 @@ def main(argv):
         )
         for message in sorted(rejections):
             print(f"  rejection: {message[:150]}")
+        print(f"  normalised: {','.join(sorted(FIRED)) or 'none'}")
         if len(distinct) == 1 and len(accepted) > 1:
             print(
                 "  every accepted row produced the same output: on this corpus the varied "
