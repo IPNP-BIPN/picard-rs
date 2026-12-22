@@ -28,7 +28,7 @@ use htsjdk_metrics::file::{Histogram, MetricBean, MetricsFile, Value};
 use picard_analysis::collect_independent_replicate_metrics::{
     classify_set, edit_distance, SetClassification,
 };
-use picard_analysis::duplicate_set::duplicate_sets;
+use picard_analysis::duplicate_set::{duplicate_sets, PlaceSpool};
 use picard_analysis::mark_duplicates::{base_quality_score, Options, Record as SetRecord, Span};
 use picard_analysis::metrics_cli::string_tag;
 use picard_analysis::metrics_cli::{absolute, fail, open_input, thrown, Args};
@@ -564,82 +564,106 @@ fn main() {
             // `CountingPairedFilter`: unpaired, or paired with an unmapped mate.
             && (!filter_unpaired || (r.flags & PAIRED != 0 && r.flags & MATE_UNMAPPED == 0))
     };
-    let kept: Vec<BamRecord> = records.filter(|r| wanted(r)).collect();
-    let set_records: Vec<SetRecord> = kept
-        .iter()
-        .map(|record| {
-            let group = string_tag(record, "RG").and_then(|id| {
-                header
-                    .read_groups
-                    .iter()
-                    .position(|g| g.id == id)
-                    .map(|p| (p, &header.read_groups[p]))
-            });
-            let (library, read_group) = match group {
-                Some((p, g)) => (
-                    g.attributes
-                        .get("LB")
-                        .unwrap_or("Unknown Library")
-                        .to_string(),
-                    p as i32,
-                ),
-                None => ("Unknown Library".to_string(), -1),
-            };
-            SetRecord {
-                name: record.read_name.clone(),
-                flags: record.flags,
-                reference_index: record.reference_index,
-                alignment_start: record.alignment_start,
-                span: Span::of(&record.cigar),
-                read_length: record.read_bases.len() as u32,
-                base_quality_score: base_quality_score(&record.base_qualities),
-                mate_reference_index: record.mate_reference_index,
-                library: library.into(),
-                read_group,
-                barcode: None,
-                existing_dt: None,
-                read_group_id: picard_analysis::mark_duplicates::read_group_id(record, &[]),
-                mate_span: match record.tags.find(Tag::new(b"MC")).as_deref() {
-                    Some(TagValue::Str(text)) => htsjdk_bam::text_parse::parse_cigar(text)
-                        .ok()
-                        .as_ref()
-                        .map(Span::of),
-                    _ => None,
-                },
-                mate_alignment_start: record.mate_alignment_start,
-            }
-        })
-        .collect();
+    let set_record = |record: &BamRecord| -> SetRecord {
+        let group = string_tag(record, "RG").and_then(|id| {
+            header
+                .read_groups
+                .iter()
+                .position(|g| g.id == id)
+                .map(|p| (p, &header.read_groups[p]))
+        });
+        let (library, read_group) = match group {
+            Some((p, g)) => (
+                g.attributes
+                    .get("LB")
+                    .unwrap_or("Unknown Library")
+                    .to_string(),
+                p as i32,
+            ),
+            None => ("Unknown Library".to_string(), -1),
+        };
+        SetRecord {
+            name: record.read_name.clone(),
+            flags: record.flags,
+            reference_index: record.reference_index,
+            alignment_start: record.alignment_start,
+            span: Span::of(&record.cigar),
+            read_length: record.read_bases.len() as u32,
+            base_quality_score: base_quality_score(&record.base_qualities),
+            mate_reference_index: record.mate_reference_index,
+            library: library.into(),
+            read_group,
+            barcode: None,
+            existing_dt: None,
+            read_group_id: picard_analysis::mark_duplicates::read_group_id(record, &[]),
+            mate_span: match record.tags.find(Tag::new(b"MC")).as_deref() {
+                Some(TagValue::Str(text)) => htsjdk_bam::text_parse::parse_cigar(text)
+                    .ok()
+                    .as_ref()
+                    .map(Span::of),
+                _ => None,
+            },
+            mate_alignment_start: record.mate_alignment_start,
+        }
+    };
     // `DuplicateSetIterator` sorts the records by `SAMRecordDuplicateComparator`, whose every
     // comparison first asks each record for its mate's unclipped coordinate, and that needs the
     // MC tag of a paired record whose mate is mapped. Any such record without one throws as soon
     // as the sort reaches it: the second record first (TimSort's first comparison is `a[1]` against
     // `a[0]`), then the first, then the rest in order. One record alone is never compared.
-    if kept.len() > 1 {
-        let order = std::iter::once(1)
-            .chain(std::iter::once(0))
-            .chain(2..kept.len());
-        if let Some(at) = order.into_iter().find(|&at| {
-            let r = &kept[at];
-            r.flags & PAIRED != 0
-                && r.flags & (UNMAPPED | MATE_UNMAPPED) == 0
-                && !r.tags.contains(Tag::new(b"MC"))
-        }) {
-            // The record as SAM, every tag included: read again whole, as the held one is not.
-            let whole = open_input(&input)
-                .into_iter()
-                .filter(|r| wanted(r))
-                .nth(at)
-                .expect("the same records");
-            thrown(&format!(
-                "htsjdk.samtools.SAMException: Mate CIGAR (Tag MC) not found: {}",
-                picard_analysis::view_sam::sam_string(&header, &whole)
-            ));
+    let mut missing: Option<usize> = None;
+    let mut count = 0;
+    // The sets are cut a place at a time, each record encoded as a BAM holds it until then.
+    let libraries = (header.read_groups.iter())
+        .filter_map(|group| group.attributes.get("LB"))
+        .chain(["Unknown Library"])
+        .map(std::sync::Arc::from);
+    let argv: Vec<String> = picard_analysis::args::process().into_iter().collect();
+    let mut spool = PlaceSpool::new(libraries.collect(), &argv).unwrap_or_else(|e| fail(&e));
+    let mut encoded = Vec::new();
+    let mut records = records.lend();
+    while let Some(record) = records.next_record() {
+        if !wanted(record) {
+            continue;
         }
+        if record.flags & PAIRED != 0
+            && record.flags & (UNMAPPED | MATE_UNMAPPED) == 0
+            && !record.tags.contains(Tag::new(b"MC"))
+            && (missing.is_none() || count == 1)
+        {
+            missing = Some(count);
+        }
+        encoded.clear();
+        (record.encode_with_bin_into(0, &mut encoded)).unwrap_or_else(|e| fail(&format!("{e:?}")));
+        (spool.add(count, &set_record(record), &encoded)).unwrap_or_else(|e| fail(&e.to_string()));
+        count += 1;
     }
-    let sets = duplicate_sets(&set_records, &Options::default());
+    drop(records);
+    if let Some(at) = missing.filter(|_| count > 1) {
+        // The record as SAM, every tag included: read again whole, as the held one is not.
+        let whole = open_input(&input)
+            .into_iter()
+            .filter(|r| wanted(r))
+            .nth(at)
+            .expect("the same records");
+        thrown(&format!(
+            "htsjdk.samtools.SAMException: Mate CIGAR (Tag MC) not found: {}",
+            picard_analysis::view_sam::sam_string(&header, &whole)
+        ));
+    }
+    let places = spool.places().unwrap_or_else(|e| fail(&e.to_string()));
+    let sets = places.flat_map(|place| {
+        let place = place.unwrap_or_else(|e| fail(&e.to_string()));
+        let read = |&at: &usize| match BamRecord::decode(&place.kept[at]) {
+            Ok(Some((record, _))) => record,
+            other => fail(&format!("spilled record: {other:?}")),
+        };
+        (duplicate_sets(&place.records, &Options::default()).iter())
+            .map(|set| set.iter().map(read).collect())
+            .collect::<Vec<Vec<BamRecord>>>()
+    });
     // `ProgressLogger.record` on the first set takes the count modulo the interval.
-    if args.int("PROGRESS_STEP_INTERVAL", 100_000) == 0 && !sets.is_empty() {
+    if args.int("PROGRESS_STEP_INTERVAL", 100_000) == 0 && count > 0 {
         thrown("java.lang.ArithmeticException: / by zero");
     }
 
@@ -656,9 +680,8 @@ fn main() {
     let mut new_locus = false;
     let mut examined = 0i64;
 
-    'set: for set in &sets {
-        let reads: Vec<&BamRecord> = set.iter().map(|i| &kept[*i]).collect();
-        let rep = reads[0];
+    'set: for reads in sets {
+        let rep = &reads[0];
         let rep_interval = QueryInterval {
             reference: rep.reference_index,
             start: rep.alignment_start,
