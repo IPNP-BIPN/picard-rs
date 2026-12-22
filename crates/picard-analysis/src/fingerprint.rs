@@ -1822,7 +1822,7 @@ pub fn fingerprint_sam_file(
     make: &dyn Fn(&HaplotypeMap, usize) -> Probs,
     add: &dyn Fn(&mut Probs, &Snp, u8, u8),
 ) -> Result<Vec<(IdDetails, Fingerprint)>, String> {
-    let input = crate::metrics_cli::open_input(path).keeping_tags(&[b"RG"]);
+    let input = crate::metrics_cli::open_input(path);
     fingerprint_sam_input(input, path, map, options, random, make, add)
 }
 
@@ -1906,28 +1906,31 @@ pub fn fingerprint_sam_input(
     // base-quality cutoff. Only the reads that show a base are kept: their name and read group.
     let mut piles: Vec<Vec<Observed>> = (0..loci.len()).map(|_| Vec::new()).collect();
     // shortcut: u32 read numbers, so at most 4G reads that show a base; widen if one ever has more.
-    let mut reads: Vec<(NameHash, Option<u32>)> = Vec::new();
+    let mut names: Vec<NameHash> = Vec::new();
+    // The place of each one's read group in the header, `NO_GROUP` where that has not got it.
+    const NO_GROUP: u32 = u32::MAX;
+    let mut group_of: Vec<u32> = Vec::new();
     // The names of the reads with no group of the header's, which a refusal prints.
     let mut ungrouped: foldhash::HashMap<u32, Box<str>> = foldhash::HashMap::default();
-    let mut look = |r: &htsjdk_bam::record::BamRecord| {
+    // Whether a record, whose tags are not looked at, shows a base, as the read of that number.
+    let mut shows = |r: &htsjdk_bam::record::BamRecord, read: u32| {
         let filtered = if options.allow_duplicates {
             r.flags & 0x100 != 0
         } else {
             r.flags & (0x100 | 0x800 | 0x400) != 0
         };
         if filtered || r.flags & 0x4 != 0 || r.mapping_quality < options.min_mapping_quality {
-            return;
+            return false;
         }
         let Some(&on) = usize::try_from(r.reference_index)
             .ok()
             .and_then(|i| by_reference.get(i))
         else {
-            return;
+            return false;
         };
         if on.is_empty() {
-            return;
+            return false;
         }
-        let read = reads.len() as u32;
         let mut shown = false;
         let mut position = r.alignment_start;
         let mut offset = 0usize;
@@ -1961,17 +1964,21 @@ pub fn fingerprint_sam_input(
                 _ => {}
             }
         }
-        if shown {
-            // The header's read group, by its place, which is its place among `groups` too.
-            let read_group = r.tags.with_str(htsjdk_bam::tag::Tag::new(b"RG"), |id| {
-                header.read_groups.iter().position(|g| Some(&*g.id) == id)
-            });
-            if read_group.is_none() {
-                ungrouped.insert(read, r.read_name.as_str().into());
-            }
-            reads.push((hash_name(&r.read_name), read_group.map(|at| at as u32)));
-        }
+        shown
     };
+    let mut note = |r: &htsjdk_bam::record::BamRecord| {
+        // The header's read group, by its place, which is its place among `groups` too.
+        let read_group = r.tags.with_str(htsjdk_bam::tag::Tag::new(b"RG"), |id| {
+            header.read_groups.iter().position(|g| Some(&*g.id) == id)
+        });
+        if read_group.is_none() {
+            ungrouped.insert(names.len() as u32, r.read_name.as_str().into());
+        }
+        names.push(hash_name(&r.read_name));
+        group_of.push(read_group.map_or(NO_GROUP, |at| at as u32));
+        names.len() as u32
+    };
+    let mut read = 0;
     // `SamLocusIterator` reads an indexed file by its regions; the filters above stand either way.
     // It costs more a record than the whole file does, so only for a part of it.
     let index = |c: &str| dictionary.iter().position(|d| d.name == c);
@@ -1986,15 +1993,32 @@ pub fn fingerprint_sam_input(
             query.compressed_bytes() < whole / 2
         });
     match query {
-        Some(query) => query.for_each(|record| look(&record)),
+        Some(query) => query.for_each(|record| {
+            if shows(&record, read) {
+                read = note(&record);
+            }
+        }),
         None => {
-            let mut records = records.lend();
-            while let Some(record) = records.next_record() {
-                look(record);
+            // Few reads show a base, and only of those is the read group asked for.
+            let mut records = records.keeping_tags(&[]).lend_encoded(true);
+            while let Some(mut lent) = records.next_encoded() {
+                if shows(lent.record, read) {
+                    read = note(&lent.take_whole());
+                }
             }
         }
     }
-    let mut used: foldhash::HashSet<NameHash> = foldhash::HashSet::default();
+    // A number for each name, in the place of its hash: that of one of the reads that have it.
+    let mut by_name: Vec<u32> = (0..read).collect();
+    by_name.sort_unstable_by_key(|&read| names[read as usize]);
+    let mut name_of = vec![0; by_name.len()];
+    for same in by_name.chunk_by(|&a, &b| names[a as usize] == names[b as usize]) {
+        for &read in same {
+            name_of[read as usize] = same[0];
+        }
+    }
+    drop((names, by_name));
+    let mut used = vec![false; name_of.len()];
     let mut found = false;
     for ((contig, pos), pile) in loci.iter().zip(&piles) {
         let (block, snp) = map.at(contig, *pos).expect("a map locus");
@@ -2006,7 +2030,8 @@ pub fn fingerprint_sam_input(
         };
         for i in chosen {
             let rec = &pile[i];
-            let (name, rg) = reads[rec.read as usize];
+            let read = rec.read as usize;
+            let rg = Some(group_of[read]).filter(|&at| at != NO_GROUP);
             if rg.is_none() && !groups.iter().any(|(g, _, _)| g.is_none()) {
                 if options.strict {
                     // `createUnknownFP` logs the exception before it throws it.
@@ -2022,7 +2047,7 @@ pub fn fingerprint_sam_input(
                 groups.push((None, details, fp));
             }
             found = true;
-            if used.insert(name) {
+            if !std::mem::replace(&mut used[name_of[read] as usize], true) {
                 let at = match rg {
                     Some(at) => at as usize,
                     None => groups
