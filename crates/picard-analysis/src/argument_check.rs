@@ -332,15 +332,18 @@ pub fn refused_word(tool: &str, args: &[String]) -> Option<Answer> {
     }
     if !dashed {
         // No `-` word and no `NAME=value`: Barclay's parser, and only bare words are left for it to
-        // refuse.
-        let word = args.first().filter(|_| !declared.positional)?;
+        // refuse, joined as `Collectors.joining("{", ",", "}")` does, whose delimiter comes first.
+        if args.is_empty() || declared.positional {
+            return None;
+        }
+        let words = args.join("{");
         let recorded = probe(tool, "word")?;
         let message = "picard_rs_probe";
         let (before, after) = recorded.stderr.rsplit_once(message)?;
         return Some(Answer {
             exit: recorded.exit,
             stdout: recorded.stdout,
-            stderr: format!("{before}{word}{after}"),
+            stderr: format!("{before}{words}{after}"),
         });
     }
     barclay(tool, &declared, args)
@@ -742,6 +745,17 @@ mod tests {
         assert!(!is_legacy_style(&words(&[])));
         assert!(!is_legacy_style(&words(&["I=x", "--O", "y"])));
         assert!(!is_legacy_style(&words(&["--INPUT", "x"])));
+    }
+
+    /// CollectIlluminaBasecallingMetricsTest.testNonIndexedRunLane1, whose arguments come out of the
+    /// extraction as four bare words: CommandLineArgumentParser.java:516 in Barclay 5.0.0.
+    #[test]
+    fn stray_words_are_joined_by_a_brace() {
+        let answer = refused_word("CollectIlluminaBasecallingMetrics", &words(&["null"; 4]));
+        assert!(answer.expect("refused").stderr.ends_with(
+            "\nIllegal argument value: Positional arguments were provided \
+             ',null{null{null{null}' but no positional argument is defined for this tool.\n"
+        ));
     }
 
     #[test]
