@@ -1347,6 +1347,35 @@ impl Lent {
         self.taken.is_some()
     }
 
+    /// [`Self::next_encoded`], for a reading that is to say nothing: `None` at a record that would be
+    /// refused or warned about, and where the file cannot be read on.
+    pub fn next_silently(&mut self) -> Option<Option<AsRead<'_>>> {
+        self.lent += 1;
+        match &mut self.records {
+            Records::Stream(streaming, validator) => {
+                if !streaming.advance().ok()? {
+                    return Some(None);
+                }
+                let passes = streaming.current.records[streaming.at - 1].passes;
+                if let Some(validator) = validator {
+                    passes.then(|| validator.skip())?;
+                }
+            }
+            Records::Decoded(records, validator) => {
+                let Some(record) = records.next() else {
+                    return Some(None);
+                };
+                if let Some(validator) = validator {
+                    validator.passes(&record).then(|| validator.skip())?;
+                }
+                self.taken = Some(record);
+            }
+            // Its reader says what it has to by itself.
+            Records::Cram(_) => return None,
+        }
+        Some(Some(self.current()))
+    }
+
     /// The record the last [`Self::advance`] moved to.
     pub fn head(&self) -> &BamRecord {
         match (&self.taken, &self.records) {

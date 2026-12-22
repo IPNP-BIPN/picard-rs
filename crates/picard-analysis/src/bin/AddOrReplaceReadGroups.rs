@@ -37,7 +37,7 @@ use std::io::Read;
 
 use htsjdk_bam::tag::{Tag, TagValue};
 use htsjdk_bam::text_parse::ValidationStringency;
-use picard_analysis::add_or_replace_read_groups::{replace_and_stamp, Options};
+use picard_analysis::add_or_replace_read_groups::{replace_and_stamp, stamp, Options};
 use picard_analysis::args::arg;
 use picard_analysis::sort_sam::{
     mate_cigar_check, mate_cigar_refusal, sorting_args, MateCigarCheck, RequestedOrder, Sorting,
@@ -121,14 +121,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // `unsorted` is written straight through whatever `presorted` says; every other order sorts
     // when the requested order is not the one the input already claims.
-    // The RG tag `replace_and_stamp` sets on every record.
-    let stamp = [(Tag::new(b"RG"), Some(TagValue::Str(opts.rgid.clone())))];
+    // [`stamp`], on a record's bytes.
+    let edits = [(Tag::new(b"RG"), Some(TagValue::Str(opts.rgid.clone())))];
     let sort =
         (!presorted && output_order != "unsorted").then(|| RequestedOrder::parse(&output_order));
     let out = match sort {
         Some(Some(RequestedOrder::Duplicate)) => {
+            // The refusal shows the read as it is sorted, with its new group.
             let checks: Vec<MateCigarCheck> = records
-                .map(|record| mate_cigar_check(&record, &header))
+                .map(|mut record| {
+                    stamp(&mut record, &opts);
+                    mate_cigar_check(&record, &header)
+                })
                 .collect();
             if let Some(message) = mate_cigar_refusal(&checks) {
                 eprintln!("Exception in thread \"main\" htsjdk.samtools.SAMException: {message}");
@@ -145,7 +149,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let sorting = Sorting::new(order, &output, &header, sorting_args(&args)?);
             let records = records.keeping_tags(&[b"HI"]).without_sequences();
             let (sorted, _) = sorting.pour(records, (), |_, read, sorting| {
-                sorting.put_edited(read, &stamp)
+                sorting.put_edited(read, &edits)
             })?;
             let mut out = Output::create(&output, &header, false)?;
             sorted.write_to(&mut out)?;
@@ -178,7 +182,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let mut out = Output::create(&output, &header, false)?;
             let records = records.keeping_tags(&[]).without_sequences();
             out.pour(records, true, (), |_, read, out| {
-                out.put_edited(read, &stamp)
+                out.put_edited(read, &edits)
             })?;
             out
         }

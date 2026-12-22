@@ -30,6 +30,7 @@
 //!   the sorted records are written; queryname and unsorted output is written as the records are
 //!   merged, with whatever tags the aligner gave them.
 
+use std::cell::Cell;
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::error::Error;
@@ -54,7 +55,7 @@ use picard_analysis::metrics_cli::{
 use picard_analysis::rewrite::{Put, Thrown};
 use picard_analysis::set_nm_md_and_uq_tags::{fixed_tags, Options as NmOptions};
 use picard_analysis::sort_sam::{SortOrder, SortedRecords, Sorting, DEFAULT_MAX_RECORDS_IN_RAM};
-use picard_analysis::stream_output::Output;
+use picard_analysis::stream_output::{goes_to_a_file, Output};
 
 const TOOL: &str = "MergeBamAlignment";
 
@@ -1691,10 +1692,20 @@ struct Fragments<'a> {
     next_aligned: Option<Hits>,
     /// Whether the last one took it.
     taken: bool,
+    /// Whether one of the two ended before its end: [`Source::records`].
+    unclean: &'a Cell<bool>,
 }
 
 impl Fragments<'_> {
     fn next(&mut self) -> Result<Option<Fragment>, Failure> {
+        let next = self.read();
+        if self.unclean.get() {
+            return Err(Failure::Other("a record to speak of".to_string()));
+        }
+        next
+    }
+
+    fn read(&mut self) -> Result<Option<Fragment>, Failure> {
         if std::mem::take(&mut self.taken) {
             self.next_aligned = self.aligned.next(self.aligned_header)?;
         }
@@ -1917,7 +1928,6 @@ fn clip_3prime_end_of_read_maybe_hard(
     clip_3prime_end_of_read(rec, clip_from, hard)
 }
 
-/// Where a merge pass ended up.
 /// Where a pass reads records from: the file again, or the records already held.
 enum Source {
     /// The path, and whether [`Input::open`] streamed it.
@@ -1926,36 +1936,37 @@ enum Source {
 }
 
 impl Source {
-    fn records(&self) -> Box<dyn Iterator<Item = BamRecord> + '_> {
-        match self {
-            Source::File(path, streamed) => Box::new(
-                Input::reopen(path, *streamed)
-                    .unwrap_or_else(|e| fail(&e.message()))
-                    .into_iter(),
-            ),
-            Source::Held(records) => Box::new(records.iter().cloned()),
-        }
-    }
-}
-
-impl Source {
-    /// [`Self::records`] for a tool that writes none as it was read, each over one of `spares`, its
-    /// tags held as [`Editor::merged`] takes them: those `wanted`, or where that cannot be, all.
-    fn records_with<'a>(
+    /// The records, just as they were read, or for a tool that writes none like that each over one
+    /// of `spares`, its tags held as [`Editor::merged`] takes them: those `wanted`, or where that
+    /// cannot be, all. A pass with an `unclean` is to say nothing: it sets that at a record there is
+    /// something to say of, and the records end there.
+    fn records<'a>(
         &'a self,
         spares: &Spares,
-        wanted: impl Fn([u8; 2]) -> bool + 'a,
+        wanted: Option<impl Fn([u8; 2]) -> bool + 'a>,
+        unclean: Option<&'a Cell<bool>>,
     ) -> Box<dyn Iterator<Item = BamRecord> + 'a> {
-        let Source::File(path, true) = self else {
-            return self.records();
+        let (path, streamed) = match self {
+            Source::File(path, streamed) => (path, *streamed),
+            Source::Held(records) => return Box::new(records.iter().cloned()),
         };
-        let input = Input::reopen(path, true).unwrap_or_else(|e| fail(&e.message()));
-        let (_, records) = input.keeping_tags(&[]).into_parts();
-        let mut records = records.lend_encoded(true);
+        let mut input = Input::reopen(path, streamed).unwrap_or_else(|e| fail(&e.message()));
+        if wanted.is_some() {
+            input = input.keeping_tags(&[]);
+        }
+        let mut records = input.into_parts().1.lend_encoded(wanted.is_some());
         let (mut editor, spares) = (Editor::default(), spares.clone());
         Box::new(std::iter::from_fn(move || {
-            let mut read = records.next_encoded()?;
-            let Some(tags) = read.bytes().and_then(|bytes| editor.tags(bytes, &wanted)) else {
+            let read = match unclean {
+                None => records.next_encoded(),
+                Some(unclean) => records.next_silently().unwrap_or_else(|| {
+                    unclean.set(true);
+                    None
+                }),
+            };
+            let mut read = read?;
+            let edited = wanted.as_ref().zip(read.bytes());
+            let Some(tags) = edited.and_then(|(wanted, bytes)| editor.tags(bytes, wanted)) else {
                 return Some(read.take_whole());
             };
             let mut record = spares.take();
@@ -2132,7 +2143,8 @@ impl Sink {
 }
 
 /// `mergeAlignment`, once. `force_sort` is the second attempt's queryname sort of the aligned
-/// reads.
+/// reads. A `quick` one shares the reads out among threads, without the tags that nothing asks for,
+/// and fails without a word where there is anything to be said.
 #[allow(clippy::too_many_arguments)]
 fn merge_pass(
     merger: &mut Merger,
@@ -2145,16 +2157,17 @@ fn merge_pass(
     force_sort: bool,
     output: &str,
     spill: &Spill,
-    shared: bool,
-) -> Result<Option<Sink>, Failure> {
+    quick: bool,
+) -> Result<Sink, Failure> {
     let settings = merger.settings;
     merger.header.read_groups = unmapped_header.read_groups.clone();
 
     // `getQuerynameSortedAlignedRecords`, then the gap filter.
-    let spares = Spares::default();
+    let (spares, unclean) = (Spares::default(), Cell::new(false));
+    let silently = quick.then_some(&unclean);
     // The hits are picked by their `HI`, and `OA` has their `NM`.
-    let looked_at = |name| [*b"HI", *b"NM"].contains(&name) || settings.transfers(name);
-    let mut stream = aligned.records_with(&spares, looked_at);
+    let looked_at = |name| !quick || [*b"HI", *b"NM"].contains(&name) || settings.transfers(name);
+    let mut stream = aligned.records(&spares, Some(looked_at), silently);
     if force_sort {
         let mut sorting = spill.collection(SortOrder::Queryname, aligned_header);
         for rec in stream {
@@ -2220,26 +2233,19 @@ fn merge_pass(
     };
 
     // A read that nothing is set on goes out as it came.
-    let unmapped = if merger.program_id.is_some() && settings.add_pg_tag {
-        unmapped.records_with(&spares, |_| true)
-    } else {
-        unmapped.records()
-    };
+    let edited = merger.program_id.is_some() && settings.add_pg_tag;
+    let unmapped = unmapped.records(&spares, edited.then_some(|_| true), silently);
     let mut fragments = Fragments {
         unmapped,
         aligned: iterator,
         aligned_header,
         next_aligned,
         taken: false,
+        unclean: &unclean,
     };
-    if shared {
-        return Ok(Sink::filled(
-            sink,
-            merger,
-            &mut fragments,
-            aligned_header,
-            &spares,
-        ));
+    if quick && cores() > 1 {
+        let filled = Sink::filled(sink, merger, &mut fragments, aligned_header, &spares);
+        return filled.ok_or_else(|| Failure::Other("not all of it can be shared out".to_string()));
     }
     let (mut sink, mut editor) = (sink(), Editor::default());
     while let Some(fragment) = fragments.next()? {
@@ -2247,7 +2253,7 @@ fn merge_pass(
         let hits = merger.merge(&mut editor, fragment, aligned_header, add)?;
         (hits.into_iter().flat_map(Hits::into_records)).for_each(|rec| spares.give(rec));
     }
-    Ok(Some(sink))
+    Ok(sink)
 }
 
 /// `SAMSequenceDictionary.mergeDictionaries(aligned, reference, [M5, LN])`.
@@ -2935,11 +2941,14 @@ fn main() {
         program_id,
         places: Vec::new(),
     };
+    // Records in coordinate order are written when all are merged, any others as they come: an output
+    // that is not a file cannot be begun again.
+    let twice = settings.sort_order == "coordinate" || goes_to_a_file(&output);
     let mut merge = |force_sort: bool| -> Result<Sink, Failure> {
         let random = picker.random.clone();
-        for shared in [cores() > 1, false] {
+        let mut pass = |quick: bool| {
             picker.random = random.clone();
-            let sink = merge_pass(
+            merge_pass(
                 &mut merger,
                 &mut picker,
                 &unmapped_header,
@@ -2950,13 +2959,15 @@ fn main() {
                 force_sort,
                 &output,
                 &spill,
-                shared,
-            )?;
-            if let Some(sink) = sink {
-                return Ok(sink);
-            }
+                quick,
+            )
+        };
+        // What is thrown may show a read with every tag it has, and comes after what is said of the
+        // reads before it: both are for a pass in turn over all of each.
+        match twice.then(|| pass(true)) {
+            Some(Ok(sink)) => Ok(sink),
+            _ => pass(false),
         }
-        unreachable!("a merge in turn has an answer")
     };
     let mut result = merge(false);
     if let Err(Failure::IllegalState(_)) = result {

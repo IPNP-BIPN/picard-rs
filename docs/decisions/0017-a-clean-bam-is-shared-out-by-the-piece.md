@@ -35,6 +35,11 @@ not decode or does not pass validation in silence, or records out of the order t
 threads give up, what they wrote is taken back, and the file is read again from the start by the
 code that was there, which gives the message, and leaves the files, that it always did.
 
+MergeBamAlignment reads its two files in turn and merges the reads on every thread. That pass is
+silent: at a record that validation has something to say of, or a read that is refused, the merge
+begins again in turn, with all the tags of each read. An output that goes to a pipe as the reads are
+merged cannot be begun again, so there the merge is in turn from the start.
+
 ## What it relies on
 
 Sums that do not depend on their order. Counts are integers. Where Picard adds up doubles that are
@@ -44,6 +49,10 @@ the end.
 `tests/shared_out.rs` holds all of it to account: each tool runs on a BAM and on the text of the same
 records, which is read in turn, and has to make the same files. On its first run it found that this
 work had left DownsampleSam counting no bases in its METRICS_FILE, which no golden had shown.
+
+A tool decodes only the tags and the bases it looks at, but a refusal shows a read whole, and as the
+tool has changed it by then. `tests/what_is_said.rs` has the tools that show one. The covering arrays in
+CI found two of them that did not, AddOrReplaceReadGroups and MergeBamAlignment.
 
 ## The measurement
 
