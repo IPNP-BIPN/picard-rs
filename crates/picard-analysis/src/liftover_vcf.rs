@@ -2,7 +2,10 @@
 //! `SortingCollection` the tool writes its output through. The tool itself is
 //! `bin/LiftoverVcf.rs`.
 
-use std::sync::Mutex;
+use std::fs::File;
+use std::io::{BufReader, BufWriter, Seek};
+use std::os::unix::fs::FileExt;
+use std::sync::{Arc, Mutex};
 
 /// `VCFEncoder.formatVCFDouble`, which is how a computed number reaches the file.
 pub fn format_vcf_double(value: f64) -> String {
@@ -27,7 +30,24 @@ pub struct LineSpool {
     max_records_in_ram: usize,
     tmp_dir: std::path::PathBuf,
     ram: Lines,
-    runs: Vec<std::fs::File>,
+    runs: Vec<Stretch>,
+}
+
+/// A sorted run in the file that those of a spool are in, one after the other: what is still to be
+/// read of it.
+struct Stretch {
+    file: Arc<File>,
+    at: u64,
+    end: u64,
+}
+
+impl std::io::Read for Stretch {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        let length = buffer.len().min((self.end - self.at) as usize);
+        let read = self.file.read_at(&mut buffer[..length], self.at)?;
+        self.at += read as u64;
+        Ok(read)
+    }
 }
 
 /// Where a line is to go: its contig and its start.
@@ -150,22 +170,33 @@ impl LineSpool {
             write_spilled(&mut run, line)?;
         }
         self.ram.clear();
-        self.runs.push(rewound(run)?);
+        self.end_run(run)?;
         if self.runs.len() == MAX_OPEN_RUNS {
             let mut merged = SpoolLines::merge(std::mem::take(&mut self.runs))?;
             let mut run = self.new_run()?;
             while let Some(line) = merged.next_held()? {
                 write_spilled(&mut run, line)?;
             }
-            self.runs.push(rewound(run)?);
+            self.end_run(run)?;
         }
         Ok(())
     }
 
-    /// A file of its own for sorted lines.
-    fn new_run(&self) -> std::io::Result<std::io::BufWriter<std::fs::File>> {
-        let file = unlinked_file(&self.tmp_dir)?;
-        Ok(std::io::BufWriter::with_capacity(1 << 17, file))
+    /// What sorted lines are written to: the end of the file that the other runs are in.
+    fn new_run(&self) -> std::io::Result<BufWriter<Arc<File>>> {
+        let file = match self.runs.last() {
+            Some(run) => Arc::clone(&run.file),
+            None => Arc::new(unlinked_file(&self.tmp_dir)?),
+        };
+        Ok(BufWriter::with_capacity(1 << 17, file))
+    }
+
+    fn end_run(&mut self, run: BufWriter<Arc<File>>) -> std::io::Result<()> {
+        let mut file = run.into_inner().map_err(|e| e.into_error())?;
+        let at = self.runs.last().map_or(0, |run| run.end);
+        let end = file.stream_position()?;
+        self.runs.push(Stretch { file, at, end });
+        Ok(())
     }
 
     /// `doneAdding` and `iterator`: the lines in order, from RAM when nothing spilled.
@@ -194,20 +225,12 @@ fn write_spilled(
     run.write_all(line)
 }
 
-/// A written run, to be read from its start.
-fn rewound(run: std::io::BufWriter<std::fs::File>) -> std::io::Result<std::fs::File> {
-    use std::io::Seek;
-    let mut file = run.into_inner().map_err(|e| e.into_error())?;
-    file.seek(std::io::SeekFrom::Start(0))?;
-    Ok(file)
-}
-
 /// A file in `tmp_dir` that is gone once it is closed.
-pub fn unlinked_file(tmp_dir: &std::path::Path) -> std::io::Result<std::fs::File> {
+pub fn unlinked_file(tmp_dir: &std::path::Path) -> std::io::Result<File> {
     static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let path = tmp_dir.join(format!("picard-rs.{}.{n}.tmp", std::process::id()));
-    let file = std::fs::File::options()
+    let file = File::options()
         .read(true)
         .write(true)
         .create_new(true)
@@ -217,13 +240,13 @@ pub fn unlinked_file(tmp_dir: &std::path::Path) -> std::io::Result<std::fs::File
     Ok(file)
 }
 
-/// How many runs are open at once. Merging the runs so far into one gives the same order, since
+/// How many runs are read at once. Merging the runs so far into one gives the same order, since
 /// they all come before the runs still to come.
 const MAX_OPEN_RUNS: usize = 256;
 
 /// A run on its way back, and the line it is at.
 pub struct Run {
-    file: std::io::BufReader<std::fs::File>,
+    file: BufReader<Stretch>,
     line: Vec<u8>,
 }
 
@@ -261,12 +284,12 @@ pub enum SpoolLines {
 }
 
 impl SpoolLines {
-    fn merge(runs: Vec<std::fs::File>) -> std::io::Result<SpoolLines> {
+    fn merge(runs: Vec<Stretch>) -> std::io::Result<SpoolLines> {
         let mut heap = std::collections::BinaryHeap::new();
         let mut open = Vec::new();
-        for (index, file) in runs.into_iter().enumerate() {
+        for (index, run) in runs.into_iter().enumerate() {
             let mut run = Run {
-                file: std::io::BufReader::with_capacity(1 << 15, file),
+                file: BufReader::with_capacity(1 << 15, run),
                 line: Vec::new(),
             };
             if let Some(place) = run.next_line()? {
@@ -312,7 +335,7 @@ impl SpoolLines {
 
 #[cfg(test)]
 mod tests {
-    use super::LineSpool;
+    use super::{Arc, LineSpool};
 
     fn drain(spool: LineSpool) -> Vec<String> {
         let mut lines = spool.into_lines().unwrap();
@@ -331,6 +354,9 @@ mod tests {
                 .add(contig as u32, start as i64, &[line.as_bytes()])
                 .unwrap();
         }
+        // As many spools as there are cores would else run out of file handles.
+        let one = &spool.runs[0].file;
+        assert!(spool.runs.iter().all(|run| Arc::ptr_eq(&run.file, one)));
         let mut expected: Vec<usize> = (0..600).collect();
         expected.sort_by_key(|i| key(*i));
         let expected: Vec<String> = expected.iter().map(usize::to_string).collect();
