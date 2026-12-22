@@ -40,8 +40,8 @@ use htsjdk_vcf::header::{Cardinality, HeaderLine, LineType, VcfHeader};
 use htsjdk_vcf::variant::{Genotype, Value, VariantContext};
 use picard_analysis::metrics_cli::{absolute, thrown, Args};
 use picard_analysis::vcf_io::{
-    add_other_meta_data_line, header_dictionary, is_compressed_vcf, thrown as write_thrown, Record,
-    VcfReader, VcfWriter,
+    add_other_meta_data_line, header_dictionary, is_bcf, is_compressed_vcf, thrown as write_thrown,
+    Record, VcfReader, VcfWriter,
 };
 
 /// Java's `String.split(regex)` for a one-character pattern: trailing empty strings removed.
@@ -208,17 +208,13 @@ fn put(pairs: &mut Vec<(String, Value)>, key: &str, value: Value) {
 
 /// One iteration of `writeVcf`'s loop: the merged record, or why it threw.
 fn merge_record(
-    vc: &VariantContext,
+    mut merged: VariantContext,
     thresholds: &HashMap<String, [String; 2]>,
     calls: &HashMap<String, String>,
 ) -> Result<VariantContext, String> {
-    let mut merged = vc.clone();
-    if let Some([x, y]) = thresholds.get(&vc.id) {
-        put(&mut merged.attributes, "zthresh_X", Value::Str(x.clone()));
-        put(&mut merged.attributes, "zthresh_Y", Value::Str(y.clone()));
-    }
-    let original = vc
-        .genotypes
+    let genotypes = std::mem::take(&mut merged.genotypes);
+    let vc = &merged;
+    let original = genotypes
         .first()
         .ok_or("java.lang.IndexOutOfBoundsException: Index 0 out of bounds for length 0")?;
 
@@ -282,6 +278,10 @@ fn merge_record(
         }
     }
     merged.genotypes = vec![genotype].into();
+    if let Some([x, y]) = thresholds.get(&merged.id) {
+        put(&mut merged.attributes, "zthresh_X", Value::Str(x.clone()));
+        put(&mut merged.attributes, "zthresh_Y", Value::Str(y.clone()));
+    }
 
     // `calculateChromosomeCounts(builder, false)`.
     let counts = calculate_chromosome_counts(&merged, false, &[]);
@@ -381,24 +381,31 @@ fn run(args: &Args, output: &str) -> Result<(), String> {
     let mut failure = None;
     while let Some(record) = vcf.try_next() {
         let record = record?;
-        let merged = match merge_record(&record.variant, &thresholds, &calls) {
+        let merged = match merge_record(record.variant, &thresholds, &calls) {
             Ok(merged) => merged,
             Err(e) => {
                 failure = Some(e);
                 break;
             }
         };
-        if let Err(e) = encoder.encode(&merged) {
-            failure = Some(format!("java.lang.IllegalStateException: {e:?}"));
-            break;
-        }
-        let record = Record {
-            variant: merged,
-            lazy_genotypes: None,
-            fully_decoded: false,
-            raw: None,
+        let line = match encoder.encode(&merged) {
+            Ok(line) => line,
+            Err(e) => {
+                failure = Some(format!("java.lang.IllegalStateException: {e:?}"));
+                break;
+            }
         };
-        if let Err(e) = writer.add(&record).or_else(write_thrown) {
+        let added = if is_bcf(output) {
+            writer.add(&Record {
+                variant: merged,
+                lazy_genotypes: None,
+                fully_decoded: false,
+                raw: None,
+            })
+        } else {
+            writer.add_line(&line, merged.stop)
+        };
+        if let Err(e) = added.or_else(write_thrown) {
             return refuse(&mut vcf, format!("{e}"));
         }
     }
