@@ -33,15 +33,35 @@
 use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::error::Error;
+use std::sync::OnceLock;
 
+use htsjdk_bam::coordinate;
+use htsjdk_bam::header::SamHeader;
+use htsjdk_bam::record::BamRecord;
+use htsjdk_bam::tag::{Tag, TagValue};
 use htsjdk_metrics::file::{MetricBean, Value};
 
+use crate::bam_edit::TagEdit;
+use crate::bam_pieces::{Lending, Reading};
+use crate::bam_stream::{Kept, Records};
 use crate::duplicate_set::{
-    compare, duplicate_sets, library_ids, read_coordinate, track_set, SetMarking,
+    compare, duplicate_sets, library_ids, read_coordinate, set_coordinate, track_set, Groups,
+    SetMarking,
 };
 use crate::java_hash_map::JavaHashMap;
 use crate::kahan_sum::kahan_sum;
-use crate::mark_duplicates::{Options, Record, ScoringStrategy, Tally};
+use crate::mark_duplicates::{
+    duplicate_score_with, Metrics, Options, Record, ScoringStrategy, Tally,
+};
+use crate::mate_cigar_duplicates::needs_mate_cigar;
+use crate::rewrite::{Pen, Put};
+use crate::sort_sam::runs::{Sorted, SortingCollection};
+use crate::sort_sam::SortOrder;
+use crate::stream_output::Output;
+use crate::window::{self, At, Judge, Open, Placed};
+
+const DUPLICATE_READ: u16 = 0x400;
 
 /// `UmiUtil.ALLOWED_UMI`: `^[ATCGNatcgn-]*$`.
 fn allowed_umi(umi: &str) -> bool {
@@ -370,6 +390,109 @@ impl UmiTally {
             .iter()
             .map(|(_, &at)| self.metrics[at].clone())
             .collect()
+    }
+
+    /// How long the UMIs without an N are, once there has been one, of a file with one library.
+    fn umi_length(&self) -> Option<f64> {
+        let row = self.metrics.first()?;
+        self.have_we_seen_first_read.then_some(row.mean_umi_length)
+    }
+
+    /// Adds what was counted of other records of a file with one library, whose UMIs are as long.
+    fn merge(&mut self, mut other: UmiTally) {
+        let Some(row) = self.metrics.first_mut() else {
+            *self = other;
+            return;
+        };
+        let Some(more) = other.metrics.pop() else {
+            return;
+        };
+        if other.have_we_seen_first_read {
+            row.mean_umi_length = more.mean_umi_length;
+            self.have_we_seen_first_read = true;
+        }
+        row.observed_base_errors += more.observed_base_errors;
+        row.duplicate_sets_ignoring_umi += more.duplicate_sets_ignoring_umi;
+        row.duplicate_sets_with_umi += more.duplicate_sets_with_umi;
+        row.observed_umi_bases += more.observed_umi_bases;
+        row.observed_umi_with_ns += more.observed_umi_with_ns;
+        row.total_observed_umis_without_ns += more.total_observed_umis_without_ns;
+        for (umi, by) in more.umis {
+            let counts = row.umis.entry(umi).or_default();
+            *counts = [counts[0] + by[0], counts[1] + by[1]];
+        }
+    }
+}
+
+/// The UMI metrics, the duplication metrics and their set-size histograms.
+pub type Counted = (Vec<UmiMetrics>, Vec<Metrics>, SetMarking);
+
+/// What is counted of the records as they are marked, a place after the other.
+struct Counts {
+    umis: UmiTally,
+    tally: Tally,
+    tracked: SetMarking,
+}
+
+impl Counts {
+    fn new() -> Counts {
+        Counts {
+            umis: UmiTally::default(),
+            tally: Tally::simple(),
+            tracked: SetMarking::default(),
+        }
+    }
+
+    /// Marks all the records at a place, and answers for each.
+    fn mark(
+        &mut self,
+        at: Bucket,
+        records: &[Record],
+        umis: &[Option<String>],
+        contigs: &[String],
+        options: &UmiAwareOptions,
+    ) -> Result<Vec<Answer>, String> {
+        let answers = mark_sets(records, umis, contigs, options, &mut self.umis)?;
+        // The optical flags only feed counters that the per-library optical count replaces, so
+        // a set's mates are not looked up.
+        let no_mates = HashMap::new();
+        self.tracked.optical = vec![false; records.len()];
+        for set in answers.sets.iter().filter(|set| !set.is_empty()) {
+            let base = &options.base;
+            track_set(set, set[0], records, base, &no_mates, &mut self.tracked);
+        }
+        let mut turns = vec![0; records.len()];
+        for (turn, &position) in (0..).zip(answers.sets.iter().flatten()) {
+            turns[position] = turn;
+        }
+        let answers = (answers.duplicate.into_iter())
+            .zip(answers.molecular_identifier)
+            .zip(answers.umi_removed)
+            .zip(turns);
+        let mut given = Vec::with_capacity(records.len());
+        for (record, answer) in records.iter().zip(answers) {
+            let (((duplicate, molecular_identifier), umi_removed), turn) = answer;
+            self.tally.add(record, &options.base, duplicate, false);
+            given.push(Answer {
+                duplicate,
+                molecular_identifier,
+                umi_removed,
+                written: (at, turn),
+            });
+        }
+        Ok(given)
+    }
+
+    /// Adds what was counted of other records of a file with one library.
+    fn merge(&mut self, other: Counts) {
+        self.umis.merge(other.umis);
+        self.tally.merge(other.tally);
+        self.tracked.track(other.tracked);
+    }
+
+    fn finish(self) -> Counted {
+        let metrics = self.tally.finish(Some(&self.tracked.optical_pairs));
+        (self.umis.finish(), metrics, self.tracked)
     }
 }
 
@@ -727,10 +850,7 @@ pub struct UmiWindow<'a, T> {
     base: usize,
     pending: VecDeque<(T, Option<Answer>)>,
     buckets: BTreeMap<Bucket, Vec<(usize, Record, Option<String>)>>,
-    umi_tally: UmiTally,
-    tally: Tally,
-    tracked: SetMarking,
-    written: u64,
+    counts: Counts,
 }
 
 /// A read the window decides the moment it is read: an unmapped read on the reverse strand,
@@ -754,6 +874,10 @@ fn reference_key(record: &Record) -> i32 {
     }
 }
 
+fn bucket(rank: usize, record: &Record) -> Bucket {
+    (rank, reference_key(record), read_coordinate(record))
+}
+
 impl<'a, T> UmiWindow<'a, T> {
     pub fn new(
         contigs: &'a [String],
@@ -769,17 +893,7 @@ impl<'a, T> UmiWindow<'a, T> {
             base: 0,
             pending: VecDeque::new(),
             buckets: BTreeMap::new(),
-            umi_tally: UmiTally::default(),
-            tally: Tally::simple(),
-            tracked: SetMarking {
-                duplicate: Vec::new(),
-                optical: Vec::new(),
-                all_sets: Vec::new(),
-                optical_sets: Vec::new(),
-                non_optical_sets: Vec::new(),
-                optical_pairs: Vec::new(),
-            },
-            written: 0,
+            counts: Counts::new(),
         }
     }
 
@@ -795,7 +909,7 @@ impl<'a, T> UmiWindow<'a, T> {
             .libraries
             .binary_search_by(|name| name.as_str().cmp(&record.library))
             .unwrap_or(0);
-        let at = (rank, reference_key(&record), read_coordinate(&record));
+        let at = bucket(rank, &record);
         let (reference, start) = (reference_key(&record), record.alignment_start);
         self.pending.push_back((payload, None));
         let Some(reach) = self.reach else {
@@ -844,16 +958,8 @@ impl<'a, T> UmiWindow<'a, T> {
         Some((payload, answer.expect("marked")))
     }
 
-    /// The UMI metrics, the duplication metrics and their set-size histograms.
-    pub fn into_metrics(
-        self,
-    ) -> (
-        Vec<UmiMetrics>,
-        Vec<crate::mark_duplicates::Metrics>,
-        SetMarking,
-    ) {
-        let metrics = self.tally.finish(Some(&self.tracked.optical_pairs));
-        (self.umi_tally.finish(), metrics, self.tracked)
+    pub fn into_metrics(self) -> Counted {
+        self.counts.finish()
     }
 
     fn mark(
@@ -869,59 +975,285 @@ impl<'a, T> UmiWindow<'a, T> {
             records.push(record);
             umis.push(umi);
         }
-        let answers = mark_sets(
-            &records,
-            &umis,
-            self.contigs,
-            self.options,
-            &mut self.umi_tally,
-        )?;
-        // The optical flags only feed counters that the per-library optical count replaces, so
-        // a set's mates are not looked up.
-        let no_mates = HashMap::new();
-        self.tracked.optical = vec![false; records.len()];
-        for set in answers.sets.iter().filter(|set| !set.is_empty()) {
-            track_set(
-                set,
-                set[0],
-                &records,
-                &self.options.base,
-                &no_mates,
-                &mut self.tracked,
-            );
-        }
-        let mut written = vec![0u64; records.len()];
-        for &position in answers.sets.iter().flatten() {
-            written[position] = self.written;
-            self.written += 1;
-        }
-        let SetAnswers {
-            duplicate,
-            molecular_identifier,
-            umi_removed,
-            ..
-        } = answers;
-        for (position, ((index, molecular_identifier), umi_removed)) in indices
-            .into_iter()
-            .zip(molecular_identifier)
-            .zip(umi_removed)
-            .enumerate()
-        {
-            self.tally.add(
-                &records[position],
-                &self.options.base,
-                duplicate[position],
-                false,
-            );
-            self.pending[index - self.base].1 = Some(Answer {
-                duplicate: duplicate[position],
-                molecular_identifier,
-                umi_removed,
-                written: (at, written[position]),
-            });
+        let answers = (self.counts).mark(at, &records, &umis, self.contigs, self.options)?;
+        for (index, answer) in indices.into_iter().zip(answers) {
+            self.pending[index - self.base].1 = Some(answer);
         }
         Ok(())
     }
+}
+
+/// How the marked records are written.
+///
+/// The reference's writer is not presorted: it sorts by `SAMRecordCoordinateComparator`, which breaks
+/// a tie in position on the strand, the name and the FLAGS the marking just set. A sorted file only
+/// reorders within one position; an unsorted one is sorted whole. Records the comparator calls equal
+/// keep the order the sets wrote them in, as its `SortingCollection` keeps it.
+#[derive(Clone)]
+pub struct Writing {
+    /// Whether the file is sorted.
+    pub sorted: bool,
+    pub remove_duplicates: bool,
+    pub umi_tag: Tag,
+    pub molecular_identifier_tag: Option<Tag>,
+    /// Whether every record loses its `PG`.
+    pub no_program: bool,
+    /// The records at the last position.
+    pub tied: Vec<(Kept, Vec<TagEdit>, (Bucket, u64))>,
+    /// What the next ones are read over.
+    pub spare: Vec<Kept>,
+}
+
+impl Writing {
+    /// Puts the next record of the file, or holds it until all at its position are there. `read` is
+    /// left with another one to be read over.
+    pub fn put(
+        &mut self,
+        read: &mut Kept,
+        mut answer: Answer,
+        out: &mut dyn Put,
+    ) -> Result<(), Box<dyn Error>> {
+        if !self.flag(&mut read.record, &answer) {
+            return Ok(());
+        }
+        let last = self.tied.last().map(|(last, ..)| &last.record);
+        let apart = |last| coordinate::file_order_compare(last, &read.record).is_ne();
+        if self.sorted && last.is_some_and(apart) {
+            self.flush(out)?;
+        }
+        let edits = self.edits(&mut answer);
+        let read = std::mem::replace(read, self.spare.pop().unwrap_or_default());
+        self.tied.push((read, edits, answer.written));
+        Ok(())
+    }
+
+    /// Puts what is held.
+    pub fn flush(&mut self, out: &mut dyn Put) -> Result<(), Box<dyn Error>> {
+        (self.tied)
+            .sort_by(|a, b| coordinate::compare(&a.0.record, &b.0.record).then(a.2.cmp(&b.2)));
+        for (mut read, edits, _) in self.tied.drain(..) {
+            out.put_edited(&mut read.as_read(), &edits)?;
+            self.spare.push(read);
+        }
+        Ok(())
+    }
+
+    /// Marks the record, and says whether it is written.
+    fn flag(&self, record: &mut BamRecord, answer: &Answer) -> bool {
+        record.flags &= !DUPLICATE_READ;
+        if answer.duplicate {
+            record.flags |= DUPLICATE_READ;
+        }
+        !(self.remove_duplicates && answer.duplicate)
+    }
+
+    fn edits(&self, answer: &mut Answer) -> Vec<TagEdit> {
+        let mut edits = Vec::new();
+        if answer.umi_removed {
+            edits.push((self.umi_tag, None));
+        }
+        let identifier = answer.molecular_identifier.take();
+        if let (Some(tag), Some(identifier)) = (self.molecular_identifier_tag, identifier) {
+            edits.push((tag, Some(TagValue::Str(identifier))));
+        }
+        if self.no_program {
+            edits.push((Tag::new(b"PG"), None));
+        }
+        edits
+    }
+}
+
+/// What [`mark_in_one_pass`] does with the records of a file.
+struct OnePass<'a> {
+    groups: &'a Groups<'a>,
+    contigs: &'a [String],
+    options: &'a UmiAwareOptions,
+    writing: &'a Writing,
+    sorting: &'a SortingCollection,
+    reach: i32,
+    /// The places of the read groups in the order that `getCanonicalRecordName` has two reads of the
+    /// same name in.
+    ranks: Vec<u64>,
+    /// How long the UMIs without an N are, once there has been one.
+    umi_length: OnceLock<f64>,
+}
+
+struct OnePart<'a> {
+    groups: Groups<'a>,
+    placed: Placed<(Record, Option<String>)>,
+    /// Those of a place, reused.
+    records: Vec<Record>,
+    umis: Vec<Option<String>>,
+    counts: Counts,
+    writing: Writing,
+    read: Kept,
+    /// The unplaced reads, which are all at one position.
+    unplaced: SortingCollection,
+}
+
+/// How many bits the number of a read group has, and that of a record.
+const GROUP_BITS: u32 = 12;
+const NUMBER_BITS: u32 = 36;
+
+impl<'a> Judge for OnePass<'a> {
+    type Part = OnePart<'a>;
+    type Open = Open<(Record, Option<String>)>;
+    type Verdict = Answer;
+
+    fn begin(&self) -> OnePart<'a> {
+        OnePart {
+            groups: self.groups.clone(),
+            placed: Placed::new(self.reach),
+            records: Vec::new(),
+            umis: Vec::new(),
+            counts: Counts::new(),
+            writing: self.writing.clone(),
+            read: Kept::default(),
+            unplaced: self.sorting.share(),
+        }
+    }
+
+    fn read(&self, part: &mut OnePart<'a>, number: u64, records: &mut Reading) -> Option<()> {
+        part.placed.begin(number);
+        while let Some(read) = records.next_encoded() {
+            let record = &*read.record;
+            let start = (record.reference_index, record.alignment_start);
+            let (marked, umi) = part.placed.next(start)?;
+            part.groups.read(&read, marked);
+            let tags = &record.tags;
+            tags.with_str(self.writing.umi_tag, |value| match (value, &mut *umi) {
+                (Some(value), Some(umi)) => value.clone_into(umi),
+                (value, umi) => *umi = value.map(str::to_string),
+            });
+            let refused = needs_mate_cigar(marked) && marked.mate_span.is_none();
+            // The unplaced ones are written as if none had a position.
+            if refused || start.0 < 0 && start.1 != 0 {
+                return None;
+            }
+            let coordinate = set_coordinate(marked)?;
+            part.placed.place(coordinate)?;
+        }
+        part.placed.sort();
+        Some(())
+    }
+
+    fn turn(&self, part: &mut OnePart<'a>, open: &mut Self::Open, last: bool) -> Option<()> {
+        part.placed.turn(open, last)
+    }
+
+    fn judge(&self, part: &mut OnePart<'a>, verdicts: &mut Vec<(At, Answer)>) -> Option<()> {
+        let OnePart {
+            placed,
+            records,
+            umis,
+            counts,
+            ..
+        } = part;
+        placed.each(|ats, marked| {
+            for (record, umi) in marked.drain(..) {
+                records.push(record);
+                umis.push(umi);
+            }
+            let at = bucket(0, &records[0]);
+            let marking = counts.mark(at, records, umis, self.contigs, self.options);
+            let mut answers = marking.ok()?;
+            if records[0].reference_index < 0 {
+                answers[0].written.1 = self.turn_of(&records[0]);
+            }
+            verdicts.extend(ats.iter().copied().zip(answers));
+            marked.extend(records.drain(..).zip(umis.drain(..)));
+            Some(())
+        })?;
+        let agrees = |length| *self.umi_length.get_or_init(|| length) == length;
+        let length = counts.umis.umi_length();
+        length.is_none_or(agrees).then_some(())
+    }
+
+    fn put(
+        &self,
+        part: &mut OnePart<'a>,
+        records: &mut Reading,
+        answers: Vec<Answer>,
+        out: &mut Pen,
+    ) -> Option<()> {
+        for mut answer in answers {
+            let mut read = records.next_encoded()?;
+            if read.record.reference_index >= 0 {
+                read.keep(&mut part.read);
+                part.writing.put(&mut part.read, answer, out).ok()?;
+            } else if part.writing.flag(read.record, &answer) {
+                (read.number >> NUMBER_BITS == 0).then_some(())?;
+                let turn = answer.written.1 << NUMBER_BITS | read.number;
+                let edits = part.writing.edits(&mut answer);
+                let sorting = part.unplaced.numbered(turn);
+                let added = sorting.add_edited(read.bytes()?, read.record, &edits);
+                added.ok()?.then_some(())?;
+            }
+        }
+        // All the records at a position are in one piece.
+        part.writing.flush(out).ok()
+    }
+}
+
+impl OnePass<'_> {
+    /// What tells which of two unplaced reads the sets have first that the writer's comparator calls
+    /// equal, but for their order in the file: [`crate::mark_duplicates::duplicate_score_compare`].
+    fn turn_of(&self, record: &Record) -> u64 {
+        let score = duplicate_score_with(record, self.options.base.scoring, true);
+        let score = i64::from(i16::MAX) - i64::from(score);
+        (score as u64) << GROUP_BITS | self.ranks[record.read_group as usize]
+    }
+}
+
+/// Marks the records of a file as [`UmiWindow`] does and writes them as [`Writing`] does while they
+/// are read, on several threads, where they are those of a plain file of one library that is sorted
+/// by coordinate. All of them back, and nothing written, where they are not or one is refused.
+pub fn mark_in_one_pass(
+    records: Records,
+    out: &mut Output,
+    header: &SamHeader,
+    contigs: &[String],
+    options: &UmiAwareOptions,
+    writing: &Writing,
+    sorting: &SortingCollection,
+) -> Result<Result<Counted, Records>, Box<dyn Error>> {
+    let groups = Groups::of(header);
+    let ids = header.read_groups.iter().map(|group| &group.id[..]);
+    let mut names: Vec<(String, usize)> = ids.map(|id| format!("{id}:")).zip(0..).collect();
+    names.sort();
+    // An id with a colon in it may be another one and the beginning of a read's name.
+    let ambiguous = names.iter().any(|(name, _)| name.matches(':').count() > 1);
+    if !groups.are_of_one_library() || ambiguous || names.len() >> GROUP_BITS > 0 {
+        return Ok(Err(records));
+    }
+    let mut ranks = vec![0; names.len()];
+    for (rank, (_, place)) in (0..).zip(names) {
+        ranks[place] = rank;
+    }
+    let umi_tag: &[u8; 2] = Box::leak(Box::new(writing.umi_tag.name()));
+    let keep = Box::leak(Box::new([b"MC", umi_tag]));
+    let records = records.keeping_tags(keep).by_place();
+    let written = window::write_sorted(records, out, |reach| OnePass {
+        groups: &groups,
+        contigs,
+        options,
+        writing,
+        sorting,
+        reach,
+        ranks: ranks.clone(),
+        umi_length: OnceLock::new(),
+    })?;
+    let parts = match written {
+        Ok(parts) => parts,
+        Err(records) => return Ok(Err(records)),
+    };
+    let (mut counts, mut unplaced) = (Counts::new(), Vec::new());
+    for part in parts {
+        counts.merge(part.counts);
+        unplaced.push(part.unplaced);
+    }
+    out.write_sorted(Sorted::of(SortOrder::Coordinate, unplaced)?)?;
+    Ok(Ok(counts.finish()))
 }
 
 impl MetricBean for UmiMetrics {

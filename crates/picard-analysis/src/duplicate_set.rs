@@ -21,11 +21,21 @@
 //! `htsjdk.samtools.SAMRecordDuplicateComparator` at tag 4.2.0.
 
 use std::cmp::Ordering;
+use std::collections::HashMap;
 use std::io;
 use std::sync::Arc;
 
-use crate::liftover_vcf::LineSpool;
-use crate::mark_duplicates::{duplicate_score_compare, Options, Record, ScoringStrategy, Span};
+use htsjdk_bam::header::{ReadGroup, SamHeader};
+use htsjdk_bam::tag::Tag;
+
+use crate::bam_pieces::{numbered, on_threads, or_stop, Relay};
+use crate::bam_stream::{cores, AsRead};
+use crate::mark_duplicates::{
+    base_quality_score, build_read_ends, duplicate_score_compare, increment, optical_flags,
+    orientation_byte, read_group_id, Options, Record, ScoringStrategy, Span,
+};
+use crate::sort_sam::runs::{Part, Sorted, SortingCollection};
+use crate::sort_sam::SortOrder;
 
 /// `SAMRecordDuplicateComparator`'s own orientation constants, which are NOT `ReadEnds`': here a
 /// fragment sits BETWEEN the paired orientations rather than before them.
@@ -233,13 +243,8 @@ fn sorted_set(
 /// major sort key and decides the order the sets come out in, which a tool that walks them
 /// (`CollectIndependentReplicateMetrics`) sees.
 pub(crate) fn library_ids(records: &[Record]) -> Vec<i32> {
-    // The records of one library mostly share its name.
-    let first = records.first().map(|r| &r.library);
-    if records.iter().all(|r| {
-        Some(&r.library)
-            .zip(first)
-            .is_some_and(|(a, b)| Arc::ptr_eq(a, b))
-    }) {
+    // Mostly they are all of one library.
+    if records.iter().all(|r| r.library == records[0].library) {
         return vec![0; records.len()];
     }
     let mut names: Vec<&str> = records.iter().map(|r| &*r.library).collect();
@@ -313,14 +318,183 @@ pub fn cut_sets<T: AsRef<[u8]>>(sorted: &[T]) -> impl Iterator<Item = &[T]> {
     })
 }
 
-/// The records of a file with what the caller keeps of each, spilled by the place their duplicate
+/// The read groups of a header, each with its id and its library, which is what a set is cut by.
+/// The records of a thread hold them rather than copies.
+pub struct Groups<'a> {
+    header: &'a SamHeader,
+    names: Vec<(Arc<str>, Arc<str>)>,
+    unknown: Arc<str>,
+}
+
+impl<'a> Groups<'a> {
+    pub fn of(header: &'a SamHeader) -> Groups<'a> {
+        let unknown: Arc<str> = Arc::from("Unknown Library");
+        let names = |group: &ReadGroup| {
+            let library = group.attributes.get("LB").map(Arc::from);
+            let library = library.unwrap_or_else(|| unknown.clone());
+            (Arc::from(group.id.as_str()), library)
+        };
+        Groups {
+            header,
+            names: header.read_groups.iter().map(names).collect(),
+            unknown,
+        }
+    }
+
+    /// Whether all of them have the same library.
+    pub fn are_of_one_library(&self) -> bool {
+        self.names.windows(2).all(|two| two[0].1 == two[1].1)
+    }
+
+    /// Every one there may be.
+    pub fn libraries(&self) -> Vec<Arc<str>> {
+        let libraries = self.names.iter().map(|(_, library)| library);
+        libraries.chain([&self.unknown]).cloned().collect()
+    }
+
+    /// The place of the group of `read` in the header, and its library.
+    pub fn library_of(&self, read: &AsRead) -> (Option<usize>, &Arc<str>) {
+        let group = read.group_place(&self.header.read_groups);
+        let library = group.map_or(&self.unknown, |group| &self.names[group].1);
+        (group, library)
+    }
+
+    /// What [`compare`] and [`mark_place`] see of `read`, over what `marked` had, but for its
+    /// barcode. Of its tags it reads `MC`, and `RG` where the header has not its group.
+    pub fn read(&self, read: &AsRead, marked: &mut Record) {
+        let record = &*read.record;
+        let (group, library) = self.library_of(read);
+        marked.name.clone_from(&record.read_name);
+        marked.flags = record.flags;
+        marked.reference_index = record.reference_index;
+        marked.alignment_start = record.alignment_start;
+        marked.span = Span::of(&record.cigar);
+        marked.read_length = record.read_bases.len() as u32;
+        marked.base_quality_score = base_quality_score(&record.base_qualities);
+        marked.mate_reference_index = record.mate_reference_index;
+        marked.mate_alignment_start = record.mate_alignment_start;
+        marked.library.clone_from(library);
+        marked.read_group = group.map_or(-1, |group| group as i32);
+        marked.read_group_id = match group {
+            Some(group) => Some(self.names[group].0.clone()),
+            None => read_group_id(record, &[]),
+        };
+        marked.mate_span = record.tags.with_str(Tag::new(b"MC"), |text| {
+            let cigar = htsjdk_bam::text_parse::parse_cigar(text?).ok()?;
+            Some(Span::of(&cigar))
+        });
+    }
+}
+
+/// With names of its own, for another thread: all would count the holders of the same ones.
+impl Clone for Groups<'_> {
+    fn clone(&self) -> Self {
+        Groups::of(self.header)
+    }
+}
+
+/// The records of a file with what the caller keeps of each, sorted by the place their duplicate
 /// sets are cut at: [`compare`] orders by library, reference and [`read_coordinate`] first and
 /// no set spans two of those, so [`duplicate_sets`] of one [`Place`] after another are the file's.
 pub struct PlaceSpool {
-    spool: LineSpool,
+    sorting: SortingCollection,
     /// Every library a record may be in, sorted.
     libraries: Vec<Arc<str>>,
-    line: Vec<u8>,
+    /// How many references there are, no reference being the last one.
+    references: usize,
+}
+
+/// More records than this in RAM only cost it; the order does not depend on it.
+const PLACES_IN_RAM: usize = 1 << 19;
+
+impl PlaceSpool {
+    pub fn new(
+        mut libraries: Vec<Arc<str>>,
+        references: usize,
+        args: &[String],
+    ) -> Result<Self, String> {
+        libraries.sort();
+        libraries.dedup();
+        let (max_records_in_ram, tmp_dir) = crate::sort_sam::sorting_args(args)?;
+        let references = references + 1;
+        // shortcut: a library and a reference are one number of 31 bits; give each its own if a file
+        // with a thousand libraries on two million references is ever to be marked.
+        if libraries.len().saturating_mul(references) > i32::MAX as usize {
+            return Err("too many libraries and references".to_string());
+        }
+        let in_ram = max_records_in_ram.min(PLACES_IN_RAM);
+        Ok(PlaceSpool {
+            sorting: SortingCollection::new(SortOrder::Coordinate, in_ram, tmp_dir),
+            libraries,
+            references,
+        })
+    }
+
+    /// An empty one for one of as many threads as there are cores, whose records are
+    /// [`Self::together`] with this one's.
+    pub fn share(&self) -> PlaceSpool {
+        PlaceSpool {
+            sorting: self.sorting.share(),
+            // Its own, for the threads not to count the same ones.
+            libraries: self
+                .libraries
+                .iter()
+                .map(|name| Arc::from(&**name))
+                .collect(),
+            references: self.references,
+        }
+    }
+
+    /// The `index`th record of the file, and what to keep with it.
+    pub fn add(&mut self, index: u64, record: &Record, keep: &[u8]) -> io::Result<()> {
+        let library = (self.libraries.binary_search(&record.library))
+            .map_err(|_| io::Error::other("a library that was not announced"))?;
+        // An unmapped record's reference sorts last.
+        let reference = usize::try_from(record.reference_index).unwrap_or(self.references - 1);
+        let group = (library * self.references + reference) as i32;
+        let mate = record.mate_span;
+        let place = (group, read_coordinate(record));
+        self.sorting.add_placed(place, b"", index, |out| {
+            out.extend_from_slice(&index.to_le_bytes());
+            for value in [
+                i32::from(record.flags),
+                record.alignment_start,
+                i32::from(record.base_quality_score),
+                record.mate_reference_index,
+                record.read_group,
+                record.mate_alignment_start,
+                i32::from(mate.is_some()),
+            ]
+            .into_iter()
+            .chain(span_values(record.span))
+            .chain(span_values(mate.unwrap_or_default()))
+            {
+                out.extend_from_slice(&value.to_le_bytes());
+            }
+            let strings = [
+                Some(record.name.as_str()),
+                record.read_group_id.as_deref(),
+                record.barcode.as_deref(),
+            ];
+            for string in strings {
+                let length = string.map_or(0, |s| s.len() as u32 + 1);
+                out.extend_from_slice(&length.to_le_bytes());
+                out.extend_from_slice(string.unwrap_or_default().as_bytes());
+            }
+            out.extend_from_slice(keep);
+        })
+    }
+
+    /// The places of its records and of those of `shares`.
+    pub fn together(self, shares: impl IntoIterator<Item = PlaceSpool>) -> io::Result<Places> {
+        let shares = shares.into_iter().map(|share| share.sorting);
+        let sorts = std::iter::once(self.sorting).chain(shares).collect();
+        Ok(Places {
+            sorted: Sorted::of(SortOrder::Coordinate, sorts)?,
+            libraries: self.libraries,
+            references: self.references,
+        })
+    }
 }
 
 /// The records at one place, in the file's order.
@@ -329,101 +503,151 @@ pub struct Place {
     /// The records as [`PlaceSpool::add`] was given them but for `read_length` and `existing_dt`,
     /// which no comparison reads.
     pub records: Vec<Record>,
-    pub indices: Vec<usize>,
+    pub indices: Vec<u64>,
     pub kept: Vec<Box<[u8]>>,
+    /// What the records of the next one are read over.
+    spare: Vec<Record>,
 }
 
-/// More records than this in RAM only cost it; the order does not depend on it.
-const PLACES_IN_RAM: usize = 1 << 17;
+/// The places of a [`PlaceSpool`], in the order the iterator's sort has them.
+pub struct Places {
+    sorted: Sorted,
+    libraries: Vec<Arc<str>>,
+    references: usize,
+}
 
-impl PlaceSpool {
-    pub fn new(mut libraries: Vec<Arc<str>>, args: &[String]) -> Result<Self, String> {
-        libraries.sort();
-        libraries.dedup();
-        let (max_records_in_ram, tmp_dir) = crate::sort_sam::sorting_args(args)?;
-        Ok(PlaceSpool {
-            spool: LineSpool::new(true, max_records_in_ram.min(PLACES_IN_RAM), tmp_dir),
-            libraries,
-            line: Vec::new(),
+impl Places {
+    /// Shares the places out among threads, and answers with what `each` made of every stretch of
+    /// them, `new` before its first one, in their order.
+    pub fn share<S: Send>(
+        &self,
+        new: impl Fn() -> S + Sync,
+        each: impl Fn(&mut S, &Place) + Sync,
+    ) -> io::Result<Vec<S>> {
+        self.sorted.map_parts(true, |part| {
+            let mut state = new();
+            self.read(part, &mut Place::default(), |place| each(&mut state, place))?;
+            Ok(state)
         })
     }
 
-    /// The `index`th record of the file, and what to keep with it.
-    pub fn add(&mut self, index: usize, record: &Record, keep: &[u8]) -> io::Result<()> {
-        let library = (self.libraries.binary_search(&record.library))
-            .map_err(|_| io::Error::other("a library that was not announced"))?;
-        let mate = record.mate_span;
-        let line = &mut self.line;
-        line.clear();
-        line.extend_from_slice(&(index as u64).to_le_bytes());
-        for value in [
-            library as i32,
-            i32::from(record.flags),
-            record.reference_index,
-            record.alignment_start,
-            i32::from(record.base_quality_score),
-            record.mate_reference_index,
-            record.read_group,
-            record.mate_alignment_start,
-            i32::from(mate.is_some()),
-        ]
-        .into_iter()
-        .chain(span_values(record.span))
-        .chain(span_values(mate.unwrap_or_default()))
-        {
-            line.extend_from_slice(&value.to_le_bytes());
-        }
-        let strings = [
-            Some(record.name.as_str()),
-            record.read_group_id.as_deref(),
-            record.barcode.as_deref(),
-        ];
-        for string in strings {
-            let length = string.map_or(0, |s| s.len() as u32 + 1);
-            line.extend_from_slice(&length.to_le_bytes());
-            line.extend_from_slice(string.unwrap_or_default().as_bytes());
-        }
-        line.extend_from_slice(keep);
-        // An unmapped record's reference sorts last.
-        let reference = match record.reference_index {
-            -1 => i32::MAX,
-            reference => reference,
-        };
-        let place = (i64::from(reference) << 32) + i64::from(read_coordinate(record));
-        self.spool.add(library as u32, place, &[line])
-    }
-
-    /// The places in the order the iterator's sort has them.
-    pub fn places(self) -> io::Result<impl Iterator<Item = io::Result<Place>>> {
-        let mut lines = self.spool.into_lines()?;
-        let libraries = self.libraries;
-        let mut next: Option<(usize, Record, Box<[u8]>)> = None;
-        let mut last_group: Option<Arc<str>> = None;
-        Ok(std::iter::from_fn(move || {
+    /// Hands what `each` makes of every place, on several threads, to `turn` in their order, until it
+    /// answers `false`.
+    pub fn in_turn<T: Send>(
+        &self,
+        each: impl Fn(&Place) -> T + Sync,
+        turn: impl FnMut(T) -> bool + Send,
+    ) -> io::Result<()> {
+        let parts = self.sorted.parts(true)?;
+        let next = numbered(parts.len());
+        let threads = cores().min(parts.len());
+        let relay = Relay::new(threads, (turn, Ok(())));
+        let run = || {
             let mut place = Place::default();
-            loop {
-                if let Some((index, record, kept)) = next.take() {
-                    place.records.push(record);
-                    place.indices.push(index);
-                    place.kept.push(kept);
-                }
-                let line = match lines.next_line() {
-                    Ok(Some(line)) => line,
-                    Ok(None) => return (!place.records.is_empty()).then_some(Ok(place)),
-                    Err(e) => return Some(Err(e)),
-                };
-                let (index, record, kept) = read_back(line, &libraries, &mut last_group);
-                let same = place.records.last().is_none_or(|last| {
-                    *last.library == *record.library
-                        && last.reference_index == record.reference_index
-                        && read_coordinate(last) == read_coordinate(&record)
-                });
-                next = Some((index, record, kept));
-                if !same {
-                    return Some(Ok(place));
+            while let Some(number) = next(&mut ())? {
+                let mut made = Vec::new();
+                let read = parts
+                    .part(number as usize)
+                    .and_then(|part| self.read(part, &mut place, |place| made.push(each(place))));
+                let more = relay.pass(number, |(turn, error)| {
+                    let failed = read.map_err(|e| *error = Err(e)).is_err();
+                    !failed && made.into_iter().all(turn)
+                })?;
+                if !more {
+                    return None;
                 }
             }
-        }))
+            Some(())
+        };
+        on_threads(threads, || or_stop(|| relay.stop(), run));
+        let (_, (_, read)) = relay.into_inner().expect("no thread panicked");
+        read
+    }
+
+    fn read(
+        &self,
+        mut part: Part,
+        place: &mut Place,
+        mut each: impl FnMut(&Place),
+    ) -> io::Result<()> {
+        let mut last = None;
+        while let Some(stored) = part.next_encoded()? {
+            let here = (stored.reference_index(), stored.alignment_start());
+            if last.replace(here).is_some_and(|last| last != here) {
+                place.done(&mut each);
+            }
+            let record = place.spare.pop().unwrap_or_default();
+            let group = here.0 as usize;
+            let library = &self.libraries[group / self.references];
+            let reference = match group % self.references {
+                last if last == self.references - 1 => -1,
+                reference => reference as i32,
+            };
+            place.read(stored.after_name(), record, library, reference);
+        }
+        if last.is_some() {
+            place.done(&mut each);
+        }
+        Ok(())
+    }
+}
+
+impl Place {
+    /// Hands the place to `each`, and makes room for the next one.
+    fn done(&mut self, each: &mut impl FnMut(&Place)) {
+        each(self);
+        self.spare.append(&mut self.records);
+        self.indices.clear();
+        self.kept.clear();
+    }
+
+    /// Adds what [`PlaceSpool::add`] wrote, over what `record` had.
+    fn read(&mut self, stored: &[u8], record: Record, library: &Arc<str>, reference_index: i32) {
+        let (index, stored) = stored.split_first_chunk().expect("a number");
+        let (values, mut rest) = stored.split_at(4 * 13);
+        let value = |at: usize| i32::from_le_bytes(values[4 * at..4 * at + 4].try_into().unwrap());
+        let span = |at: usize| Span {
+            reference_length: value(at) as u32,
+            leading_clip: value(at + 1),
+            trailing_clip: value(at + 2),
+        };
+        let mut string = || {
+            let (length, after) = rest.split_at(4);
+            let length = u32::from_le_bytes(length.try_into().unwrap()).checked_sub(1);
+            let (string, after) = after.split_at(length.unwrap_or(0) as usize);
+            rest = after;
+            length.map(|_| std::str::from_utf8(string).expect("written from a string"))
+        };
+        let mut name = record.name;
+        name.clear();
+        name.push_str(string().unwrap_or_default());
+        let read_group_id = match (string(), record.read_group_id) {
+            (Some(id), Some(last)) if *last == *id => Some(last),
+            (id, _) => id.map(Arc::from),
+        };
+        let barcode = string().map(str::to_string);
+        self.records.push(Record {
+            name,
+            flags: value(0) as u16,
+            reference_index,
+            alignment_start: value(1),
+            span: span(7),
+            read_length: 0,
+            base_quality_score: value(2) as i16,
+            mate_reference_index: value(3),
+            library: match Arc::ptr_eq(&record.library, library) {
+                true => record.library,
+                false => library.clone(),
+            },
+            read_group: value(4),
+            read_group_id,
+            barcode,
+            existing_dt: None,
+            mate_span: (value(6) != 0).then(|| span(10)),
+            mate_alignment_start: value(5),
+        });
+        self.indices.push(u64::from_le_bytes(*index));
+        self.kept.push(rest.into());
     }
 }
 
@@ -433,54 +657,6 @@ fn span_values(span: Span) -> [i32; 3] {
         span.leading_clip,
         span.trailing_clip,
     ]
-}
-
-/// What [`PlaceSpool::add`] wrote.
-fn read_back(
-    line: &[u8],
-    libraries: &[Arc<str>],
-    last_group: &mut Option<Arc<str>>,
-) -> (usize, Record, Box<[u8]>) {
-    let (index, line) = line.split_at(8);
-    let (values, mut rest) = line.split_at(4 * 15);
-    let value = |at: usize| i32::from_le_bytes(values[4 * at..4 * at + 4].try_into().unwrap());
-    let span = |at: usize| Span {
-        reference_length: value(at) as u32,
-        leading_clip: value(at + 1),
-        trailing_clip: value(at + 2),
-    };
-    let mut string = || {
-        let (length, after) = rest.split_at(4);
-        let length = u32::from_le_bytes(length.try_into().unwrap()).checked_sub(1);
-        let (string, after) = after.split_at(length.unwrap_or(0) as usize);
-        rest = after;
-        length.map(|_| std::str::from_utf8(string).expect("written from a string"))
-    };
-    let name = string().unwrap_or_default().to_string();
-    let read_group_id = string().map(|id| match last_group {
-        Some(last) if **last == *id => last.clone(),
-        _ => last_group.insert(id.into()).clone(),
-    });
-    let barcode = string().map(str::to_string);
-    let record = Record {
-        name,
-        flags: value(1) as u16,
-        reference_index: value(2),
-        alignment_start: value(3),
-        span: span(9),
-        read_length: 0,
-        base_quality_score: value(4) as i16,
-        mate_reference_index: value(5),
-        library: libraries[value(0) as usize].clone(),
-        read_group: value(6),
-        read_group_id,
-        barcode,
-        existing_dt: None,
-        mate_span: (value(8) != 0).then(|| span(12)),
-        mate_alignment_start: value(7),
-    };
-    let index = u64::from_le_bytes(index.try_into().unwrap());
-    (index as usize, record, rest.into())
 }
 
 /// The walk both readers of the sets share, `DuplicateSetIterator` with `preSorted = false`: the
@@ -558,6 +734,31 @@ pub struct SetMarking {
     pub optical_pairs: Vec<(String, i64)>,
 }
 
+impl SetMarking {
+    /// Adds what was tracked of the sets that come next.
+    pub fn track(&mut self, next: SetMarking) {
+        let histograms = [
+            (&mut self.all_sets, next.all_sets),
+            (&mut self.optical_sets, next.optical_sets),
+            (&mut self.non_optical_sets, next.non_optical_sets),
+        ];
+        for (all, next) in histograms {
+            next.iter()
+                .for_each(|&(size, sets)| increment(all, size, sets));
+        }
+        for (library, count) in next.optical_pairs {
+            self.count_optical(&library, count);
+        }
+    }
+
+    fn count_optical(&mut self, library: &str, pairs: i64) {
+        match self.optical_pairs.iter_mut().find(|(l, _)| l == library) {
+            Some((_, count)) => *count += pairs,
+            None => self.optical_pairs.push((library.to_string(), pairs)),
+        }
+    }
+}
+
 pub fn mark_duplicate_sets(records: &[Record], options: &Options) -> Vec<bool> {
     mark_duplicate_sets_tracked(records, options).duplicate
 }
@@ -570,10 +771,9 @@ pub(crate) fn track_set(
     representative: usize,
     records: &[Record],
     options: &Options,
-    mates: &std::collections::HashMap<&str, Vec<usize>>,
+    mates: &HashMap<&str, Vec<usize>>,
     marking: &mut SetMarking,
 ) {
-    use crate::mark_duplicates::{build_read_ends, increment, optical_flags, orientation_byte};
     let head = &records[representative];
     if !options.parse_read_names || !paired_and_both_mapped(head) || !head.first_of_pair() {
         return;
@@ -624,13 +824,7 @@ pub(crate) fn track_set(
     // The first end's library id is set only when its name parsed and its read group is in the
     // header; otherwise it is 0, which names no library, and the count is lost.
     if optical_count > 0 && ends[0].location.known && records[indices[0]].read_group >= 0 {
-        let library = &*records[indices[0]].library;
-        match marking.optical_pairs.iter_mut().find(|(l, _)| l == library) {
-            Some((_, count)) => *count += optical_count as i64,
-            None => marking
-                .optical_pairs
-                .push((library.to_string(), optical_count as i64)),
-        }
+        marking.count_optical(&records[indices[0]].library, optical_count as i64);
     }
     increment(&mut marking.all_sets, ends.len() as f64, 1.0);
     if ends.len() > optical_count {
@@ -653,7 +847,7 @@ pub fn track_sets(sets: &[Vec<usize>], records: &[Record], options: &Options) ->
         optical: vec![false; records.len()],
         ..SetMarking::default()
     };
-    let mut mates: std::collections::HashMap<&str, Vec<usize>> = std::collections::HashMap::new();
+    let mut mates: HashMap<&str, Vec<usize>> = HashMap::new();
     for (index, record) in records.iter().enumerate() {
         mates.entry(record.name.as_str()).or_default().push(index);
     }
@@ -664,7 +858,7 @@ pub fn track_sets(sets: &[Vec<usize>], records: &[Record], options: &Options) ->
 }
 
 pub fn mark_duplicate_sets_tracked(records: &[Record], options: &Options) -> SetMarking {
-    let mut mates: std::collections::HashMap<&str, Vec<usize>> = std::collections::HashMap::new();
+    let mut mates: HashMap<&str, Vec<usize>> = HashMap::new();
     for (index, record) in records.iter().enumerate() {
         mates.entry(record.name.as_str()).or_default().push(index);
     }
@@ -673,41 +867,54 @@ pub fn mark_duplicate_sets_tracked(records: &[Record], options: &Options) -> Set
     marking
 }
 
-/// [`mark_duplicate_sets_tracked`] with the records' places one after another. `marked` is told of
-/// each duplicate; the records flagged optical are not kept, as `mates` would need the whole file.
+/// [`mark_duplicate_sets_tracked`] with the records' places shared out among threads. `marked` is
+/// told of each duplicate; the records flagged optical are not kept, as `mates` would need the whole
+/// file.
 pub fn mark_places(
-    spool: PlaceSpool,
+    places: &Places,
     options: &Options,
-    mut marked: impl FnMut(usize),
+    marked: impl Fn(u64) + Sync,
 ) -> io::Result<SetMarking> {
-    let mut marking = SetMarking::default();
-    for place in spool.places()? {
-        let place = place?;
+    let markings = places.share(SetMarking::default, |marking, place| {
         // The first record of a set is never marked, and a set of one is not tracked.
         if place.records.len() == 1 {
-            continue;
+            return;
         }
-        mark_place(
-            &place.records,
-            options,
-            &std::collections::HashMap::new(),
-            &mut marking,
-        );
+        mark_place(&place.records, options, &HashMap::new(), marking);
         for (index, duplicate) in place.indices.iter().zip(&marking.duplicate) {
             if *duplicate {
                 marked(*index);
             }
         }
+    })?;
+    let mut all = SetMarking::default();
+    for marking in markings {
+        all.track(marking);
     }
-    Ok(marking)
+    Ok(all)
+}
+
+/// The coordinate at which a record of a file sorted by coordinate is to be looked at with others for
+/// [`mark_place`], or `Some(None)` for one that is a set of its own wherever it lies. `None` for one
+/// that says it is mapped to nowhere.
+pub fn set_coordinate(record: &Record) -> Option<Option<i32>> {
+    let coordinate = read_coordinate(record);
+    let (unmapped, reverse) = (record.unmapped(), record.reverse_strand());
+    if unmapped && (record.reference_index < 0 || reverse && coordinate == 0) {
+        // An unmapped read begins no set. It joins one of the mapped reads that end where it does,
+        // but its end is at 0, however far down the reference it lies, and theirs never is.
+        return Some(None);
+    }
+    let nowhere = record.reference_index < 0 || !unmapped && reverse && coordinate <= 0;
+    (!nowhere).then_some(Some(coordinate))
 }
 
 /// Marks the sets of `records`, whose flags replace those `marking` held, and adds their tracking
 /// to the rest of it.
-fn mark_place(
+pub fn mark_place(
     records: &[Record],
     options: &Options,
-    mates: &std::collections::HashMap<&str, Vec<usize>>,
+    mates: &HashMap<&str, Vec<usize>>,
     marking: &mut SetMarking,
 ) {
     // `DuplicateSet.sort` only ever SETS the flag, and clears it on the set's first record, so
@@ -733,6 +940,7 @@ fn mark_place(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
 
     fn some_records() -> Vec<Record> {
         let mut state = 7u32;
@@ -788,12 +996,22 @@ mod tests {
         let whole = mark_duplicate_sets_tracked(&records, &options);
         let args = ["MAX_RECORDS_IN_RAM=700".to_string()];
         let libraries = ["b", "a", "c"].map(Arc::from).to_vec();
-        let mut spool = PlaceSpool::new(libraries, &args).unwrap();
-        for (index, record) in records.iter().enumerate() {
-            spool.add(index, record, b"").unwrap();
+        let mut spool = PlaceSpool::new(libraries, 2, &args).unwrap();
+        let mut shares = [spool.share(), spool.share()];
+        for (index, record) in (0..).zip(&records) {
+            let share = match index % 7 {
+                0..2 => &mut spool,
+                other => &mut shares[other as usize % 2],
+            };
+            share.add(index, record, &index.to_le_bytes()).unwrap();
         }
-        let mut duplicate = vec![false; records.len()];
-        let marking = mark_places(spool, &options, |index| duplicate[index] = true).unwrap();
+        let places = spool.together(shares).unwrap();
+        let duplicate = Mutex::new(vec![false; records.len()]);
+        let marking = mark_places(&places, &options, |index| {
+            duplicate.lock().unwrap()[index as usize] = true;
+        })
+        .unwrap();
+        let duplicate = duplicate.into_inner().unwrap();
         assert_eq!(duplicate, whole.duplicate);
         assert!(duplicate.contains(&true));
         assert_eq!(marking.optical_pairs, whole.optical_pairs);
@@ -801,6 +1019,35 @@ mod tests {
         assert_eq!(marking.all_sets, whole.all_sets);
         assert_eq!(marking.optical_sets, whole.optical_sets);
         assert_eq!(marking.non_optical_sets, whole.non_optical_sets);
+
+        // One after the other they are the same places, with what was kept.
+        let each = |place: &Place| {
+            let known = |(at, record): (usize, &Record)| {
+                let index = place.indices[at];
+                assert_eq!(*place.kept[at], index.to_le_bytes());
+                assert_eq!(*record, records[index as usize]);
+                index as usize
+            };
+            let known = place.records.iter().enumerate().map(known);
+            known.collect::<Vec<_>>()
+        };
+        for most in [500, usize::MAX] {
+            let mut read = Vec::new();
+            let turn = |place| {
+                read.push(place);
+                read.len() < most
+            };
+            places.in_turn(each, turn).unwrap();
+            assert!(read.iter().all(|place| place.is_sorted()));
+            let key = |place: &Vec<usize>| {
+                let record = &records[place[0]];
+                let reference = record.reference_index as u32;
+                (record.library.clone(), reference, read_coordinate(record))
+            };
+            assert!(read.is_sorted_by_key(key));
+            let held: usize = read.iter().map(Vec::len).sum();
+            assert!(read.len() == most || held == records.len());
+        }
     }
 
     /// The keys alone cut the sets the records do.

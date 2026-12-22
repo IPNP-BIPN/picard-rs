@@ -195,6 +195,7 @@ pub mod vcf_to_interval_list;
 pub mod view_sam;
 pub mod wgs_cli;
 pub mod wgs_walk;
+pub mod window;
 
 pub use cycle::{
     BaseDistributionByCycleMetrics, CollectBaseDistributionByCycle, MeanQualityByCycle,

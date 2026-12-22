@@ -14,19 +14,20 @@ use std::sync::Arc;
 use htsjdk_bam::header::SamHeader;
 use htsjdk_bam::record::BamRecord;
 use htsjdk_bam::sam_file::write_sam;
-use htsjdk_bam::tag::{Tag, TagValue};
+use htsjdk_bam::tag::Tag;
 use htsjdk_metrics::file::MetricsFile;
-use picard_analysis::bam_edit::TagEdit;
 use picard_analysis::bam_stream::{Input, Kept, Records};
 use picard_analysis::mark_duplicates::{
     base_quality_score, shared_read_group_id, Options, Record, ScoringStrategy, Span,
 };
 use picard_analysis::mate_cigar_duplicates::needs_mate_cigar;
 use picard_analysis::metrics_cli::{fail, group_place, read_input, thrown, Args};
+use picard_analysis::sort_sam::runs::SortingCollection;
+use picard_analysis::sort_sam::{sorting_args, SortOrder};
 use picard_analysis::stream_output::Output;
-use picard_analysis::umi_aware::{decided_alone, run, Answer, Bucket, UmiAwareOptions, UmiWindow};
-
-const DUPLICATE_READ: u16 = 0x400;
+use picard_analysis::umi_aware::{
+    decided_alone, mark_in_one_pass, run, Answer, Counted, UmiAwareOptions, UmiWindow, Writing,
+};
 
 fn tag_of(name: &str) -> Tag {
     let bytes = name.as_bytes();
@@ -107,17 +108,17 @@ fn main() {
             .is_some_and(picard_analysis::args::is_true)
             .then_some("coordinate")
     });
-    // Read twice: once to measure the file (below), once to mark and write it, holding only the
-    // window. One input is streamed, and its first read checks the whole file, so a damaged one
-    // is refused here as reading it whole refused it. Several are merged in memory by
-    // `openInputs`, once per pass.
+    // A plain file is read once. Another is read twice more: once to measure it (below), once to mark
+    // and write it, holding only the window. One input is streamed, and its first read checks the
+    // whole file, so a damaged one is refused here as reading it whole refused it. Several are merged
+    // in memory by `openInputs`, once per pass.
     // `keep` names the tags of a pass that writes no record.
     let open = |streamed: Option<bool>,
                 keep: Option<&'static [&'static [u8; 2]]>|
      -> (SamHeader, Records, bool) {
         if let [input] = inputs.as_slice() {
             let opened = match streamed {
-                None => Input::open(input),
+                None => Input::open_to_fold(input),
                 Some(streamed) => Input::reopen(input, streamed),
             }
             .unwrap_or_else(|e| fail(&e.message()));
@@ -141,10 +142,47 @@ fn main() {
         let records = records.unwrap_or_default();
         (header, Records::Decoded(records.into_iter(), None), false)
     };
-    let (mut header, records, streamed) = open(None, Some(&[b"RG", b"MC"]));
+    let (mut header, records, streamed) = open(None, None);
     if header.attributes.get("SO") != Some("coordinate") {
         thrown("picard.PicardException: This program requires inputs in coordinate SortOrder");
     }
+
+    // `COMMENT.forEach(outputHeader::addComment)`, inherited from SimpleMarkDuplicatesWithMateCigar.
+    for comment in picard_analysis::args::process()
+        .into_iter()
+        .filter_map(|a| a.strip_prefix("COMMENT=").map(str::to_string))
+    {
+        header.comments.push(format!("@CO\t{comment}"));
+    }
+    let contigs: Vec<String> = header.sequences.iter().map(|s| s.name.clone()).collect();
+    let program_group =
+        picard_analysis::command_line::ProgramGroup::of("UmiAwareMarkDuplicatesWithMateCigar");
+    let mut writing = Writing {
+        sorted: true,
+        remove_duplicates: base.remove_duplicates,
+        umi_tag: tag_of(&umi_tag),
+        molecular_identifier_tag: args.get("MOLECULAR_IDENTIFIER_TAG").map(tag_of),
+        // `record.setAttribute(PG, chainedPgIds.get(...))`, inherited from
+        // SimpleMarkDuplicatesWithMateCigar: whenever PROGRAM_RECORD_ID is set, `ADD_PG_TAG_TO_READS`
+        // unread. Nothing fills `pgIdsSeen` in this one-pass tool, so the chain is empty, no `@PG` is
+        // added, and every record's `PG` is removed.
+        no_program: program_group.record_id.is_some(),
+        tied: Vec::new(),
+        spare: Vec::new(),
+    };
+    // Opened before the first record, as `makeWriter` is, so a throw leaves it empty.
+    let mut out =
+        Output::create(&output, &header, true).unwrap_or_else(|e| fail(&format!("{e:?}")));
+    let arguments: Vec<String> = picard_analysis::args::process().into_iter().collect();
+    let (most, dir) = sorting_args(&arguments).unwrap_or_else(|e| fail(&e));
+    let sorting = SortingCollection::new(SortOrder::Coordinate, most, dir);
+    let marked = mark_in_one_pass(
+        records, &mut out, &header, &contigs, &options, &writing, &sorting,
+    );
+    let records = match marked.unwrap_or_else(|e| fail(&e.to_string())) {
+        Ok(counted) => return finish(out, &header, counted, &metrics_path, &umi_metrics_path),
+        Err(records) => records.keeping_tags(&[b"RG", b"MC"]),
+    };
 
     // The read group's library, which is what a duplicate set is cut by, and the group's index in
     // the header, which is what `closeEnough` compares. One shared string per read group, so the
@@ -213,8 +251,6 @@ fn main() {
         })
     };
 
-    let contigs: Vec<String> = header.sequences.iter().map(|s| s.name.clone()).collect();
-
     // A first pass keeps nothing of a record: it finds the refusal below, the libraries, whether
     // the file is in the order its header claims, and how far a leading clip can put a record's
     // read coordinate before its start, which is how long the marking pass must hold a position.
@@ -273,74 +309,15 @@ fn main() {
         ));
     }
 
-    // `COMMENT.forEach(outputHeader::addComment)`, inherited from SimpleMarkDuplicatesWithMateCigar.
-    for comment in picard_analysis::args::process()
-        .into_iter()
-        .filter_map(|a| a.strip_prefix("COMMENT=").map(str::to_string))
-    {
-        header.comments.push(format!("@CO\t{comment}"));
-    }
-    let program_group =
-        picard_analysis::command_line::ProgramGroup::of("UmiAwareMarkDuplicatesWithMateCigar");
-    let molecular_identifier_tag = args.get("MOLECULAR_IDENTIFIER_TAG").map(tag_of);
-
     // The window follows one library of a sorted file; anything else is marked whole, as the
     // iterator's own sort would have it.
     // shortcut: several libraries hold the file in memory, as before; window them by library if
     // such files grow large.
     let window_reach = (sorted && libraries.len() == 1).then_some(reach);
     let mut window: UmiWindow<Kept> = UmiWindow::new(&contigs, &options, &libraries, window_reach);
-    // Opened before the first record, as `makeWriter` is, so a throw leaves it empty.
-    let mut out =
-        Output::create(&output, &header, true).unwrap_or_else(|e| fail(&format!("{e:?}")));
-    // The writer is not presorted: it sorts by `SAMRecordCoordinateComparator`, which breaks a
-    // tie in position on the strand, the name and the FLAGS the marking just set. A sorted file
-    // only reorders within one position; an unsorted one is sorted whole. Records the comparator
-    // calls equal keep the order the sets wrote them in, as its `SortingCollection` keeps it.
-    type Tied = (Kept, Vec<TagEdit>, (Bucket, u64));
-    let mut tied: Vec<Tied> = Vec::new();
-    let flush = |tied: &mut Vec<Tied>, out: &mut Output| {
-        tied.sort_by(|a, b| {
-            htsjdk_bam::coordinate::compare(&a.0.record, &b.0.record).then(a.2.cmp(&b.2))
-        });
-        for (mut written, edits, _) in tied.drain(..) {
-            out.write_edited(&mut written.as_read(), &edits)
-                .unwrap_or_else(|e| fail(&e.to_string()));
-        }
-    };
-    let mut emit = |mut written: Kept, answer: Answer, out: &mut Output| {
-        if base.remove_duplicates && answer.duplicate {
-            return;
-        }
-        let mut edits = Vec::new();
-        written.record.flags &= !DUPLICATE_READ;
-        if answer.duplicate {
-            written.record.flags |= DUPLICATE_READ;
-        }
-        if answer.umi_removed {
-            edits.push((tag_of(&umi_tag), None));
-        }
-        if let (Some(tag), Some(identifier)) =
-            (molecular_identifier_tag, answer.molecular_identifier)
-        {
-            edits.push((tag, Some(TagValue::Str(identifier))));
-        }
-        // `record.setAttribute(PG, chainedPgIds.get(...))`, inherited from
-        // SimpleMarkDuplicatesWithMateCigar: whenever PROGRAM_RECORD_ID is set, `ADD_PG_TAG_TO_READS`
-        // unread. Nothing fills `pgIdsSeen` in this one-pass tool, so the chain is empty, no `@PG` is
-        // added, and every record's `PG` is removed.
-        if program_group.record_id.is_some() {
-            edits.push((Tag::new(b"PG"), None));
-        }
-        if sorted
-            && tied.last().is_some_and(|last| {
-                htsjdk_bam::coordinate::file_order_compare(&last.0.record, &written.record)
-                    != std::cmp::Ordering::Equal
-            })
-        {
-            flush(&mut tied, out);
-        }
-        tied.push((written, edits, answer.written));
+    writing.sorted = sorted;
+    let mut emit = |mut read: Kept, answer: Answer, out: &mut Output| {
+        (writing.put(&mut read, answer, out)).unwrap_or_else(|e| fail(&e.to_string()));
     };
     let marked = (|| -> Result<(), String> {
         // What `to_record` reads.
@@ -387,11 +364,22 @@ fn main() {
         let _ = std::fs::write(&output, partial);
         thrown(&m)
     }
-    flush(&mut tied, &mut out);
+    (writing.flush(&mut out)).unwrap_or_else(|e| fail(&e.to_string()));
+    let counted = window.into_metrics();
+    finish(out, &header, counted, &metrics_path, &umi_metrics_path);
+}
+
+/// Closes the output and writes what was counted.
+fn finish(
+    out: Output,
+    header: &SamHeader,
+    (umi_metrics, metrics, tracked): Counted,
+    metrics_path: &str,
+    umi_metrics_path: &str,
+) {
     if let Err(e) = out.finish_create_index() {
         fail(&e.to_string());
     }
-    let (umi_metrics, metrics, tracked) = window.into_metrics();
 
     // The UMI metrics: one row per library, in the order the reference's map iterates them.
     let mut file = MetricsFile::new();
@@ -403,7 +391,7 @@ fn main() {
     for row in &umi_metrics {
         file.add_metric(row);
     }
-    if let Err(e) = std::fs::write(&umi_metrics_path, file.write()) {
+    if let Err(e) = std::fs::write(umi_metrics_path, file.write()) {
         fail(&format!("{e}"));
     }
 
@@ -426,7 +414,7 @@ fn main() {
         &tracked.optical_sets,
         &tracked.non_optical_sets,
     );
-    if let Err(e) = std::fs::write(&metrics_path, text) {
+    if let Err(e) = std::fs::write(metrics_path, text) {
         fail(&format!("{e}"));
     }
 }
