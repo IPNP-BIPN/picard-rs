@@ -308,6 +308,7 @@ impl Output {
                         let mut read = AsRead {
                             record: &mut *read.record,
                             bytes: Some(&edited),
+                            group: None,
                         };
                         self.line.clear();
                         if push_line(&mut self.line, header, &mut read) {

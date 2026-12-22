@@ -5,11 +5,10 @@
 //! `CollectTargetedPcrMetrics`. What runs is [`crate::targeted_metrics`].
 
 use htsjdk_bam::interval::IntervalList;
-use htsjdk_bam::record::BamRecord;
-use htsjdk_bam::tag::Tag;
 use htsjdk_metrics::file::{MetricBean, MetricsFile, Value};
 use htsjdk_metrics::format::format_double;
 
+use crate::bam_stream::AsRead;
 use crate::targeted_metrics::{
     calculate_gc, collect, hs_penalty, library_size, Level, Options, Panel, ReadGroup, Span,
     TargetMetrics,
@@ -480,7 +479,7 @@ pub fn main_for(tool: Tool) {
 
     let (header, records) = crate::bam_stream::Input::open(&input)
         .unwrap_or_else(|e| fail(&e.message()))
-        .keeping_tags(&[b"RG"])
+        .keeping_tags(&[])
         .into_parts();
     let names: Vec<String> = header.sequences.iter().map(|s| s.name.clone()).collect();
     let raw_targets = read_intervals(&targets_paths, &names);
@@ -517,11 +516,7 @@ pub fn main_for(tool: Tool) {
             platform_unit: g.attributes.get("PU").map(str::to_string),
         })
         .collect();
-    let group_of = |record: &BamRecord| -> Option<usize> {
-        record.tags.with_str(Tag::new(b"RG"), |id| {
-            id.and_then(|id| groups.iter().position(|g| g.id == id))
-        })
-    };
+    let group_of = |read: &AsRead| read.group_place(&header.read_groups);
     let outcome =
         collect(records, group_of, &groups, &panel, &options).unwrap_or_else(|e| thrown(&e));
 

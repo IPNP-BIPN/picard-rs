@@ -59,3 +59,24 @@ power cost, and were not the target they appear to be.
 See the table in the pull request that introduced this, taken on one machine, an Apple M4 Max running
 other work at the same time. Wall time there is noise, which is why instructions retired, CPU time
 and RSS are what was compared, with runs interleaved. These are not x86-64 figures: the throughput job in CI is.
+
+## Amended 2026-12-22: two batches of 512 KiB, whatever the inputs
+
+Decoding a record costs a third of what it did when this was written: records are read over those of
+an earlier batch, their tags stay a block of bytes, and bases are turned to letters sixteen at a time. The
+three threads keep up with a shorter lookahead, and the memory of most tools is now that lookahead
+and the inflaters' blocks, so it was measured again, on a tenth of the bench BAM with 4 and 16 threads,
+three runs each, content the same in all:
+
+| ahead | MergeSamFiles, two inputs, MiB | CollectQualityYieldMetrics, MiB | CPU |
+|---|---|---|---|
+| 4 of 1 MiB, more for more inputs | 114 / 150 | 30 / 42 | |
+| 4 of 1 MiB | 82 / 107 | 30 / 42 | 0% |
+| 2 of 1 MiB | 65 / 89 | 30 / 36 | 0 to 3% |
+| 4 of 512 KiB | 62 / 86 | 27 / 35 | -2 to 4% |
+| **2 of 512 KiB** | **51 / 72** | **24 / 29** | 0 to 2% |
+| 4 of 256 KiB | 52 / 74 | 24 / 30 | -2 to 3% |
+| 1 of 512 KiB | 46 / 67 | 22 / 28 | -2 to 2% |
+
+Two of 512 KiB it is, for every number of inputs: one ahead leaves no batch ready while the next is
+decoded, and saves 5 MiB at most. The batches no longer grow with the inputs read at once.

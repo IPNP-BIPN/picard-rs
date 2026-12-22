@@ -19,10 +19,11 @@
 use crate::record_validation::Validator;
 use htsjdk_bam::bases::NIBBLE_TO_BASE;
 use htsjdk_bam::cigar::{CigarElement, Op};
-use htsjdk_bam::header::SamHeader;
+use htsjdk_bam::header::{ReadGroup, SamHeader};
 use htsjdk_bam::reader::{BamReader, ReadError};
 use htsjdk_bam::record::BamRecord;
 use htsjdk_bam::sam_file::read_sam_with;
+use htsjdk_bam::tag::Tag;
 use htsjdk_bam::text_parse::{ParseError, ValidationStringency};
 use htsjdk_bgzf::BgzfError;
 use std::cell::RefCell;
@@ -31,7 +32,6 @@ use std::io::{self, BufRead, BufReader, Read};
 use std::num::NonZeroUsize;
 use std::os::unix::fs::FileExt;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 
 const HEADER: usize = 18;
@@ -256,6 +256,8 @@ struct Decoded {
     passes: bool,
     /// Where its bytes are in [`Batch::raw`], if a writer would write them for it.
     raw: Option<(usize, usize)>,
+    /// [`AsRead::group`].
+    group: Option<u32>,
 }
 
 /// The batches a [`Streaming`]'s tool is done with, which its decoding threads fill again.
@@ -301,8 +303,8 @@ impl Pool {
 /// How many batches may be cut ahead of the tool reading them, and how many inflated bytes each
 /// holds. Not a multiple of the cores: the tool takes the records on one thread, so more only holds
 /// more. See decision 0015 for the measurements behind both.
-const BATCHES_AHEAD: usize = 4;
-const STREAMED_BATCH: usize = 1 << 20;
+const BATCHES_AHEAD: usize = 2;
+const STREAMED_BATCH: usize = 1 << 19;
 
 /// The threads that decode those batches at most. Their own and not rayon's: a batch a tool waits
 /// for at the pace of its own work has them asleep on a channel, where rayon's idle workers spin
@@ -459,10 +461,12 @@ fn decode_batch(mut raw: Vec<u8>, how: &Decoding, mut batch: Batch) -> (Batch, b
         }
         let decoded = &mut records[count];
         let record = &mut decoded.record;
-        let Some((used, with_bytes)) = decode_next(&mut raw, at, how, &mut scratch, record) else {
+        let next = decode_next(&mut raw, at, how, &mut scratch, record);
+        let Some((used, with_bytes, group)) = next else {
             break;
         };
         decoded.raw = with_bytes.then_some((at, at + used));
+        decoded.group = group;
         decoded.passes = how.validator.passes(record);
         count += 1;
         at += used;
@@ -478,27 +482,27 @@ fn decode_batch(mut raw: Vec<u8>, how: &Decoding, mut batch: Batch) -> (Batch, b
     (batch, whole)
 }
 
-/// The record of `raw` at `at`, decoded over `record`: how long it is, and whether it can go with
-/// its bytes. `None` for one that does not decode.
+/// The record of `raw` at `at`, decoded over `record`: how long it is, whether it can go with its
+/// bytes, and its [`AsRead::group`]. `None` for one that does not decode.
 fn decode_next(
     raw: &mut [u8],
     at: usize,
     how: &Decoding,
     scratch: &mut Vec<u8>,
     record: &mut BamRecord,
-) -> Option<(usize, bool)> {
+) -> Option<(usize, bool, Option<u32>)> {
     let light = how
         .over
         .then(|| decode_over(&raw[at..], how, scratch, record))
         .flatten()
         // One that goes without its bytes is written from the record, which takes all of it.
-        .filter(|used| !how.encoded || settle_bytes(&mut raw[at..at + used], record));
-    if let Some(used) = light {
-        return Some((used, how.encoded));
+        .filter(|(used, _)| !how.encoded || settle_bytes(&mut raw[at..at + used], record));
+    if let Some((used, group)) = light {
+        return Some((used, how.encoded, group));
     }
     let (whole, used) = BamRecord::decode(&raw[at..]).ok()??;
     *record = whole;
-    Some((used, false))
+    Some((used, false, None))
 }
 
 /// Reads the records of [`Batches`], on any thread, as [`Records::lend_encoded`] lends them.
@@ -528,13 +532,15 @@ impl BatchReader {
     ) -> Option<()> {
         let (mut at, mut scratch, mut record) = (0, Vec::new(), BamRecord::default());
         while at < raw.len() {
-            let (used, with_bytes) = decode_next(raw, at, &self.0, &mut scratch, &mut record)?;
+            let next = decode_next(raw, at, &self.0, &mut scratch, &mut record)?;
+            let (used, with_bytes, group) = next;
             if !self.0.validator.passes(&record) {
                 return None;
             }
             each(&mut AsRead {
                 record: &mut record,
                 bytes: with_bytes.then(|| &raw[at..at + used]),
+                group,
             })?;
             at += used;
         }
@@ -575,19 +581,8 @@ pub fn indexing_bin(record: &BamRecord) -> Option<u16> {
 /// would have stopped there; what the cut leaves at the tail is decoded record by record, as before.
 fn decode_ahead(mut stream: FileStream, how: Decoding, send: mpsc::SyncSender<Piece>) {
     let how = Arc::new(how);
-    // Each input read at once makes the batches bigger: the threads wake as often as for one input.
-    static READING: AtomicUsize = AtomicUsize::new(0);
-    struct Reading;
-    impl Drop for Reading {
-        fn drop(&mut self) {
-            READING.fetch_sub(1, Ordering::Relaxed);
-        }
-    }
-    READING.fetch_add(1, Ordering::Relaxed);
-    let _reading = Reading;
     loop {
-        let Ok((batches, tail)) = stream.cut(1, STREAMED_BATCH * READING.load(Ordering::Relaxed))
-        else {
+        let Ok((batches, tail)) = stream.cut(1, STREAMED_BATCH) else {
             let _ = send.send(Piece::End(false));
             return;
         };
@@ -610,6 +605,7 @@ fn decode_ahead(mut stream: FileStream, how: Decoding, send: mpsc::SyncSender<Pi
                     record,
                     passes,
                     raw: None,
+                    group: None,
                 };
                 let batch = Batch {
                     records: vec![decoded],
@@ -630,8 +626,8 @@ fn decode_ahead(mut stream: FileStream, how: Decoding, send: mpsc::SyncSender<Pi
 }
 
 /// Decodes the record at the head of `raw` over `record`, into what that one had allocated, with
-/// only the tags [`Decoding::keep`] names where it names any, and gives the bytes it used. `None`
-/// for what only the whole decode can answer for: a tag of a type it does not know, an `H`, a value
+/// only the tags [`Decoding::keep`] names where it names any, and gives the bytes it used and the
+/// read group it met on its way. `None` for what only the whole decode can answer for: a tag of a type it does not know, an `H`, a value
 /// running past the record, a read group the header does not have, a name that is not ASCII, or a
 /// record that is not whole.
 ///
@@ -642,7 +638,7 @@ fn decode_over(
     how: &Decoding,
     scratch: &mut Vec<u8>,
     record: &mut BamRecord,
-) -> Option<usize> {
+) -> Option<(usize, Option<u32>)> {
     let length = usize::try_from(i32::from_le_bytes(raw.get(..4)?.try_into().ok()?)).ok()?;
     let total = 4 + length;
     let block = raw.get(..total)?;
@@ -661,8 +657,10 @@ fn decode_over(
     scratch.extend_from_slice(&[0; FIXED]);
     let Some(keep) = how.keep else {
         scratch.extend_from_slice(tags);
-        return decode_fields(scratch, record, fixed, name, cigar, packed, quals).map(|()| total);
+        return decode_fields(scratch, record, fixed, name, cigar, packed, quals)
+            .map(|()| (total, None));
     };
+    let mut group = None;
     let mut at = 0;
     while at < tags.len() {
         let key = [tags[at], *tags.get(at + 1)?];
@@ -685,8 +683,11 @@ fn decode_over(
         };
         let value = value.get(..size)?;
         // Validation reads no tag but `RG`, and only to find it in the header.
-        if key == *b"RG" && !(ty == b'Z' && how.validator.has_read_group(&value[..size - 1])) {
-            return None;
+        if key == *b"RG" {
+            if ty != b'Z' || group.is_some() {
+                return None;
+            }
+            group = Some(how.validator.read_group(&value[..size - 1])?);
         }
         let end = at + 3 + size;
         if keep.iter().any(|kept| **kept == key) {
@@ -694,7 +695,7 @@ fn decode_over(
         }
         at = end;
     }
-    decode_fields(scratch, record, fixed, name, cigar, packed, quals).map(|()| total)
+    decode_fields(scratch, record, fixed, name, cigar, packed, quals).map(|()| (total, group))
 }
 
 /// Where the first NUL is, a word at a time: the texts of a record are short.
@@ -906,9 +907,21 @@ pub struct AsRead<'a> {
     pub record: &'a mut BamRecord,
     /// What a BAM writer would write for it as it was read. Without them, `record` is whole.
     pub(crate) bytes: Option<&'a [u8]>,
+    /// The place of its read group in the header of its file, or `None` where the tags of `record`
+    /// say whether it has one.
+    pub(crate) group: Option<u32>,
 }
 
 impl AsRead<'_> {
+    /// The place in `groups`, the header's of the file it was read from, of the record's. The tool
+    /// need not keep `RG` for it.
+    pub fn group_place(&self, groups: &[ReadGroup]) -> Option<usize> {
+        self.group.map(|place| place as usize).or_else(|| {
+            let place = |id: &str| crate::metrics_cli::group_place(groups, id);
+            (self.record.tags).with_str(Tag::new(b"RG"), |id| id.and_then(place))
+        })
+    }
+
     /// What a BAM writer would write for the record as it was read, if it was lent with that.
     pub fn bytes(&self) -> Option<&[u8]> {
         self.bytes
@@ -927,6 +940,7 @@ impl AsRead<'_> {
     /// without its bases and qualities, which those hold.
     pub fn keep(&mut self, kept: &mut Kept) {
         std::mem::swap(self.record, &mut kept.record);
+        kept.group = self.group;
         kept.bytes.clear();
         if let Some(bytes) = self.bytes {
             kept.bytes.extend_from_slice(bytes);
@@ -966,6 +980,7 @@ impl AsRead<'_> {
         Some(AsRead {
             record: self.record,
             bytes: Some(buffer),
+            group: self.group,
         })
     }
 }
@@ -977,12 +992,16 @@ pub struct Kept {
     pub record: BamRecord,
     /// Empty where it was lent without them.
     pub(crate) bytes: Vec<u8>,
+    /// [`AsRead::group`].
+    group: Option<u32>,
 }
 
 impl From<BamRecord> for Kept {
     fn from(record: BamRecord) -> Kept {
-        let bytes = Vec::new();
-        Kept { record, bytes }
+        Kept {
+            record,
+            ..Kept::default()
+        }
     }
 }
 
@@ -995,6 +1014,7 @@ impl Kept {
         let cigar = &rest[..4 * usize::from(u16::from_le_bytes([fixed[16], fixed[17]]))];
         let record = &mut self.record;
         let read = decode_fields(&mut [0; FIXED], record, fixed, name, cigar, &[], &[]);
+        self.group = None;
         self.bytes.clear();
         self.bytes.extend_from_slice(bytes);
         read.is_some()
@@ -1016,6 +1036,7 @@ impl Kept {
         AsRead {
             record: &mut self.record,
             bytes: (!self.bytes.is_empty()).then_some(&self.bytes),
+            group: self.group,
         }
     }
 
@@ -1121,6 +1142,7 @@ impl Lent {
             (Some(taken), _) => AsRead {
                 record: taken,
                 bytes: None,
+                group: None,
             },
             (None, Records::Stream(streaming, _)) => {
                 let Batch { records, raw } = &mut streaming.current;
@@ -1128,6 +1150,7 @@ impl Lent {
                 AsRead {
                     record: &mut lent.record,
                     bytes: lent.raw.map(|(from, to)| &raw[from..to]),
+                    group: lent.group,
                 }
             }
             _ => unreachable!("advanced to a record"),
@@ -1432,7 +1455,7 @@ pub fn one_pass(
             let mut at = 0;
             while at < raw.len() {
                 match decode_next(&mut raw, at, &how, &mut scratch, &mut record) {
-                    Some((used, _)) if read(&record) => at += used,
+                    Some((used, ..)) if read(&record) => at += used,
                     _ => return false,
                 }
             }
@@ -2061,7 +2084,9 @@ mod tests {
         use htsjdk_bam::header::ReadGroup;
         use htsjdk_bam::tag::{Tag, Tags};
         let mut header = SamHeader::new();
-        header.read_groups.push(ReadGroup::new("group"));
+        for id in ["first", "group", "group"] {
+            header.read_groups.push(ReadGroup::new(id));
+        }
         let mut how = Decoding {
             validator: Validator::new(&header, &[]),
             keep: Some(&[b"OQ"]),
@@ -2087,7 +2112,8 @@ mod tests {
         for keep in [Some(&[b"OQ"][..]), None, Some(&[])] {
             how.keep = keep;
             let used = decode_over(&raw, &how, &mut scratch, &mut record);
-            assert_eq!(used, Some(raw.len()));
+            // Where all the tags are read none is looked at on its own.
+            assert_eq!(used, Some((raw.len(), keep.map(|_| 1))));
             let mut whole = BamRecord::decode(&raw).unwrap().unwrap().0;
             for key in [b"OQ", b"RG", b"XA", b"NM", b"XB", b"XF"] {
                 let tag = Tag::new(key);

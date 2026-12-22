@@ -144,10 +144,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     for input in &inputs {
         let mut opened = picard_analysis::bam_stream::Input::open(input)?;
         if !use_barcodes {
-            opened = opened.keeping_tags(&[b"RG"]);
+            opened = opened.keeping_tags(&[]);
         }
         let (header, records) = opened.into_parts();
         all_read_groups.extend(read_groups(&header));
+        let place_of = |id: &str| all_read_groups.iter().position(|(group, _)| group == id);
+        // Where each of this file's groups is among those of all.
+        let places: Vec<Option<usize>> = (header.read_groups.iter())
+            .map(|group| place_of(&group.id))
+            .collect();
 
         // `pendingByName`, which pairs the two ends however far apart they lie.
         struct Pending {
@@ -161,7 +166,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let mut pending: foldhash::HashMap<String, Pending> = foldhash::HashMap::default();
 
         let mut records = records.lend();
-        while let Some(record) = records.next_record() {
+        while let Some(read) = records.next_encoded() {
+            let record = &*read.record;
             if record.flags & READ_PAIRED_FLAG == 0 {
                 continue;
             }
@@ -185,14 +191,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 // `addLocationInformation` returning false leaves the read group at -1, and the
                 // library then falls back to "Unknown" however the record was tagged.
                 let read_group = if parsed.known {
-                    let id = tag_string(record, "RG");
-                    id.and_then(|id| {
-                        all_read_groups
-                            .iter()
-                            .position(|(group, _)| *group == id)
-                            .map(|index| index as i32)
-                    })
-                    .unwrap_or(-1)
+                    // A group its own header lacks may be another file's.
+                    let place = match read.group_place(&header.read_groups) {
+                        Some(group) => places[group],
+                        None => tag_string(record, "RG").and_then(|id| place_of(&id)),
+                    };
+                    place.map_or(-1, |place| place as i32)
                 } else {
                     -1
                 };

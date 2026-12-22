@@ -48,7 +48,8 @@ pub fn fix_each<E: From<io::Error>>(
         }
         fix(&mut records)?;
         for (record, bytes) in records.drain(..).zip(bytes.drain(..)) {
-            let mut fixed = Kept { record, bytes };
+            let mut fixed = Kept::from(record);
+            fixed.bytes = bytes;
             edits.clear();
             if !fixed.bytes.is_empty() {
                 for tag in SET.map(Tag::new) {

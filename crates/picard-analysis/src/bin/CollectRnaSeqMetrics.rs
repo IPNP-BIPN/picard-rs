@@ -25,7 +25,7 @@ use htsjdk_bam::interval::{Interval, IntervalList};
 use htsjdk_bam::overlap::OverlapDetector;
 use htsjdk_metrics::file::MetricsFile;
 use picard_analysis::metrics_cli::{
-    absolute, check_coordinate_sorted, fail, open_input, read_group, thrown, Args, ReferenceWalker,
+    absolute, check_coordinate_sorted, fail, open_input, thrown, Args, ReferenceWalker,
 };
 use picard_analysis::refflat;
 use picard_analysis::rnaseq_metrics::{RnaSeqMetricsCollector, StrandSpecificity};
@@ -127,11 +127,7 @@ fn main() {
     }
 
     // makeItSo.
-    // A run that is not split by read group has no use for a read's own.
-    let split = levels.iter().any(|level| *level != Level::AllReads);
-    let (header, records) = open_input(&input)
-        .keeping_tags(if split { &[b"MC", b"RG"] } else { &[b"MC"] })
-        .into_parts();
+    let (header, records) = open_input(&input).keeping_tags(&[b"MC"]).into_parts();
     picard_analysis::metrics_cli::check_reference_dictionary(&input, &header, reference.as_deref());
     let mut walker = reference.as_ref().map(|_| ReferenceWalker::default());
     check_coordinate_sorted(&input, &header, assume_sorted);
@@ -255,13 +251,15 @@ fn main() {
 
     let mut count = 0i64;
     let mut records = records.lend();
-    while let Some(record) = records.next_record() {
+    while let Some(read) = records.next_encoded() {
+        let record = &*read.record;
         if let Some(walker) = walker.as_mut() {
             if record.reference_index != -1 {
                 walker.get(record.reference_index);
             }
         }
-        let group = read_group(&header, record);
+        let group = read.group_place(&header.read_groups);
+        let group = group.map(|group| &header.read_groups[group]);
         for (level, units) in distributors.iter_mut() {
             let index = if *level == Level::AllReads {
                 0

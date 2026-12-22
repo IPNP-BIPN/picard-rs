@@ -30,7 +30,7 @@ use picard_analysis::base_class::{self, all_letters, mismatches, BaseClasses};
 use picard_analysis::fasta_records::{Reference, Stretch};
 use picard_analysis::java_hash_map::JavaHashMap;
 use picard_analysis::metrics_cli::{
-    absolute, fail, open_input, read_group, refuse_validation, thrown, Args, ReferenceWalker,
+    absolute, fail, open_input, refuse_validation, thrown, Args, ReferenceWalker,
 };
 
 const TOOL: &str = "CollectRrbsMetrics";
@@ -523,7 +523,7 @@ fn main() {
     }
     let summary_out = format!("{prefix}rrbs_summary_metrics");
     let details_out = format!("{prefix}rrbs_detail_metrics");
-    let (header, records) = open_input(&input).keeping_tags(&[b"RG"]).into_parts();
+    let (header, records) = open_input(&input).keeping_tags(&[]).into_parts();
     if !assume_sorted && header.attributes.get("SO") != Some("coordinate") {
         thrown(&format!(
             "picard.PicardException: The input file {} does not appear to be coordinate sorted",
@@ -593,7 +593,8 @@ fn main() {
     let mut walker = ReferenceWalker::default();
     let mut bases_of = contigs.spots();
     let mut records = records.lend();
-    while let Some(record) = records.next_record() {
+    while let Some(read) = records.next_encoded() {
+        let record = &*read.record;
         if record.flags & UNMAPPED != 0 {
             continue;
         }
@@ -614,8 +615,8 @@ fn main() {
             let index = if *level == Level::AllReads {
                 0
             } else {
-                let key = read_group(&header, record)
-                    .and_then(|g| key_of(*level, g))
+                let key = (read.group_place(&header.read_groups))
+                    .and_then(|group| key_of(*level, &header.read_groups[group]))
                     .unwrap_or_else(|| UNKNOWN.to_string());
                 match units.iter().position(|(k, _)| k.as_deref() == Some(&key)) {
                     Some(i) => i,

@@ -11,7 +11,6 @@
 //! base under the floor, so a file of well-formed barcodes reports nothing, and LOWERING the floor
 //! drops more reads rather than fewer.
 
-use htsjdk_bam::record::BamRecord;
 use htsjdk_bam::tag::{Tag, TagValue};
 use htsjdk_metrics::file::{Histogram, MetricsFile};
 use picard_analysis::args::arg;
@@ -22,7 +21,7 @@ use picard_analysis::collect_umi_prevalence_metrics::{
 use picard_analysis::duplicate_set::{cut_sets, read_coordinate, SetKey, PLACE};
 use picard_analysis::liftover_vcf::LineSpool;
 use picard_analysis::mark_duplicates::{Record as SetRecord, Span};
-use picard_analysis::metrics_cli::{group_place, string_tag};
+use picard_analysis::metrics_cli::string_tag;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     picard_analysis::argument_check::check("CollectUmiPrevalenceMetrics");
@@ -55,8 +54,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    // Only the tags read below are decoded: the two barcode tags, MC and RG.
-    let keep: Vec<&'static [u8; 2]> = [&barcode_tag[..], &barcode_quality_tag[..], "MC", "RG"]
+    // Only the tags read below are decoded: the two barcode tags and MC.
+    let keep: Vec<&'static [u8; 2]> = [&barcode_tag[..], &barcode_quality_tag[..], "MC"]
         .iter()
         .filter_map(|name| <[u8; 2]>::try_from(name.as_bytes()).ok())
         .map(|tag| &*Box::leak(Box::new(tag)))
@@ -79,19 +78,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }) as u32
         })
         .collect();
-    let library_of = |record: &BamRecord| -> u32 {
-        let group = record.tags.with_str(Tag::new(b"RG"), |id| {
-            id.and_then(|id| group_place(&header.read_groups, id))
-        });
-        group.map_or(0, |group| library_of_group[group])
-    };
-
     // `FilteringSamIterator` around the aggregate filter, which runs before the sets are cut. Each
     // kept record leaves what the sets are cut on and its barcode, sorted outside memory as
     // `DuplicateSetIterator` sorts the records.
     let mut kept = LineSpool::from_args(true, &args)?;
     let mut records = records.lend();
-    while let Some(record) = records.next_record() {
+    while let Some(as_read) = records.next_encoded() {
+        let record = &*as_read.record;
         let mut read = Read {
             unmapped: record.flags & 0x4 != 0,
             mapping_quality: i32::from(record.mapping_quality),
@@ -120,7 +113,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             mate_alignment_start: record.mate_alignment_start,
             ..Default::default()
         };
-        let library = library_of(record);
+        let group = as_read.group_place(&header.read_groups);
+        let library = group.map_or(0, |group| library_of_group[group]);
         let mut line = SetKey::of(&set_record, library).0.to_vec();
         line.extend_from_slice(read.barcode.take().unwrap_or_default().as_bytes());
         let contig = library * header.sequences.len() as u32 + record.reference_index as u32;

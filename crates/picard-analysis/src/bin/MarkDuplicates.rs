@@ -20,12 +20,12 @@ use htsjdk_bam::record::BamRecord;
 use htsjdk_bam::tag::{Tag, TagValue};
 use picard_analysis::args::arg;
 use picard_analysis::bam_edit::TagEdit;
-use picard_analysis::bam_stream::{Input, Records};
+use picard_analysis::bam_stream::{AsRead, Input, Records};
 use picard_analysis::mark_duplicates::{
     barcode_key, base_quality_score, Flags, Options, ReadEndsBuilder, Record, ScoringStrategy,
     Span, Spill, TaggingPolicy, Tally,
 };
-use picard_analysis::metrics_cli::{group_place, string_tag};
+use picard_analysis::metrics_cli::string_tag;
 use picard_analysis::stream_output::Output;
 use std::sync::Arc;
 
@@ -245,9 +245,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if let [input] = inputs.as_slice() {
                 let opened = match streamed {
                     // The marking looks at no other tag, unless it is told of a barcode's.
-                    None if !options.uses_barcodes() => {
-                        Input::open(input)?.keeping_tags(&[b"RG", b"PG"])
-                    }
+                    None if !options.uses_barcodes() => Input::open(input)?.keeping_tags(&[b"PG"]),
                     None => Input::open(input)?,
                     Some(streamed) => Input::reopen(input, streamed)?,
                 };
@@ -298,11 +296,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             None => unknown_library.clone(),
         })
         .collect();
-    let read_group_of = |record: &BamRecord| {
-        record.tags.with_str(Tag::new(b"RG"), |id| {
-            id.and_then(|id| group_place(&header.read_groups, id))
-        })
-    };
 
     // `getChainedPgIds`'s program ids are gathered on the same walk: one new `@PG` for every
     // program id the first pass saw on a record (no `PG` at all counting as one).
@@ -312,7 +305,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // not declare. The pass stops at the first unplaced unmapped read when coordinate-sorted.
     // What either pass reads of a record, built again on the second rather than kept, over the
     // record before it. The bases, the qualities and the cigar are the first pass's to read.
-    let summarize = |record: &BamRecord, scored: bool, marked: &mut Record| {
+    let summarize = |read: &AsRead, scored: bool, marked: &mut Record| {
+        let record = &*read.record;
         let tag_value = |tag: &Option<String>| {
             tag.as_ref().and_then(|tag| {
                 match record
@@ -326,7 +320,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         };
         marked.name.clear();
         marked.name.push_str(&record.read_name);
-        let group = read_group_of(record);
+        let group = read.group_place(&header.read_groups);
         let library = group.map_or(&unknown_library, |group| &libraries[group]);
         if !Arc::ptr_eq(&marked.library, library) {
             marked.library = library.clone();
@@ -395,7 +389,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let mut marked = Record::default();
     let mut records = records.lend();
-    while let Some(record) = records.next_record() {
+    while let Some(read) = records.next_encoded() {
+        let record = &*read.record;
         record.tags.with_str(Tag::new(b"PG"), |id| {
             if !seen.iter().any(|seen| seen.as_deref() == id) {
                 seen.push(id.map(str::to_string));
@@ -406,7 +401,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if record.flags & 0x4 != 0 && record.reference_index == -1 && header_order == "coordinate" {
             break;
         }
-        summarize(record, true, &mut marked);
+        summarize(&read, true, &mut marked);
         if record.flags & (0x1 | 0x4 | 0x8 | 0x100 | 0x800) == 0x1 && marked.read_group == -1 {
             eprintln!(
                     "Exception in thread \"main\" java.lang.NullPointerException: Cannot invoke \
@@ -465,13 +460,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // What the pass reads of a record, but for a barcode's tags: `DT` where it is left as it is.
     let records = match options.uses_barcodes() {
         true => records,
-        false => records.keeping_tags(&[b"RG", b"PG", b"DT"]),
+        false => records.keeping_tags(&[b"PG", b"DT"]),
     };
     let mut records = records.lend_encoded(writer.takes_encoded());
     let mut edits: Vec<TagEdit> = Vec::new();
     while let Some(mut read) = records.next_encoded() {
+        summarize(&read, false, &mut marked);
         let record = &mut *read.record;
-        summarize(record, false, &mut marked);
         let (duplicate, optical, duplicate_set) = flags.next(
             &marked.name,
             marked.secondary_or_supplementary() || marked.unmapped(),

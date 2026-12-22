@@ -21,8 +21,8 @@ use picard_analysis::collect_oxo_g_metrics::{finish, Counts, Metrics};
 use picard_analysis::fasta_records::{Reference, Spots};
 use picard_analysis::java_hash_map::JavaHashMap;
 use picard_analysis::metrics_cli::{
-    fail, open_input, original_qualities, read_group, read_interval_list, refuse_validation,
-    sort_order, thrown, Args, DbSnpMask, IntervalMask,
+    fail, open_input, original_qualities, read_interval_list, refuse_validation, sort_order,
+    thrown, Args, DbSnpMask, IntervalMask,
 };
 
 const TOOL: &str = "CollectOxoGMetrics";
@@ -224,7 +224,8 @@ fn main() {
 
     // doWork.
     let contigs = Reference::open(&reference).unwrap_or_else(|e| fail(&format!("{e:?}")));
-    let input_file = open_input(&input);
+    let keep: &[&[u8; 2]] = &[b"OQ"];
+    let input_file = open_input(&input).keeping_tags(keep);
     let streamed = input_file.streams();
     let (header, records) = input_file.into_parts();
     if header.read_groups.is_empty() {
@@ -439,7 +440,8 @@ fn main() {
         };
         let mut counted_before = (i32::MIN, i32::MIN);
         let mut records = records.lend();
-        while let Some(record) = records.next_record() {
+        while let Some(lent) = records.next_encoded() {
+            let record = &*lent.record;
             let flags = record.flags;
             // The tool's filters, which replace the iterator's defaults.
             if flags & SECONDARY != 0 || flags & DUPLICATE != 0 {
@@ -473,11 +475,8 @@ fn main() {
                 }
                 counted_before = start;
             }
-            let library = read_group(&header, record).map(|group| {
-                let mut groups = header.read_groups.iter();
-                let group = groups.position(|g| std::ptr::eq(g, group));
-                group_library[group.expect("a group of this header")]
-            });
+            let group = lent.group_place(&header.read_groups);
+            let library = group.map(|group| group_library[group]);
             let original = if use_oq {
                 original_qualities(record)
             } else {
@@ -560,7 +559,8 @@ fn main() {
     let coordinate = order == "coordinate";
     let (mut calculators, _) = walk(records, coordinate).unwrap_or_else(|| {
         let again = picard_analysis::bam_stream::Input::reopen(&input, streamed)
-            .unwrap_or_else(|e| fail(&e.message()));
+            .unwrap_or_else(|e| fail(&e.message()))
+            .keeping_tags(keep);
         walk(again.into_iter(), false).expect("a whole read is never out of order")
     });
 

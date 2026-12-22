@@ -27,7 +27,7 @@ use htsjdk_bam::record::BamRecord;
 use htsjdk_metrics::histogram::Histogram;
 
 use crate::adapter::AdapterUtility;
-use crate::bam_stream::Records;
+use crate::bam_stream::{AsRead, Records};
 use crate::base_class::count;
 use crate::mark_duplicates::{estimate_library_size, estimate_roi};
 use crate::theoretical_sensitivity::{het_snp_sensitivity, java_round, normalize};
@@ -819,7 +819,7 @@ fn key_of(level: Level, group: &ReadGroup) -> Option<String> {
 /// header knows.
 pub fn collect(
     records: Records,
-    group_of: impl Fn(&BamRecord) -> Option<usize>,
+    group_of: impl Fn(&AsRead) -> Option<usize>,
     groups: &[ReadGroup],
     panel: &Panel,
     options: &Options,
@@ -867,13 +867,14 @@ pub fn collect(
     }
 
     let mut records = records.lend();
-    while let Some(record) = records.next_record() {
+    while let Some(read) = records.next_encoded() {
+        let record = &*read.record;
         for d in distributors.iter_mut() {
             if d.level == Level::AllReads {
                 d.units[0].accept(record, panel, &index, options, &adapter);
                 continue;
             }
-            let key = group_of(record)
+            let key = group_of(&read)
                 .and_then(|i| key_of(d.level, &groups[i]))
                 .unwrap_or_else(|| "unknown".to_string());
             let at = d

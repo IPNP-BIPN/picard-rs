@@ -18,8 +18,8 @@ use picard_analysis::collect_sequencing_artifact_metrics::{
 use picard_analysis::fasta_records::Reference;
 use picard_analysis::java_hash_map::JavaHashMap;
 use picard_analysis::metrics_cli::{
-    check_coordinate_sorted, open_input, original_qualities, read_group, read_interval_list,
-    refuse_validation, thrown, Args, DbSnpMask, IntervalMask, ReferenceWalker,
+    check_coordinate_sorted, open_input, original_qualities, read_interval_list, refuse_validation,
+    thrown, Args, DbSnpMask, IntervalMask, ReferenceWalker,
 };
 
 use htsjdk_metrics::file::MetricsFile;
@@ -127,9 +127,7 @@ fn main() {
     let context_size = context_size as usize;
 
     // makeItSo.
-    let (header, records) = open_input(&input)
-        .keeping_tags(&[b"RG", b"OQ"])
-        .into_parts();
+    let (header, records) = open_input(&input).keeping_tags(&[b"OQ"]).into_parts();
     picard_analysis::metrics_cli::check_reference_dictionary(&input, &header, Some(&reference));
     let contigs = Reference::open(&reference)
         .unwrap_or_else(|e| picard_analysis::metrics_cli::fail(&format!("{e:?}")));
@@ -203,6 +201,17 @@ fn main() {
         false
     };
 
+    // Which counter takes the reads of each group, and which those of none.
+    let library_of = |group: usize| {
+        let library = header.read_groups[group].attributes.get("LB");
+        library.unwrap_or(UNKNOWN_LIBRARY)
+    };
+    let counter_of = |library: &str| counters.iter().position(|(name, _)| name == library);
+    let group_counters: Vec<Option<usize>> = (0..header.read_groups.len())
+        .map(|group| counter_of(library_of(group)))
+        .collect();
+    let unknown_counter = counter_of(UNKNOWN_LIBRARY);
+
     let mut walker = ReferenceWalker::default();
     let mut bases_of = contigs.spots();
     let (mut contexts, mut taken) = (Contexts::default(), Vec::new());
@@ -211,7 +220,8 @@ fn main() {
     let good = u8::from(minimum_quality <= 127);
     let mut count = 0i64;
     let mut records = records.lend();
-    while let Some(record) = records.next_record() {
+    while let Some(read) = records.next_encoded() {
+        let record = &*read.record;
         if record.reference_index != -1 {
             walker.get(record.reference_index);
         }
@@ -220,14 +230,13 @@ fn main() {
             record.mapping_quality,
             record.inferred_insert_size,
         ) {
-            let library = read_group(&header, record)
-                .map(|g| g.attributes.get("LB").unwrap_or(UNKNOWN_LIBRARY))
-                .unwrap_or(UNKNOWN_LIBRARY);
-            if !libraries.contains_key(library) {
+            let group = read.group_place(&header.read_groups);
+            let Some(counter) = group.map_or(unknown_counter, |group| group_counters[group]) else {
+                let library = group.map_or(UNKNOWN_LIBRARY, |group| library_of(group));
                 thrown(&format!(
                     "picard.PicardException: Record contains library that is missing from header: {library}"
                 ));
-            }
+            };
             let index = record.reference_index;
             let reference_bases = bases_of
                 .under(record, context_size)
@@ -239,11 +248,7 @@ fn main() {
                 None
             };
             let quals = original.as_deref().unwrap_or(&record.base_qualities);
-            let counter = &mut counters
-                .iter_mut()
-                .find(|(l, _)| l == library)
-                .expect("library")
-                .1;
+            let counter = &mut counters[counter].1;
             let negative = record.flags & REVERSE != 0;
             // An unpaired read counts as read ONE.
             let read_two = record.flags & (PAIRED | SECOND) == PAIRED | SECOND;

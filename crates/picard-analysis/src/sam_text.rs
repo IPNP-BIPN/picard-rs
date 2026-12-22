@@ -253,6 +253,7 @@ mod tests {
                 &mut AsRead {
                     record: &mut whole,
                     bytes: Some(&raw),
+                    group: None,
                 },
             ));
             assert_eq!(ours[6..], *line.as_bytes(), "{raw:?}");

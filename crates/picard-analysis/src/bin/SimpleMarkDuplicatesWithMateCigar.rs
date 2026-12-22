@@ -9,10 +9,9 @@
 use std::sync::Arc;
 
 use htsjdk_bam::header::SamHeader;
-use htsjdk_bam::record::BamRecord;
 use htsjdk_bam::tag::{Tag, TagValue};
 use picard_analysis::args::arg;
-use picard_analysis::bam_stream::{Input, Records};
+use picard_analysis::bam_stream::{AsRead, Input, Records};
 use picard_analysis::duplicate_set::{mark_places, PlaceSpool};
 use picard_analysis::mark_duplicates::{
     base_quality_score, Options, Record, ScoringStrategy, Span, TaggingPolicy, Tally,
@@ -106,7 +105,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if let [input] = inputs.as_slice() {
                 let opened = match streamed {
                     None if options.barcode_tag.is_none() => {
-                        Input::open(input)?.keeping_tags(&[b"MC", b"RG"])
+                        Input::open(input)?.keeping_tags(&[b"MC"])
                     }
                     None => Input::open(input)?,
                     Some(streamed) => Input::reopen(input, streamed)?,
@@ -152,20 +151,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             None => unknown_library.clone(),
         })
         .collect();
-    let library_of = |record: &BamRecord| -> (Arc<str>, i32) {
-        let group = record.tags.find(Tag::new(b"RG"));
-        let id = match group.as_deref() {
-            Some(TagValue::Str(s)) => Some(s.as_str()),
-            _ => None,
-        };
-        match id.and_then(|id| picard_analysis::metrics_cli::group_place(&header.read_groups, id)) {
+    let library_of = |group: Option<usize>| -> (Arc<str>, i32) {
+        match group {
             Some(position) => (libraries[position].clone(), position as i32),
             None => (unknown_library.clone(), -1),
         }
     };
 
-    let to_record = |record: &BamRecord| -> Record {
-        let (library, read_group) = library_of(record);
+    let to_record = |read: &AsRead| -> Record {
+        let record = &*read.record;
+        let group = read.group_place(&header.read_groups);
+        let (library, read_group) = library_of(group);
+        let id = group.map(|group| group_ids[group].clone());
         Record {
             name: record.read_name.clone(),
             flags: record.flags,
@@ -187,7 +184,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }),
             existing_dt: None,
-            read_group_id: picard_analysis::mark_duplicates::read_group_id(record, &group_ids),
+            read_group_id: id
+                .or_else(|| picard_analysis::mark_duplicates::read_group_id(record, &group_ids)),
             mate_span: match record.tags.find(Tag::new(b"MC")).as_deref() {
                 Some(TagValue::Str(text)) => htsjdk_bam::text_parse::parse_cigar(text)
                     .ok()
@@ -228,8 +226,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut refusal = None;
     let mut count = 0;
     let mut records = records.lend();
-    while let Some(record) = records.next_record() {
-        let marked = to_record(record);
+    while let Some(read) = records.next_encoded() {
+        let marked = to_record(&read);
         // Of the refusals, the second record's comes before the first's, and that before the rest.
         if let Err(refused) = mate_cigar_or_refusal(count, &marked, &contigs) {
             if refusal.is_none() || count == 1 {
@@ -272,16 +270,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // `MarkDuplicates.buildSortedReadEndLists`, which this one-pass tool never calls), so the chain
     // is empty, no `@PG` is added, and the lookup is `null` for every record: its `PG` is removed.
     let no_program = (program_group.record_id.is_some()).then_some((Tag::new(b"PG"), None));
-    let records = open(Some(streamed))?.1.keeping_tags(&[b"RG"]);
+    let records = open(Some(streamed))?.1.keeping_tags(&[]);
     let mut records = records.lend_encoded(out.takes_encoded());
     let mut index = 0;
     while let Some(mut read) = records.next_encoded() {
+        let group = read.group_place(&header.read_groups);
         let written = &mut *read.record;
         let duplicate = duplicates[index / 64] >> (index % 64) & 1 != 0;
         index += 1;
         let counted = Record {
             flags: written.flags,
-            library: library_of(written).0,
+            library: library_of(group).0,
             ..Record::default()
         };
         // A `DT` the input carried stays as it is.

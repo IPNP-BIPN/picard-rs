@@ -116,7 +116,8 @@ impl std::fmt::Display for ValidationError {
 /// text's, or the binary one when the text has none) and the read group IDs.
 pub struct Validator {
     sequences: Vec<(String, i32)>,
-    read_groups: foldhash::HashSet<String>,
+    /// The place in the header of the first of each ID.
+    read_groups: foldhash::HashMap<String, u32>,
     record_number: i64,
     stringency: Stringency,
 }
@@ -132,9 +133,13 @@ impl Validator {
                 .map(|s| (s.name.clone(), s.length))
                 .collect()
         };
+        let mut read_groups = foldhash::HashMap::default();
+        for (group, place) in header.read_groups.iter().zip(0..) {
+            read_groups.entry(group.id.clone()).or_insert(place);
+        }
         Validator {
             sequences,
-            read_groups: header.read_groups.iter().map(|rg| rg.id.clone()).collect(),
+            read_groups,
             record_number: 0,
             stringency: stringency(),
         }
@@ -171,9 +176,10 @@ impl Validator {
         self.record_number += 1;
     }
 
-    /// Whether the header has the read group `id`, which is all an `RG` is checked for.
-    pub(crate) fn has_read_group(&self, id: &[u8]) -> bool {
-        std::str::from_utf8(id).is_ok_and(|id| self.read_groups.contains(id))
+    /// The place in the header of the read group `id`, if it has it, which is all an `RG` is
+    /// checked for.
+    pub(crate) fn read_group(&self, id: &[u8]) -> Option<u32> {
+        self.read_groups.get(std::str::from_utf8(id).ok()?).copied()
     }
 
     /// Whether [`Self::check`] passes `rec` in silence: nothing thrown and nothing printed.
@@ -366,7 +372,7 @@ impl Validator {
         }
         // `with_str` reads the block as it is: `get` would decode every tag of every record.
         let missing = rec.tags.with_str(Tag::new(b"RG"), |id| {
-            id.filter(|id| !self.read_groups.contains(*id))
+            id.filter(|id| !self.read_groups.contains_key(*id))
                 .map(str::to_string)
         });
         if let Some(id) = missing {
