@@ -243,6 +243,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         |streamed: Option<bool>| -> Result<(SamHeader, Records, bool), Box<dyn std::error::Error>> {
             if let [input] = inputs.as_slice() {
                 let opened = match streamed {
+                    // The marking looks at no other tag, unless it is told of a barcode's.
+                    None if !options.uses_barcodes() => {
+                        Input::open(input)?.keeping_tags(&[b"RG", b"PG"])
+                    }
                     None => Input::open(input)?,
                     Some(streamed) => Input::reopen(input, streamed)?,
                 };
@@ -285,11 +289,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // the header, which is what `closeEnough` compares. One shared string per read group, so the
     // records of a library hold a pointer each rather than a copy.
     let unknown_library: Arc<str> = Arc::from("Unknown Library");
-    let group_ids: Vec<Arc<str>> = header
-        .read_groups
-        .iter()
-        .map(|group| Arc::from(group.id.as_str()))
-        .collect();
     let libraries: Vec<Arc<str>> = header
         .read_groups
         .iter()
@@ -298,14 +297,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             None => unknown_library.clone(),
         })
         .collect();
-    let library_of = |record: &BamRecord| -> (Arc<str>, i32) {
-        let position = record.tags.with_str(Tag::new(b"RG"), |id| {
+    let read_group_of = |record: &BamRecord| {
+        record.tags.with_str(Tag::new(b"RG"), |id| {
             id.and_then(|id| header.read_groups.iter().position(|group| group.id == id))
-        });
-        match position {
-            Some(position) => (libraries[position].clone(), position as i32),
-            None => (unknown_library.clone(), -1),
-        }
+        })
     };
 
     // `getChainedPgIds`'s program ids are gathered on the same walk: one new `@PG` for every
@@ -314,9 +309,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // `buildSortedReadEndLists` keys every primary mapped read whose mate is mapped on
     // `rec.getReadGroup().getReadGroupId()`, which is null with no RG tag or one the header does
     // not declare. The pass stops at the first unplaced unmapped read when coordinate-sorted.
-    // What either pass reads of a record, built again on the second rather than kept.
-    let summary = |record: &BamRecord| -> Record {
-        let (library, read_group) = library_of(record);
+    // What either pass reads of a record, built again on the second rather than kept, over the
+    // record before it. The bases, the qualities and the cigar are the first pass's to read.
+    let summarize = |record: &BamRecord, scored: bool, marked: &mut Record| {
         let tag_value = |tag: &Option<String>| {
             tag.as_ref().and_then(|tag| {
                 match record
@@ -328,31 +323,35 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             })
         };
-        let barcode = tag_value(&options.barcode_tag);
-        let mut marked = Record {
-            name: record.read_name.clone(),
-            flags: record.flags,
-            reference_index: record.reference_index,
-            alignment_start: record.alignment_start,
-            span: Span::of(&record.cigar),
-            read_length: record.read_bases.len() as u32,
-            base_quality_score: base_quality_score(&record.base_qualities),
-            mate_reference_index: record.mate_reference_index,
-            library,
-            read_group,
-            barcode,
-            existing_dt: string_tag(record, b"DT"),
-            read_group_id: picard_analysis::mark_duplicates::read_group_id(record, &group_ids),
-            mate_span: None,
-            mate_alignment_start: record.mate_alignment_start,
-        };
+        marked.name.clear();
+        marked.name.push_str(&record.read_name);
+        let group = read_group_of(record);
+        let library = group.map_or(&unknown_library, |group| &libraries[group]);
+        if !Arc::ptr_eq(&marked.library, library) {
+            marked.library = library.clone();
+        }
+        marked.read_group = group.map_or(-1, |group| group as i32);
+        marked.flags = record.flags;
+        marked.reference_index = record.reference_index;
+        marked.alignment_start = record.alignment_start;
+        marked.mate_reference_index = record.mate_reference_index;
+        marked.mate_alignment_start = record.mate_alignment_start;
+        marked.barcode = tag_value(&options.barcode_tag);
+        if scored {
+            marked.base_quality_score = base_quality_score(&record.base_qualities);
+        } else if !options.clear_dt {
+            marked.existing_dt = string_tag(record, b"DT");
+        }
+        if scored || options.uses_barcodes() {
+            marked.span = Span::of(&record.cigar);
+        }
         // `buildReadEnds` keys a mapped primary read on its top-strand normalized UMI and, with a
         // read barcode tag, on read one's barcode or read two's.
         if options.uses_barcodes() && !marked.unmapped() && !marked.secondary_or_supplementary() {
             let umi = top_strand_normalized_umi(
                 &header,
                 record,
-                &marked,
+                marked,
                 marked.barcode.as_deref(),
                 duplex,
             )
@@ -368,16 +367,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 umi
             };
         }
-        marked
     };
     // `buildSortedReadEndLists`' `maxInMemory`: the ratio of the heap, in read ends. The heap is
-    // the one a JVM would get here; an end is the 64 bytes the pass keeps of it.
+    // the one a JVM would get here; an end is the 64 bytes the pass keeps of it. Past `ENOUGH` of
+    // them, more in RAM is no faster than the runs on disk, and what is decided is the same.
+    const ENOUGH: usize = 1 << 18;
     let ratio = arg(&args, "SORTING_COLLECTION_SIZE_RATIO=")
         .map(|v| v.parse::<f64>())
         .transpose()?
         .unwrap_or(0.25);
     let max_memory = picard_analysis::command_line::container_max_memory().unwrap_or(i64::MAX);
-    let max_in_ram = ((max_memory as f64 * ratio) / 64.0).min(f64::from(i32::MAX - 32)) as usize;
+    let max_in_ram = (((max_memory as f64 * ratio) / 64.0) as usize).min(ENOUGH);
     // shortcut: the first TMP_DIR only, as SortSam's collection takes it.
     let tmp_dir = arg(&args, "TMP_DIR=")
         .map(std::path::PathBuf::from)
@@ -388,18 +388,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         max_in_ram,
         tmp_dir,
     });
-    for record in records {
-        let id = string_tag(&record, b"PG");
-        if !seen.contains(&id) {
-            seen.push(id);
-        }
+    let tag_duplicate_set_members = flag("TAG_DUPLICATE_SET_MEMBERS=", false);
+    if !tag_duplicate_set_members {
+        ends = ends.without_set_members();
+    }
+    let mut marked = Record::default();
+    let mut records = records.lend();
+    while let Some(record) = records.next_record() {
+        record.tags.with_str(Tag::new(b"PG"), |id| {
+            if !seen.iter().any(|seen| seen.as_deref() == id) {
+                seen.push(id.map(str::to_string));
+            }
+        });
         // The first unplaced unmapped read ends the pass, after its `PG` id is collected: no
         // record after it adds an id or a read end.
         if record.flags & 0x4 != 0 && record.reference_index == -1 && header_order == "coordinate" {
             break;
         }
-        let read_group = library_of(&record).1;
-        if record.flags & (0x1 | 0x4 | 0x8 | 0x100 | 0x800) == 0x1 && read_group == -1 {
+        summarize(record, true, &mut marked);
+        if record.flags & (0x1 | 0x4 | 0x8 | 0x100 | 0x800) == 0x1 && marked.read_group == -1 {
             eprintln!(
                     "Exception in thread \"main\" java.lang.NullPointerException: Cannot invoke \
                      \"htsjdk.samtools.SAMReadGroupRecord.getReadGroupId()\" because the return value of \
@@ -407,8 +414,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 );
             std::process::exit(1);
         }
-        ends.push(&summary(&record))?;
+        ends.push(&marked)?;
     }
+    drop(records);
     let mut decisions = ends.decide()?;
 
     // `createOutHeader`: assuming queryname says the file is queryname GROUPED, which is not a
@@ -425,7 +433,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     {
         out_header.comments.push(format!("@CO\t{comment}"));
     }
-    let tag_duplicate_set_members = flag("TAG_DUPLICATE_SET_MEMBERS=", false);
     let molecular_identifier_tag = arg(&args, "MOLECULAR_IDENTIFIER_TAG=")
         .filter(|tag| tag != "null" && options.barcode_tag.is_some());
     let add_pg_tag = flag("ADD_PG_TAG_TO_READS=", true);
@@ -455,7 +462,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut tally = Tally::default();
     let (_, records, _) = open(Some(streamed))?;
     for record in records {
-        let marked = summary(&record);
+        summarize(&record, false, &mut marked);
         let (duplicate, optical, duplicate_set) = flags.next(
             &marked.name,
             marked.secondary_or_supplementary() || marked.unmapped(),
@@ -545,8 +552,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         // `rec.setAttribute(PG, chainedPgIds.get(rec.getStringAttribute(PG)))`.
         if let (true, Some(chained)) = (add_pg_tag, &chained) {
-            let old = string_tag(&written, b"PG");
-            match picard_analysis::command_line::chained_id(chained, old.as_deref()) {
+            let id = written.tags.with_str(Tag::new(b"PG"), |old| {
+                picard_analysis::command_line::chained_id(chained, old)
+            });
+            match id {
                 Some(id) => {
                     written
                         .tags

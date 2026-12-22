@@ -486,20 +486,18 @@ pub fn rapid_parse_int(text: &str) -> Option<i32> {
 /// The last three colon-separated fields are tile, x and y, and the name is REFUSED unless it has
 /// exactly five or seven fields: a name with six is not half-parsed, it has no location at all.
 pub fn location(name: &str) -> Location {
-    let fields: Vec<&str> = name.split(':').collect();
-    if fields.len() < 3 {
-        return Location::default();
-    }
-    if fields.len() != 5 && fields.len() != 7 {
-        return Location::default();
-    }
-    let last_three = &fields[fields.len() - 3..];
+    let mut from_the_end = name.rsplitn(4, ':');
     let mut parsed = [0i32; 3];
-    for (slot, field) in parsed.iter_mut().zip(last_three) {
-        match rapid_parse_int(field) {
+    for slot in parsed.iter_mut().rev() {
+        match from_the_end.next().and_then(rapid_parse_int) {
             Some(value) => *slot = value,
             None => return Location::default(),
         }
+    }
+    // Two fields before those three, or four.
+    let before = from_the_end.next().map(|rest| rest.matches(':').count());
+    if !matches!(before, Some(1 | 3)) {
+        return Location::default();
     }
     Location {
         tile: parsed[0] as i16,
@@ -1297,7 +1295,9 @@ struct Strings {
 
 impl Strings {
     fn pack(&mut self, ends: ReadEnds) -> Packed {
-        let library = match self.libraries.iter().position(|l| *l == ends.library) {
+        let library = match (self.libraries.iter())
+            .position(|l| Arc::ptr_eq(l, &ends.library) || *l == ends.library)
+        {
             Some(position) => position,
             None => {
                 self.libraries.push(ends.library);
@@ -1389,6 +1389,16 @@ impl Strings {
     }
 }
 
+/// A read group and a name to look a pending end up by, with no copy of the name.
+#[derive(Hash)]
+struct Template<'a>(i32, &'a str);
+
+impl hashbrown::Equivalent<(i32, Box<str>)> for Template<'_> {
+    fn equivalent(&self, key: &(i32, Box<str>)) -> bool {
+        self.0 == key.0 && *self.1 == *key.1
+    }
+}
+
 /// The first pass, one record at a time: the read ends of the fragments and of the pairs, which
 /// is all the pass keeps of a record.
 pub struct ReadEndsBuilder<'o> {
@@ -1400,10 +1410,12 @@ pub struct ReadEndsBuilder<'o> {
     // `tmp`, the map from a read group and a name to the first end of a pair seen. A key is in it
     // at most once: its second record takes it out. The end itself is the fragment already pushed,
     // so the map holds its place in `fragments`: a whole end per slot was most of its memory.
-    pending: HashMap<(i32, Box<str>), usize>,
+    pending: hashbrown::HashMap<(i32, Box<str>), usize, foldhash::fast::RandomState>,
     // The pending ends whose fragment went to disk, kept by their place in `fragments`.
     spilled_pending: HashMap<usize, Packed>,
     spill: Option<Spill>,
+    /// Whether [`Decisions::representatives`] is asked for.
+    set_members: bool,
     // The name of the current run, and `duplicateIndex`, the index of its first record.
     run_name: String,
     run_start: usize,
@@ -1418,9 +1430,10 @@ impl<'o> ReadEndsBuilder<'o> {
             pairs: EndList::default(),
             fragments: EndList::default(),
             strings: Strings::default(),
-            pending: HashMap::new(),
+            pending: Default::default(),
             spilled_pending: HashMap::new(),
             spill: None,
+            set_members: true,
             run_name: String::new(),
             run_start: 0,
             records: 0,
@@ -1430,6 +1443,12 @@ impl<'o> ReadEndsBuilder<'o> {
     /// Spill each list to `spill.tmp_dir` once `spill.max_in_ram` of its ends are in RAM.
     pub fn spilling(mut self, spill: Spill) -> Self {
         self.spill = Some(spill);
+        self
+    }
+
+    /// Leave [`Decisions::representatives`] empty, for a run that tags no `DI` nor `DS`.
+    pub fn without_set_members(mut self) -> Self {
+        self.set_members = false;
         self
     }
 
@@ -1473,11 +1492,14 @@ impl<'o> ReadEndsBuilder<'o> {
             return self.push_fragment(fragment);
         }
         // The read group's id and the name: one name in two groups is two templates.
-        let name = (record.read_group, Box::from(record.name.as_str()));
-        match self.pending.remove(&name) {
+        match self
+            .pending
+            .remove(&Template(record.read_group, &record.name))
+        {
             None => {
                 let at = self.fragments.len();
                 self.push_fragment(fragment)?;
+                let name = (record.read_group, record.name.as_str().into());
                 self.pending.insert(name, at);
             }
             Some(first) => {
@@ -1552,6 +1574,7 @@ impl<'o> ReadEndsBuilder<'o> {
             pending,
             spilled_pending,
             spill,
+            set_members,
             ..
         } = self;
         drop(pending);
@@ -1583,7 +1606,7 @@ impl<'o> ReadEndsBuilder<'o> {
             let keeper = best(&chunk);
             // `addRepresentativeReadIndex`, whose best is chosen by the same rule as the keeper.
             let representative = chunk[keeper].read1_index_in_file;
-            for ends in &chunk {
+            for ends in chunk.iter().filter(|_| set_members) {
                 representatives.push((ends.read1_index_in_file, representative, chunk.len()));
                 if ends.read2_index_in_file != ends.read1_index_in_file {
                     representatives.push((ends.read2_index_in_file, representative, chunk.len()));
