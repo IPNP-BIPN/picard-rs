@@ -38,7 +38,7 @@ use htsjdk_bam::writer::WriteError;
 use htsjdk_bam::{coordinate, query_name};
 
 use crate::bam_edit::TagEdit;
-use crate::bam_stream::AsRead;
+use crate::bam_stream::{AsRead, Kept};
 
 /// The `SORT_ORDER` values this port handles.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -656,6 +656,23 @@ pub enum SortedRecords {
 }
 
 impl SortedRecords {
+    /// The next record, over `kept`: with its bytes, and its fixed fields, name and CIGAR alone, or
+    /// whole. `false` at the end.
+    pub fn next_over(&mut self, kept: &mut Kept) -> io::Result<bool> {
+        let record = match self {
+            SortedRecords::Encoded(sorted) => match sorted.next_encoded()? {
+                Some(encoded) if kept.read_outline(encoded.bytes) => return Ok(true),
+                encoded => encoded.map(|encoded| decoded(encoded.bytes)),
+            },
+            SortedRecords::Decoded(sorted) => sorted.next(),
+        };
+        let Some(record) = record.transpose()? else {
+            return Ok(false);
+        };
+        *kept = record.into();
+        Ok(true)
+    }
+
     /// Writes the records to the output they were sorted for.
     pub fn write_to(
         self,

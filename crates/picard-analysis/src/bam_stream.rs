@@ -907,6 +907,38 @@ impl AsRead<'_> {
             record.base_qualities = std::mem::take(&mut kept.base_qualities);
         }
     }
+
+    /// The read with the qualities `fastq` spells instead of its own, in a copy of its bytes made in
+    /// `buffer`. `None` where that takes the whole record: one lent without them, or as many
+    /// characters as it has not bases, or one that spells no quality.
+    pub fn with_qualities<'a>(
+        &'a mut self,
+        fastq: &str,
+        buffer: &'a mut Vec<u8>,
+    ) -> Option<AsRead<'a>> {
+        let bytes = self.bytes?;
+        let read_len = u32::from_le_bytes(bytes[20..24].try_into().ok()?) as usize;
+        if fastq.len() != read_len || !fastq.bytes().all(|c| (33..=126).contains(&c)) {
+            return None;
+        }
+        let cigar = usize::from(u16::from_le_bytes([bytes[16], bytes[17]]));
+        let quals = FIXED + usize::from(bytes[12]) + 4 * cigar + read_len.div_ceil(2);
+        buffer.clear();
+        buffer.extend_from_slice(bytes);
+        for (quality, c) in buffer[quals..quals + read_len]
+            .iter_mut()
+            .zip(fastq.bytes())
+        {
+            *quality = c - 33;
+        }
+        self.record.base_qualities.clear();
+        let qualities = &buffer[quals..quals + read_len];
+        self.record.base_qualities.extend_from_slice(qualities);
+        Some(AsRead {
+            record: self.record,
+            bytes: Some(buffer),
+        })
+    }
 }
 
 /// A record lent, held past the next one.
@@ -915,10 +947,30 @@ pub struct Kept {
     /// As [`AsRead::record`], but for what [`AsRead::keep`] leaves out.
     pub record: BamRecord,
     /// Empty where it was lent without them.
-    bytes: Vec<u8>,
+    pub(crate) bytes: Vec<u8>,
+}
+
+impl From<BamRecord> for Kept {
+    fn from(record: BamRecord) -> Kept {
+        let bytes = Vec::new();
+        Kept { record, bytes }
+    }
 }
 
 impl Kept {
+    /// Reads the record `bytes` hold over this one, with its fixed fields, its name and its CIGAR
+    /// alone: `false` where the name is not ASCII, for the whole decode to read.
+    pub(crate) fn read_outline(&mut self, bytes: &[u8]) -> bool {
+        let (fixed, rest) = bytes.split_first_chunk().expect("a whole record");
+        let (name, rest) = rest.split_at(usize::from(fixed[12]));
+        let cigar = &rest[..4 * usize::from(u16::from_le_bytes([fixed[16], fixed[17]]))];
+        let record = &mut self.record;
+        let read = decode_fields(&mut [0; FIXED], record, fixed, name, cigar, &[], &[]);
+        self.bytes.clear();
+        self.bytes.extend_from_slice(bytes);
+        read.is_some()
+    }
+
     pub fn as_read(&mut self) -> AsRead<'_> {
         AsRead {
             record: &mut self.record,

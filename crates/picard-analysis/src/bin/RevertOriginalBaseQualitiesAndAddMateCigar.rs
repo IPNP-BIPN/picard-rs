@@ -15,13 +15,17 @@
 //! comparator, and the records then keep the query-name order the mate-info pass left them in.
 
 use htsjdk_bam::record::BamRecord;
+use htsjdk_bam::tag::Tag;
 use picard_analysis::args::arg;
+use picard_analysis::bam_edit::edit;
+use picard_analysis::bam_stream::{AsRead, Kept};
 use picard_analysis::revert_original_quals_add_mate_cigar::{
     add_mate_info, restore_original_qualities, skip_answer, sort_by_duplicate_order, CanSkip,
     Options, SortOrder,
 };
 use picard_analysis::sort_sam::{self, sorting_args, Sorting};
 use picard_analysis::stream_output::Output;
+use picard_analysis::templates::fix_each;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     picard_analysis::argument_check::check("RevertOriginalBaseQualitiesAndAddMateCigar");
@@ -52,7 +56,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let (input_header, records) = picard_analysis::bam_stream::Input::open(&input)?.into_parts();
-    let mut records = records.peekable();
+    // The header gives it the references' lengths, which are the input's.
+    let sorting = |order| -> Result<Sorting, String> {
+        Ok(Sorting::new(
+            order,
+            &output,
+            &input_header,
+            sorting_args(&args)?,
+        ))
+    };
+    let mut by_name = sorting(sort_sam::SortOrder::Queryname)?;
+    let mut records = records
+        .keeping_tags(&[b"HI", b"MC", b"OQ"])
+        .lend_encoded(by_name.takes_encoded());
 
     // `canSkipSAMFile`, on its own pass over the first records of the input, which are then read
     // again. When it skips, nothing is written: the output file does not exist, which is the
@@ -60,8 +76,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut head = Vec::new();
     let mut answer = CanSkip::FoundNoEvidence;
     while head.len() < options.max_records_to_examine.max(0) as usize {
-        let Some(record) = records.next() else { break };
-        let answered = skip_answer(&record, &options);
+        let Some(mut read) = records.next_encoded() else {
+            break;
+        };
+        let answered = skip_answer(read.record, &options);
+        let mut record = Kept::default();
+        read.keep(&mut record);
         head.push(record);
         if let Some(answered) = answered {
             answer = answered;
@@ -115,81 +135,90 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     // Original qualities restored, then a query-name sort to group the templates.
-    let sorting = |order| -> Result<Sorting, String> {
-        Ok(Sorting::new(order, &output, &header, sorting_args(&args)?))
-    };
-    let mut by_name = sorting(sort_sam::SortOrder::Queryname)?;
-    for mut record in head.into_iter().chain(records) {
-        if options.restore_original_qualities {
+    let mut buffer = Vec::new();
+    let mut add = |mut read: AsRead| -> std::io::Result<()> {
+        let tag = Tag::new(b"OQ");
+        if options.restore_original_qualities && read.record.tags.contains(tag) {
+            let original = read
+                .record
+                .tags
+                .with_str(tag, |text| text.map(str::to_string));
+            let restored = original.and_then(|text| read.with_qualities(&text, &mut buffer));
+            if let Some(mut read) = restored {
+                return by_name.add_edited(&mut read, &[(tag, None)]);
+            }
+            let mut record = read.take_whole();
             restore_original_qualities(&mut record);
+            return by_name.add(record);
         }
-        by_name.add(record)?;
+        by_name.add_edited(&mut read, &[])
+    };
+    for mut record in head {
+        add(record.as_read())?;
+    }
+    while let Some(read) = records.next_encoded() {
+        add(read)?;
     }
     let mut by_name = by_name.into_sorted()?;
     // Each run of records sharing a name is a template, given its mate information as a whole.
-    let mut next = by_name.next().transpose()?;
     let failed = std::cell::Cell::new(None);
-    let mut templates = std::iter::from_fn(|| {
-        let first = next.take()?;
-        let mut template = vec![first];
-        loop {
-            match by_name.next() {
-                Some(Ok(record)) if record.read_name == template[0].read_name => {
-                    template.push(record)
-                }
-                Some(Ok(record)) => {
-                    next = Some(record);
-                    break;
-                }
-                Some(Err(e)) => return Some(vec![Err(e)]),
-                None => break,
-            }
-        }
-        if let Err(e) = add_mate_info(&mut template) {
+    let next = |kept: &mut Kept| by_name.next_over(kept);
+    let fix = |template: &mut [BamRecord]| {
+        add_mate_info(template).map_err(|e| {
             failed.set(Some(e));
-            return None;
-        }
-        Some(template.into_iter().map(Ok).collect())
-    })
-    .flatten();
+            Box::<dyn std::error::Error>::from("the templates end there")
+        })
+    };
 
     // Then the output order: the writer sorts into the order the header names, and the two that
     // name no comparator leave the records in query-name order.
-    let sorted: Box<dyn Iterator<Item = std::io::Result<BamRecord>>> = match output_order {
+    match output_order {
         SortOrder::Coordinate => {
             let mut sorting = sorting(sort_sam::SortOrder::Coordinate)?;
-            for record in templates.by_ref() {
-                sorting.add(record?)?;
-            }
-            let sorted = sorting.into_sorted()?;
+            let added = fix_each(
+                next,
+                fix,
+                |read, edits| Ok(sorting.add_edited(read, edits)?),
+            );
             if let Some(e) = failed.take() {
                 return thrown(e);
             }
+            added?;
             let mut out = Output::create(&output, &header, false)?;
-            sorted.write_to(&mut out)?;
-            return out.finish_create_index();
+            sorting.into_sorted()?.write_to(&mut out)?;
+            out.finish_create_index()
         }
         // shortcut: SO:duplicate is sorted in memory, as its comparator reads the header, which
         // the SortingCollection's comparator cannot carry; stream it if a duplicate-sorted output
         // of a large file turns up.
         SortOrder::Duplicate => {
-            let mut all = templates.by_ref().collect::<Result<Vec<_>, _>>()?;
+            let mut all = Vec::new();
+            let added = fix_each(next, fix, |read, edits| {
+                let mut record = read.take_whole();
+                edit(&mut record, edits);
+                all.push(record);
+                Ok(())
+            });
+            if let Some(e) = failed.take() {
+                return thrown(e);
+            }
+            added?;
             sort_by_duplicate_order(&header, &mut all);
-            Box::new(all.into_iter().map(Ok))
+            let mut out = Output::create(&output, &header, false)?;
+            for record in &all {
+                out.write(record)?;
+            }
+            out.finish_create_index()
         }
-        SortOrder::Queryname | SortOrder::Unsorted | SortOrder::Unknown => Box::new(templates),
-    };
-    if let Some(e) = failed.take() {
-        return thrown(e);
+        SortOrder::Queryname | SortOrder::Unsorted | SortOrder::Unknown => {
+            let mut out = Output::create(&output, &header, false)?;
+            let written = fix_each(next, fix, |read, edits| out.write_edited(read, edits));
+            if let Some(e) = failed.take() {
+                drop(out);
+                return thrown(e);
+            }
+            written?;
+            out.finish_create_index()
+        }
     }
-    let mut out = Output::create(&output, &header, false)?;
-    for record in sorted {
-        out.write(&record?)?;
-    }
-    if let Some(e) = failed.take() {
-        drop(out);
-        return thrown(e);
-    }
-    out.finish_create_index()?;
-    Ok(())
 }

@@ -179,6 +179,7 @@ pub mod split_sam_by_number_of_reads;
 pub mod stream_output;
 pub mod targeted_cli;
 pub mod targeted_metrics;
+pub mod templates;
 pub mod theoretical_sensitivity;
 #[rustfmt::skip]
 pub mod tool_options;
