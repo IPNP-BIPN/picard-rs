@@ -586,6 +586,7 @@ impl Counts {
 /// It can wait because the threshold only ever turns a would-be jump or non-jump into a chimera on
 /// its absolute insert size, so those pairs are kept as counts per (insert size, bucket,
 /// duplicate) rather than as pairs.
+#[derive(Clone)]
 pub struct Tally {
     per_file: usize,
     sampled: usize,
@@ -595,6 +596,20 @@ pub struct Tally {
     pending: BTreeMap<(i64, bool, bool), i64>,
     chimeras: i64,
     fragments: i64,
+}
+
+/// Whether the sampling pass reads no further than this pair.
+fn ends_sampling(pair: &Pair) -> bool {
+    pair.unmapped && pair.reference_index < 0
+}
+
+/// Whether the sampling pass takes the insert size of a pair it reaches.
+fn is_sampled(pair: &Pair, mate_is_to_the_right: bool, arguments: &Arguments) -> bool {
+    !(pair.unmapped || pair.mate_unmapped)
+        && passes_quality(pair, arguments)
+        && pair.mate_reverse != pair.reverse
+        && pair.mate_reference_index == pair.reference_index
+        && orientation(pair.reverse, pair.mate_reverse, mate_is_to_the_right) == Orientation::Rf
 }
 
 impl Tally {
@@ -626,28 +641,31 @@ impl Tally {
 
     /// One first end, in file order.
     pub fn add(&mut self, pair: &Pair, mate_is_to_the_right: bool, arguments: &Arguments) {
-        if self.sampling {
-            if self.sampled >= self.per_file || (pair.unmapped && pair.reference_index < 0) {
+        if self.sampling_reaches() {
+            if ends_sampling(pair) {
                 self.sampling = false;
-            } else if !(pair.unmapped || pair.mate_unmapped)
-                && passes_quality(pair, arguments)
-                && pair.mate_reverse != pair.reverse
-                && pair.mate_reference_index == pair.reference_index
-                && orientation(pair.reverse, pair.mate_reverse, mate_is_to_the_right)
-                    == Orientation::Rf
-            {
-                *self.outward.entry(pair.insert_size.abs()).or_insert(0) += 1;
-                self.sampled += 1;
+            } else if is_sampled(pair, mate_is_to_the_right, arguments) {
+                self.sample(pair.insert_size.abs());
             }
         }
-        if !self.counting {
-            return;
+        if self.counting {
+            let bucket = self.count(pair, mate_is_to_the_right, arguments);
+            self.counting = bucket != Bucket::Terminator;
         }
-        match classify(pair, f64::INFINITY, mate_is_to_the_right, arguments) {
-            Bucket::Terminator => self.counting = false,
+    }
+
+    fn sample(&mut self, insert_size: i64) {
+        *self.outward.entry(insert_size).or_insert(0) += 1;
+        self.sampled += 1;
+    }
+
+    /// Counts a pair that the counting pass reaches, in the bucket it answers.
+    fn count(&mut self, pair: &Pair, mate_is_to_the_right: bool, arguments: &Arguments) -> Bucket {
+        let bucket = classify(pair, f64::INFINITY, mate_is_to_the_right, arguments);
+        match bucket {
             Bucket::Fragment => self.fragments += 1,
             Bucket::Chimera => self.chimeras += 1,
-            bucket @ (Bucket::Jump | Bucket::NonJump) => {
+            Bucket::Jump | Bucket::NonJump => {
                 let key = (
                     pair.insert_size.abs(),
                     bucket == Bucket::Jump,
@@ -655,8 +673,34 @@ impl Tally {
                 );
                 *self.pending.entry(key).or_insert(0) += 1;
             }
-            Bucket::Skipped => {}
+            Bucket::Terminator | Bucket::Skipped => {}
         }
+        bucket
+    }
+
+    /// The sampling pass goes on through a stretch of the file.
+    pub fn sample_on(&mut self, stretches: &mut Stretches) {
+        for insert_size in stretches.outward.drain(..) {
+            if self.sampling_reaches() {
+                self.sample(insert_size);
+            }
+        }
+        self.sampling &= !std::mem::take(&mut stretches.sampling_ends);
+    }
+
+    /// Adds what the threads counted of a file, `false` where the counting pass ends before a pair
+    /// that one of them counted.
+    pub fn count_all(&mut self, stretches: Vec<Stretches>) -> bool {
+        let ends = stretches.iter().filter_map(|own| own.counting_ends).min();
+        let last = stretches.iter().filter_map(|own| own.last_counted).max();
+        for own in stretches {
+            self.fragments += own.counts.fragments;
+            self.chimeras += own.counts.chimeras;
+            for (key, n) in own.counts.pending {
+                *self.pending.entry(key).or_insert(0) += n;
+            }
+        }
+        ends.is_none() || last < ends
     }
 
     /// The metrics [`collect_files`] answers for the same pairs.
@@ -686,6 +730,50 @@ impl Tally {
             }
         }
         counts.metrics(arguments)
+    }
+}
+
+/// What a thread has of a file whose first ends are shared out, a stretch of them at a time.
+pub struct Stretches {
+    counts: Tally,
+    /// The number of the first record it met that ends the counting pass, and of the last it counted.
+    counting_ends: Option<u64>,
+    last_counted: Option<u64>,
+    /// The inserts of this stretch for the sampling pass, up to its end if it is here.
+    outward: Vec<i64>,
+    sampling_ends: bool,
+}
+
+impl Stretches {
+    pub fn new() -> Stretches {
+        Stretches {
+            counts: Tally::new(1),
+            counting_ends: None,
+            last_counted: None,
+            outward: Vec::new(),
+            sampling_ends: false,
+        }
+    }
+
+    /// The first end that is the `number`th record of the file.
+    pub fn add(&mut self, number: u64, pair: &Pair, right: bool, arguments: &Arguments) {
+        self.sampling_ends |= ends_sampling(pair);
+        if !self.sampling_ends && is_sampled(pair, right, arguments) {
+            self.outward.push(pair.insert_size.abs());
+        }
+        match self.counts.count(pair, right, arguments) {
+            Bucket::Skipped => {}
+            Bucket::Terminator => {
+                self.counting_ends.get_or_insert(number);
+            }
+            _ => self.last_counted = Some(number),
+        }
+    }
+}
+
+impl Default for Stretches {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -754,6 +842,27 @@ mod tests {
                 }
             }
             assert_eq!(tally.finish(&arguments), collect_files(&held, &arguments));
+
+            // In stretches of a thousand, shared between three threads.
+            let mut tally = Tally::new(count);
+            for file in &held {
+                tally.start_file();
+                let mut threads = vec![Stretches::new(), Stretches::new(), Stretches::new()];
+                for (n, stretch) in file.chunks(1000).enumerate() {
+                    let own = &mut threads[n * 7 % 3];
+                    for (i, (pair, right)) in stretch.iter().enumerate() {
+                        own.add((1000 * n + i) as u64, pair, *right, &arguments);
+                    }
+                    tally.sample_on(own);
+                }
+                let ends = file.iter().position(|(pair, _)| {
+                    classify(pair, f64::INFINITY, true, &arguments) == Bucket::Terminator
+                });
+                assert_eq!(tally.count_all(threads), ends.is_none());
+            }
+            if count < files.len() {
+                assert_eq!(tally.finish(&arguments), collect_files(&held, &arguments));
+            }
         }
     }
 }

@@ -26,8 +26,9 @@ use htsjdk_bam::header::ReadGroup;
 use htsjdk_bam::sequence::complement;
 use htsjdk_metrics::file::{MetricBean, MetricsFile, Value};
 use htsjdk_metrics::format::format_double;
+use picard_analysis::bam_stream::AsRead;
 use picard_analysis::base_class::{self, all_letters, mismatches, BaseClasses};
-use picard_analysis::fasta_records::{Reference, Stretch};
+use picard_analysis::fasta_records::{Reference, Spots, Stretch};
 use picard_analysis::java_hash_map::JavaHashMap;
 use picard_analysis::metrics_cli::{
     absolute, fail, open_input, refuse_validation, thrown, Args, ReferenceWalker,
@@ -47,7 +48,7 @@ enum Level {
 }
 
 /// `PerUnitRrbsMetricsCollector`.
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct Unit {
     sample: Option<String>,
     library: Option<String>,
@@ -257,6 +258,13 @@ fn write_details(
 /// attribute), in the order they were made.
 type Units = Vec<(Option<String>, Unit)>;
 
+/// What a thread has counted, and what it goes through the reference with.
+struct Part<'r> {
+    distributors: Vec<(Level, Units)>,
+    walker: ReferenceWalker,
+    reference: Spots<'r>,
+}
+
 struct Thresholds {
     min_read_length: i64,
     max_mismatch_rate: f64,
@@ -287,11 +295,28 @@ fn count_mismatches(
 }
 
 impl Unit {
-    fn add_site(&mut self, contig: usize, position: i32, converted: bool) {
+    fn sites_of(&mut self, contig: usize) -> &mut Sites {
         if self.sites.len() <= contig {
             self.sites.resize(contig + 1, Sites::default());
         }
-        self.sites[contig].add(position, converted);
+        &mut self.sites[contig]
+    }
+
+    fn add_site(&mut self, contig: usize, position: i32, converted: bool) {
+        self.sites_of(contig).add(position, converted);
+    }
+
+    /// Counts the reads that `other` has too.
+    fn merge(&mut self, other: Unit) {
+        self.cyto_converted += other.cyto_converted;
+        self.cyto_total += other.cyto_total;
+        self.mapped += other.mapped;
+        self.small += other.small;
+        self.mismatched += other.mismatched;
+        self.no_cpg += other.no_cpg;
+        for (contig, mut sites) in other.sites.into_iter().enumerate() {
+            self.sites_of(contig).0.append(&mut sites.0);
+        }
     }
 }
 
@@ -590,13 +615,16 @@ fn main() {
         distributors.push((level, units));
     }
 
-    let mut walker = ReferenceWalker::default();
-    let mut bases_of = contigs.spots();
-    let mut records = records.lend();
-    while let Some(read) = records.next_encoded() {
+    let begin = || Part {
+        distributors: distributors.clone(),
+        walker: ReferenceWalker::default(),
+        reference: contigs.spots(),
+    };
+    // Counts a record, or says what the tool throws for it.
+    let take = |part: &mut Part, read: &AsRead| -> Result<(), String> {
         let record = &*read.record;
         if record.flags & UNMAPPED != 0 {
-            continue;
+            return Ok(());
         }
         let contig = record.reference_index.max(0) as usize;
         let sequence = header
@@ -605,13 +633,13 @@ fn main() {
             .map(|s| s.name.as_str())
             .unwrap_or("*");
         if !sequence_names.is_empty() && !sequence_names.contains_key(sequence) {
-            continue;
+            return Ok(());
         }
-        walker.get(record.reference_index);
-        let bases = bases_of
+        part.walker.get(record.reference_index);
+        let bases = (part.reference)
             .under(record, 0)
             .expect("a contig of the reference");
-        for (level, units) in distributors.iter_mut() {
+        for (level, units) in part.distributors.iter_mut() {
             let index = if *level == Level::AllReads {
                 0
             } else {
@@ -622,7 +650,7 @@ fn main() {
                     Some(i) => i,
                     None => {
                         if key != UNKNOWN {
-                            thrown(&format!(
+                            return Err(format!(
                                 "picard.PicardException: Could not find collector for {key}"
                             ));
                         }
@@ -633,7 +661,32 @@ fn main() {
             };
             accept(&mut units[index].1, record, contig, bases, &t);
         }
-    }
+        Ok(())
+    };
+    let shared = records.fold(true, begin, |part, read| take(part, read).is_ok());
+    let distributors = shared.map(|parts| {
+        let mut parts = parts.into_iter().map(|part| part.distributors);
+        let mut all = parts.next().expect("a thread");
+        for own in parts {
+            for ((_, units), (_, own)) in all.iter_mut().zip(own) {
+                for (place, (key, unit)) in own.into_iter().enumerate() {
+                    match units.get_mut(place) {
+                        Some((_, all)) => all.merge(unit),
+                        None => units.push((key, unit)),
+                    }
+                }
+            }
+        }
+        all
+    });
+    let mut distributors = distributors.unwrap_or_else(|records| {
+        let mut part = begin();
+        let mut records = records.lend();
+        while let Some(read) = records.next_encoded() {
+            take(&mut part, &read).unwrap_or_else(|thrown_for_it| thrown(&thrown_for_it));
+        }
+        part.distributors
+    });
 
     let mut summary_file = MetricsFile::new();
     let mut details_file = MetricsFile::new();

@@ -9,11 +9,13 @@
 //! The refusal is the tool's, typo included: `SAM file must <name> must be sorted in coordintate
 //! order`.
 
+use htsjdk_bam::record::BamRecord;
 use htsjdk_bam::tag::{Tag, TagValue};
 use htsjdk_metrics::file::MetricsFile;
 use picard_analysis::args::arg;
+use picard_analysis::bam_stream::{AsRead, Input, InputError};
 use picard_analysis::jumping_library;
-use picard_analysis::jumping_library::{unsorted_message, Arguments, Pair, Tally};
+use picard_analysis::jumping_library::{unsorted_message, Arguments, Pair, Stretches, Tally};
 
 const READ_PAIRED: u16 = 0x1;
 const READ_UNMAPPED: u16 = 0x4;
@@ -106,48 +108,88 @@ fn read_file(
     tally: &mut Tally,
     arguments: &Arguments,
 ) -> Result<FileReads, Box<dyn std::error::Error>> {
-    let (header, records) = picard_analysis::bam_stream::Input::open(input)?
-        .keeping_tags(&[b"MC", b"MQ"])
-        .into_parts();
+    let open = || {
+        let input = Input::open_to_fold(input)?.keeping_tags(&[b"MC", b"MQ"]);
+        Ok::<_, InputError>(input.into_parts())
+    };
+    let (header, records) = open()?;
+    let mut file = FileReads {
+        name: input.rsplit('/').next().unwrap_or(input).to_string(),
+        sorted: header.attributes.get("SO") == Some("coordinate"),
+        outward_reaches_unpaired: false,
+        main_reaches_unpaired: false,
+    };
     tally.start_file();
+    // On every core, where all the reads are paired.
+    let count = |own: &mut Stretches, read: &mut AsRead| {
+        if read.record.flags & READ_PAIRED == 0 {
+            return false;
+        }
+        if let Some((pair, right)) = first_end(read.record) {
+            own.add(read.number, &pair, right, arguments);
+        }
+        true
+    };
+    let sample = |own: &mut Stretches, sampled: &mut Tally| {
+        sampled.sample_on(own);
+        true
+    };
+    let records = records.without_sequences();
+    let shared = records.fold_in_turn(Stretches::new, count, tally.clone(), sample, |_| true);
+    let records = match shared {
+        Ok((counted, mut sampled)) => {
+            if sampled.count_all(counted) {
+                *tally = sampled;
+                return Ok(file);
+            }
+            open()?.1.without_sequences()
+        }
+        Err(records) => records,
+    };
     let mut unpaired = None;
     // Whether a first end before the current record is unmapped at both ends with no reference,
     // which is where the counting pass stops.
     let mut main_stopped = false;
-    let mut records = records.without_sequences().lend();
+    let mut records = records.lend();
     while let Some(rec) = records.next_record() {
         if rec.flags & READ_PAIRED == 0 {
             unpaired.get_or_insert((tally.sampling_reaches(), !main_stopped));
             continue;
         }
-        // "We're getting all our info from the first of each pair."
-        if rec.flags & FIRST_OF_PAIR == 0 {
+        let Some((pair, right)) = first_end(rec) else {
             continue;
-        }
-        let mate_quality = match rec.tags.find(Tag::new(b"MQ")).as_deref() {
-            Some(TagValue::Int(value)) => Some(*value as i32),
-            _ => None,
-        };
-        let pair = Pair {
-            reference_index: rec.reference_index,
-            mate_reference_index: rec.mate_reference_index,
-            reverse: rec.flags & READ_REVERSE != 0,
-            mate_reverse: rec.flags & MATE_REVERSE != 0,
-            insert_size: rec.inferred_insert_size as i64,
-            duplicate: rec.flags & DUPLICATE != 0,
-            mate_quality,
-            mapping_quality: rec.mapping_quality as i32,
-            unmapped: rec.flags & READ_UNMAPPED != 0,
-            mate_unmapped: rec.flags & MATE_UNMAPPED != 0,
         };
         main_stopped |= pair.unmapped && pair.mate_unmapped && pair.reference_index < 0;
-        tally.add(&pair, jumping_library::mate_is_to_the_right(rec), arguments);
+        tally.add(&pair, right, arguments);
     }
-    let (outward, main) = unpaired.unwrap_or((false, false));
-    Ok(FileReads {
-        name: input.rsplit('/').next().unwrap_or(input).to_string(),
-        sorted: header.attributes.get("SO") == Some("coordinate"),
-        outward_reaches_unpaired: outward,
-        main_reaches_unpaired: main,
-    })
+    if let Some((outward, main)) = unpaired {
+        file.outward_reaches_unpaired = outward;
+        file.main_reaches_unpaired = main;
+    }
+    Ok(file)
+}
+
+/// What a record says of its pair, and whether its mate is to the right of it. "We're getting all
+/// our info from the first of each pair."
+fn first_end(rec: &BamRecord) -> Option<(Pair, bool)> {
+    if rec.flags & FIRST_OF_PAIR == 0 {
+        return None;
+    }
+    let mate_quality = match rec.tags.find(Tag::new(b"MQ")).as_deref() {
+        Some(TagValue::Int(value)) => Some(*value as i32),
+        _ => None,
+    };
+    let pair = Pair {
+        reference_index: rec.reference_index,
+        mate_reference_index: rec.mate_reference_index,
+        reverse: rec.flags & READ_REVERSE != 0,
+        mate_reverse: rec.flags & MATE_REVERSE != 0,
+        insert_size: rec.inferred_insert_size as i64,
+        duplicate: rec.flags & DUPLICATE != 0,
+        mate_quality,
+        mapping_quality: rec.mapping_quality as i32,
+        unmapped: rec.flags & READ_UNMAPPED != 0,
+        mate_unmapped: rec.flags & MATE_UNMAPPED != 0,
+    };
+    Some((pair, jumping_library::mate_is_to_the_right(rec)))
 }

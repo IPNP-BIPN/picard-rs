@@ -13,10 +13,13 @@
 //! * the rows in the iteration order of the `ListMap` keyed by context, libraries in the order of
 //!   the `HashSet` they were read into.
 
+use std::collections::btree_map::Entry;
 use std::collections::BTreeMap;
 
 use htsjdk_bam::alignment_block::alignment_blocks;
+use htsjdk_bam::record::BamRecord;
 use htsjdk_metrics::file::{MetricBean, MetricsFile, Value};
+use picard_analysis::bam_stream::{AsRead, Records};
 use picard_analysis::collect_oxo_g_metrics::{finish, Counts, Metrics};
 use picard_analysis::fasta_records::{Reference, Spots};
 use picard_analysis::java_hash_map::JavaHashMap;
@@ -144,6 +147,17 @@ struct Chunk {
     faults: Vec<(usize, Fault)>,
 }
 
+impl Chunk {
+    /// Counts the reads that `other`, of the same loci, has too.
+    fn merge(&mut self, other: Chunk) {
+        self.covered |= other.covered;
+        for (own, other) in self.counts.iter_mut().zip(other.counts) {
+            own.merge(other);
+        }
+        self.faults.extend(other.faults);
+    }
+}
+
 /// By locus, the reads of each of [`COUNTED`] that are controls and those that may be oxidated.
 #[derive(Clone)]
 struct Counted {
@@ -159,13 +173,7 @@ impl Counted {
     /// Counts a read's `letters`, 0 where it has none to count.
     fn add(&mut self, letters: &[u8; CHUNK], oxidated: [usize; 2]) {
         if self.reads == u8::MAX {
-            let more = self.more.get_or_insert_with(|| Box::new([[0; CHUNK]; 8]));
-            for (more, few) in more.iter_mut().zip(&mut self.few) {
-                for (more, few) in more.iter_mut().zip(few) {
-                    *more += u32::from(std::mem::take(few));
-                }
-            }
-            self.reads = 0;
+            self.more();
         }
         self.reads += 1;
         for (which, &(counted, over_g)) in COUNTED.iter().enumerate() {
@@ -176,10 +184,56 @@ impl Counted {
         }
     }
 
+    /// `self.more`, with those of the bytes put there.
+    fn more(&mut self) -> &mut [[u32; CHUNK]; 8] {
+        let more = self.more.get_or_insert_with(|| Box::new([[0; CHUNK]; 8]));
+        for (more, few) in more.iter_mut().zip(&mut self.few) {
+            for (more, few) in more.iter_mut().zip(few) {
+                *more += u32::from(std::mem::take(few));
+            }
+        }
+        self.reads = 0;
+        more
+    }
+
+    /// Counts the reads that `other` has too.
+    fn merge(&mut self, mut other: Counted) {
+        for (more, other) in self.more().iter_mut().zip(other.more()) {
+            for (more, other) in more.iter_mut().zip(other) {
+                *more += *other;
+            }
+        }
+    }
+
     fn at(&self, which: usize, locus: usize) -> i64 {
         let more = self.more.as_ref().map_or(0, |more| more[which][locus]);
         i64::from(more) + i64::from(self.few[which][locus])
     }
+}
+
+/// The runs of loci by (sequence, position / CHUNK).
+type Chunks = BTreeMap<(i32, i32), Chunk>;
+
+/// What a thread has counted.
+struct Walk<'r> {
+    chunks: Chunks,
+    calculators: Vec<(String, Vec<Calculator>)>,
+    sites: i64,
+    /// The start of the first record counted since the last turn, and that of the last one.
+    ends: Option<[(i32, i32); 2]>,
+    /// Whether the records have reached one that is not placed, after which none counts.
+    ended: bool,
+    reference: Spots<'r>,
+    /// Reused.
+    context: Vec<u8>,
+}
+
+/// What becomes of a record.
+enum Taken {
+    No,
+    Yes,
+    /// It and what follows are not looked at.
+    End,
 }
 
 /// The set of `length` loci from `first`.
@@ -488,179 +542,273 @@ fn main() {
     };
     // A quality is compared as the signed byte it is in Java; none reaches more than 127.
     let lowest_counted = i8::try_from(minimum_quality.max(i64::from(i8::MIN))).ok();
-    // Every site, in locus order, until STOP_AFTER of them; `None` when a record of a file counted
-    // as it was read reaches back before a locus already counted, which only a whole read answers.
-    let walk = |records: picard_analysis::bam_stream::Records, as_read: bool| {
-        let mut calculators = calculators.clone();
-        let mut sites = 0i64;
-        // By (sequence, position / CHUNK).
-        let mut chunks: BTreeMap<(i32, i32), Chunk> = BTreeMap::new();
-        let mut context = Vec::new();
-        let mut reference = contigs.spots();
-        // Counts the loci before `until`; whether STOP_AFTER was reached.
-        let flush = |chunks: &mut BTreeMap<(i32, i32), Chunk>,
-                     calculators: &mut Vec<(String, Vec<Calculator>)>,
-                     sites: &mut i64,
-                     until: (i32, i32)| {
-            while let Some(mut entry) = chunks.first_entry() {
-                let (sequence, chunk) = *entry.key();
-                let first = chunk * CHUNK as i32;
-                if (sequence, first) >= until {
-                    break;
-                }
-                let chunk = entry.get_mut();
-                // The loci of it before `until`.
-                let done = match i64::from(until.1) - i64::from(first) {
-                    left if sequence == until.0 && left < CHUNK as i64 => loci(0, left as usize),
-                    _ => u64::MAX,
-                };
-                let mut left = chunk.covered & chunk.sites & done;
-                while left != 0 {
-                    count(calculators, chunk, left.trailing_zeros() as usize);
-                    *sites += 1;
-                    if *sites >= stop_after {
-                        return true;
-                    }
-                    left &= left - 1;
-                }
-                if done != u64::MAX {
-                    chunk.covered &= !done;
-                    return false;
-                }
-                entry.remove();
+    let start_of = |record: &BamRecord| (record.reference_index, record.alignment_start);
+    // The tool's filters, which replace the iterator's defaults.
+    let taken = |record: &BamRecord| {
+        let flags = record.flags;
+        if flags & SECONDARY != 0 || flags & DUPLICATE != 0 {
+            return Taken::No;
+        }
+        if insert_filter {
+            if flags & PAIRED == 0 {
+                return Taken::No;
             }
-            false
+            let ins = i64::from(record.inferred_insert_size.unsigned_abs());
+            if ins < minimum_insert || ins > maximum_insert {
+                return Taken::No;
+            }
+        }
+        if record.reference_index == -1 {
+            return Taken::End;
+        }
+        if flags & UNMAPPED != 0
+            || i64::from(record.mapping_quality) < minimum_mapping_quality
+            || (!include_non_pf && flags & QC_FAIL != 0)
+        {
+            return Taken::No;
+        }
+        Taken::Yes
+    };
+    let begin = || Walk {
+        chunks: Chunks::new(),
+        calculators: calculators.clone(),
+        sites: 0,
+        ends: None,
+        ended: false,
+        reference: contigs.spots(),
+        context: Vec::new(),
+    };
+    // Counts the bases of a record that is taken over the loci they are at.
+    let add = |walk: &mut Walk, lent: &AsRead| {
+        let Walk {
+            chunks,
+            reference,
+            context,
+            ..
+        } = walk;
+        let record = &*lent.record;
+        let flags = record.flags;
+        let group = lent.group_place(&header.read_groups);
+        let library = group.map(|group| group_library[group]);
+        let original = if use_oq {
+            original_qualities(record)
+        } else {
+            None
         };
+        let (bases, qualities) = (&record.read_bases, &record.base_qualities);
+        // `original_qualities(..).map(|q| q[offset]).unwrap_or(base_qualities[offset])`.
+        let read = original.as_ref().unwrap_or(qualities);
+        let covered = bases.len().min(qualities.len()).min(read.len());
+        let second = flags & PAIRED != 0 && flags & SECOND != 0;
+        // Read one carrying a `G` as read, or read two a `C`, may be oxidated: by the base of
+        // the reference, `C` or `G`, the two ends and strands answer as one.
+        let oxidated = |over_g: bool| ((flags & REVERSE != 0) != second) != over_g;
+        let oxidated = [usize::from(oxidated(false)), usize::from(oxidated(true))];
+        for block in alignment_blocks(&record.cigar, record.alignment_start) {
+            let start = block.reference_start;
+            let mut i = 0;
+            while i < block.length {
+                let key = (start + i).div_euclid(CHUNK as i32);
+                let first = (start + i).rem_euclid(CHUNK as i32) as usize;
+                let length = (CHUNK - first).min((block.length - i) as usize);
+                let offset = (block.read_start + i - 1) as usize;
+                i += length as i32;
+                let sequence = record.reference_index;
+                let chunk = chunks.entry((sequence, key)).or_insert_with(|| {
+                    let start = (sequence, key * CHUNK as i32);
+                    let (sites, over_g, places) = places(start, reference, context);
+                    let none = Counted {
+                        few: [[0; CHUNK]; 8],
+                        reads: 0,
+                        more: None,
+                    };
+                    Chunk {
+                        sites,
+                        over_g,
+                        places,
+                        covered: 0,
+                        counts: vec![none; libraries],
+                        faults: Vec::new(),
+                    }
+                });
+                chunk.covered |= loci(first, length);
+                // The bases that have all that is asked of them, then those that lack something.
+                let whole = match library {
+                    Some(Some(_)) => covered.saturating_sub(offset).min(length),
+                    _ => 0,
+                };
+                for (locus, offset) in (first + whole..first + length).zip(offset + whole..) {
+                    let quality = qualities.get(offset).and_then(|_| read.get(offset));
+                    let fault = match (quality, library) {
+                        (None, _) => Fault::Quality,
+                        (Some(&q), _) if i64::from(q as i8) < minimum_quality => continue,
+                        (_, None) => Fault::ReadGroup,
+                        (_, Some(None)) => continue,
+                        (_, Some(Some(0))) => Fault::Base,
+                        (_, Some(Some(_))) => Fault::BaseLater,
+                    };
+                    chunk.faults.push((locus, fault));
+                }
+                let (Some(Some(library)), Some(minimum), 1..) = (library, lowest_counted, whole)
+                else {
+                    continue;
+                };
+                let mut letters = [0; CHUNK];
+                let bases = bases[offset..offset + whole].iter();
+                for (letter, (&base, &quality)) in letters[first..]
+                    .iter_mut()
+                    .zip(bases.zip(&read[offset..offset + whole]))
+                {
+                    *letter = if quality as i8 >= minimum { base } else { 0 };
+                }
+                chunk.counts[library].add(&letters, oxidated);
+            }
+        }
+    };
+    // Counts the sites before `until` in locus order; whether STOP_AFTER was reached.
+    let flush = |walk: &mut Walk, until: (i32, i32)| {
+        while let Some(mut entry) = walk.chunks.first_entry() {
+            let (sequence, chunk) = *entry.key();
+            let first = chunk * CHUNK as i32;
+            if (sequence, first) >= until {
+                break;
+            }
+            let chunk = entry.get_mut();
+            // The loci of it before `until`.
+            let done = match i64::from(until.1) - i64::from(first) {
+                left if sequence == until.0 && left < CHUNK as i64 => loci(0, left as usize),
+                _ => u64::MAX,
+            };
+            let mut left = chunk.covered & chunk.sites & done;
+            while left != 0 {
+                count(&mut walk.calculators, chunk, left.trailing_zeros() as usize);
+                walk.sites += 1;
+                if walk.sites >= stop_after {
+                    return true;
+                }
+                left &= left - 1;
+            }
+            if done != u64::MAX {
+                chunk.covered &= !done;
+                return false;
+            }
+            entry.remove();
+        }
+        false
+    };
+    const EVERY: (i32, i32) = (i32::MAX, i32::MAX);
+    // Every site, until STOP_AFTER of them; `None` when a record of a file counted as it was read
+    // reaches back before a locus already counted, which only a whole read answers.
+    let walk = |records: Records, as_read: bool| {
+        let mut walk = begin();
         let mut counted_before = (i32::MIN, i32::MIN);
         let mut records = records.lend();
         while let Some(lent) = records.next_encoded() {
-            let record = &*lent.record;
-            let flags = record.flags;
-            // The tool's filters, which replace the iterator's defaults.
-            if flags & SECONDARY != 0 || flags & DUPLICATE != 0 {
-                continue;
-            }
-            if insert_filter {
-                if flags & PAIRED == 0 {
-                    continue;
-                }
-                let ins = i64::from(record.inferred_insert_size.unsigned_abs());
-                if ins < minimum_insert || ins > maximum_insert {
-                    continue;
-                }
-            }
-            if record.reference_index == -1 {
-                break;
-            }
-            if flags & UNMAPPED != 0
-                || i64::from(record.mapping_quality) < minimum_mapping_quality
-                || (!include_non_pf && flags & QC_FAIL != 0)
-            {
-                continue;
+            match taken(lent.record) {
+                Taken::No => continue,
+                Taken::End => break,
+                Taken::Yes => {}
             }
             if as_read {
-                let start = (record.reference_index, record.alignment_start);
+                let start = start_of(lent.record);
                 if start < counted_before {
                     return None;
                 }
-                if flush(&mut chunks, &mut calculators, &mut sites, start) {
-                    return Some((calculators, sites));
+                if flush(&mut walk, start) {
+                    return Some(walk.calculators);
                 }
                 counted_before = start;
             }
-            let group = lent.group_place(&header.read_groups);
-            let library = group.map(|group| group_library[group]);
-            let original = if use_oq {
-                original_qualities(record)
-            } else {
-                None
-            };
-            let (bases, qualities) = (&record.read_bases, &record.base_qualities);
-            // `original_qualities(..).map(|q| q[offset]).unwrap_or(base_qualities[offset])`.
-            let read = original.as_ref().unwrap_or(qualities);
-            let covered = bases.len().min(qualities.len()).min(read.len());
-            let second = flags & PAIRED != 0 && flags & SECOND != 0;
-            // Read one carrying a `G` as read, or read two a `C`, may be oxidated: by the base of
-            // the reference, `C` or `G`, the two ends and strands answer as one.
-            let oxidated = |over_g: bool| ((flags & REVERSE != 0) != second) != over_g;
-            let oxidated = [usize::from(oxidated(false)), usize::from(oxidated(true))];
-            for block in alignment_blocks(&record.cigar, record.alignment_start) {
-                let start = block.reference_start;
-                let mut i = 0;
-                while i < block.length {
-                    let key = (start + i).div_euclid(CHUNK as i32);
-                    let first = (start + i).rem_euclid(CHUNK as i32) as usize;
-                    let length = (CHUNK - first).min((block.length - i) as usize);
-                    let offset = (block.read_start + i - 1) as usize;
-                    i += length as i32;
-                    let sequence = record.reference_index;
-                    let chunk = chunks.entry((sequence, key)).or_insert_with(|| {
-                        let start = (sequence, key * CHUNK as i32);
-                        let (sites, over_g, places) = places(start, &mut reference, &mut context);
-                        let none = Counted {
-                            few: [[0; CHUNK]; 8],
-                            reads: 0,
-                            more: None,
-                        };
-                        Chunk {
-                            sites,
-                            over_g,
-                            places,
-                            covered: 0,
-                            counts: vec![none; libraries],
-                            faults: Vec::new(),
-                        }
-                    });
-                    chunk.covered |= loci(first, length);
-                    // The bases that have all that is asked of them, then those that lack something.
-                    let whole = match library {
-                        Some(Some(_)) => covered.saturating_sub(offset).min(length),
-                        _ => 0,
-                    };
-                    for (locus, offset) in (first + whole..first + length).zip(offset + whole..) {
-                        let quality = qualities.get(offset).and_then(|_| read.get(offset));
-                        let fault = match (quality, library) {
-                            (None, _) => Fault::Quality,
-                            (Some(&q), _) if i64::from(q as i8) < minimum_quality => continue,
-                            (_, None) => Fault::ReadGroup,
-                            (_, Some(None)) => continue,
-                            (_, Some(Some(0))) => Fault::Base,
-                            (_, Some(Some(_))) => Fault::BaseLater,
-                        };
-                        chunk.faults.push((locus, fault));
+            add(&mut walk, &lent);
+        }
+        flush(&mut walk, EVERY);
+        Some(walk.calculators)
+    };
+    // The same on several threads, for a file with nothing to refuse: each counts the reads of a
+    // stretch of the records, adds what the one before has of the loci they may share, and leaves
+    // to the next those that its reads may reach. `Err` where it takes one after the other.
+    let share = |records: Records| -> Result<_, Records> {
+        let accept = |walk: &mut Walk, lent: &mut AsRead| {
+            match taken(lent.record) {
+                _ if walk.ended => return true,
+                Taken::No => return true,
+                Taken::End => walk.ended = true,
+                Taken::Yes => {
+                    let start = start_of(lent.record);
+                    let ends = walk.ends.get_or_insert([start; 2]);
+                    if start < ends[1] {
+                        return false;
                     }
-                    let (Some(Some(library)), Some(minimum), 1..) =
-                        (library, lowest_counted, whole)
-                    else {
-                        continue;
-                    };
-                    let mut letters = [0; CHUNK];
-                    let bases = bases[offset..offset + whole].iter();
-                    for (letter, (&base, &quality)) in letters[first..]
-                        .iter_mut()
-                        .zip(bases.zip(&read[offset..offset + whole]))
-                    {
-                        *letter = if quality as i8 >= minimum { base } else { 0 };
-                    }
-                    chunk.counts[library].add(&letters, oxidated);
+                    ends[1] = start;
+                    add(walk, lent);
                 }
             }
+            true
+        };
+        // The loci still open, the start of the last record, and whether there are to be no more.
+        let none = (Chunks::new(), (i32::MIN, i32::MIN), false);
+        let turn = |walk: &mut Walk, (open, last, ended): &mut (Chunks, (i32, i32), bool)| {
+            if *ended {
+                walk.chunks.clear();
+                return true;
+            }
+            if let Some([first, own]) = walk.ends.take() {
+                if first < std::mem::replace(last, own) {
+                    return false;
+                }
+            }
+            for (at, chunk) in std::mem::take(open) {
+                match walk.chunks.entry(at) {
+                    Entry::Vacant(own) => {
+                        own.insert(chunk);
+                    }
+                    Entry::Occupied(mut own) => own.get_mut().merge(chunk),
+                }
+            }
+            *ended = walk.ended;
+            if !*ended {
+                *open = (walk.chunks).split_off(&(last.0, last.1.div_euclid(CHUNK as i32)));
+            }
+            true
+        };
+        let close = |walk: &mut Walk| {
+            walk.chunks.values().all(|chunk| chunk.faults.is_empty()) && !flush(walk, EVERY)
+        };
+        let (walks, (open, ..)) = records.fold_in_turn(begin, accept, none, turn, close)?;
+        let mut all = begin();
+        all.chunks = open;
+        let mut settled = close(&mut all);
+        for walk in walks {
+            all.sites += walk.sites;
+            let lists = all.calculators.iter_mut().zip(walk.calculators);
+            for (all, own) in lists.flat_map(|(all, own)| all.1.iter_mut().zip(own.1)) {
+                all.sites += own.sites;
+                all.counts += own.counts;
+            }
         }
-        flush(
-            &mut chunks,
-            &mut calculators,
-            &mut sites,
-            (i32::MAX, i32::MAX),
-        );
-        Some((calculators, sites))
+        settled &= all.sites < stop_after;
+        Ok(settled.then_some(all.calculators))
+    };
+    let again = || {
+        picard_analysis::bam_stream::Input::reopen(&input, streamed)
+            .unwrap_or_else(|e| fail(&e.message()))
+            .keeping_tags(keep)
+            .into_iter()
     };
     let coordinate = order == "coordinate";
-    let (mut calculators, _) = walk(records, coordinate).unwrap_or_else(|| {
-        let again = picard_analysis::bam_stream::Input::reopen(&input, streamed)
-            .unwrap_or_else(|e| fail(&e.message()))
-            .keeping_tags(keep);
-        walk(again.into_iter(), false).expect("a whole read is never out of order")
-    });
+    let shared = match coordinate {
+        true => share(records),
+        false => Err(records),
+    };
+    let one_after_the_other = |records| {
+        walk(records, coordinate)
+            .unwrap_or_else(|| walk(again(), false).expect("a whole read is never out of order"))
+    };
+    let mut calculators = match shared {
+        Ok(Some(calculators)) => calculators,
+        Ok(None) => one_after_the_other(again()),
+        Err(records) => one_after_the_other(records),
+    };
 
     let sample_alias = samples
         .iter()
