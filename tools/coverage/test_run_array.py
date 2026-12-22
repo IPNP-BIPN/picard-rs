@@ -37,6 +37,10 @@ assert levels[0] == levels[1] == (
 assert levels[1] != levels[2]
 assert run_array.outcome(0, "# T METRIC_ACCUMULATION_LEVEL=[SAMPLE, ALL_READS] A=[b, a]\n", "") == (
     "# T METRIC_ACCUMULATION_LEVEL=[ALL_READS, SAMPLE] A=[b, a]\\n")
+# And the lines CheckIlluminaDirectory logs for the types it fakes.
+faked = ["INFO\tCheckIlluminaDirectory\tFaking files for Position\n", "INFO\tCheckIlluminaDirectory\tFaking files for Barcodes\n"]
+assert run_array.outcome(1, "a\n" + "".join(faked) + "b\n", "", True) == run_array.outcome(1, "a\n" + "".join(faked[::-1]) + "b\n", "", True)
+assert run_array.outcome(1, faked[0], "", True) != run_array.outcome(1, faked[1], "", True)
 
 # Every rewrite is declared, and the ones the texts above went through were noted.
 import re  # noqa: E402

@@ -587,17 +587,19 @@ def run_port(binary, row_args, workdir, on_stdout=False, output_name="output.txt
 # A Java `HashSet` of enum constants is listed in the order the JVM's identity hashes give, which
 # differs between two runs of one command line on two machines (Picard 3.5.0 prints
 # METRIC_ACCUMULATION_LEVEL in one order with `-XX:ActiveProcessorCount=4` and in another with 1):
-# `IlluminaDataProviderFactory` names the data types it has no file for that way, and the metrics
-# header lists the accumulation levels, in Barclay's syntax or in the legacy one. The lists are
-# compared as sets.
+# `IlluminaDataProviderFactory` names the data types it has no file for that way,
+# `CheckIlluminaDirectory` logs a line for each it fakes, and the metrics header lists the
+# accumulation levels, in Barclay's syntax or in the legacy one. The lists are compared as sets.
 UNORDERED = re.compile(r"(Could not find a format with available files for the following data types: "
                        r"| METRIC_ACCUMULATION_LEVEL=\[)(\w+(?:, \w+)*)")
 LEVELS = re.compile(r"(?: --METRIC_ACCUMULATION_LEVEL \w+){2,}")
+FAKED = re.compile(r"(?:INFO\tCheckIlluminaDirectory\tFaking files for \w+\\n){2,}")
 
 
 def unordered(answer):
     listed = UNORDERED.sub(lambda m: m[1] + ", ".join(sorted(m[2].split(", "))), answer)
     listed = LEVELS.sub(lambda m: " --".join([""] + sorted(m[0].split(" --")[1:])), listed)
+    listed = FAKED.sub(lambda m: "".join(sorted(re.findall(r".+?\\n", m[0]))), listed)
     return noted("hashset-order", answer, listed)
 
 
