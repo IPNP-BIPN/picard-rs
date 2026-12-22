@@ -22,7 +22,7 @@ use picard_analysis::mark_duplicates::{
     base_quality_score, shared_read_group_id, Options, Record, ScoringStrategy, Span,
 };
 use picard_analysis::mate_cigar_duplicates::needs_mate_cigar;
-use picard_analysis::metrics_cli::{fail, read_input, thrown, Args};
+use picard_analysis::metrics_cli::{fail, group_place, read_input, thrown, Args};
 use picard_analysis::stream_output::Output;
 use picard_analysis::umi_aware::{decided_alone, run, Answer, Bucket, UmiAwareOptions, UmiWindow};
 
@@ -164,7 +164,7 @@ fn main() {
         })
         .collect();
     let library_of = |id: Option<&str>| -> (Arc<str>, i32) {
-        match id.and_then(|id| header.read_groups.iter().position(|group| group.id == id)) {
+        match id.and_then(|id| group_place(&header.read_groups, id)) {
             Some(position) => (libraries[position].clone(), position as i32),
             None => (unknown_library.clone(), -1),
         }

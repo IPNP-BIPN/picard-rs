@@ -158,7 +158,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Some(TagValue::Str(s)) => Some(s.as_str()),
             _ => None,
         };
-        match id.and_then(|id| header.read_groups.iter().position(|group| group.id == id)) {
+        match id.and_then(|id| picard_analysis::metrics_cli::group_place(&header.read_groups, id)) {
             Some(position) => (libraries[position].clone(), position as i32),
             None => (unknown_library.clone(), -1),
         }

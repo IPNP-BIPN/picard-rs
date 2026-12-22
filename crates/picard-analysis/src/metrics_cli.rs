@@ -324,8 +324,16 @@ pub fn read_group<'h>(
     record: &BamRecord,
 ) -> Option<&'h htsjdk_bam::header::ReadGroup> {
     record.tags.with_str(Tag::new(b"RG"), |id| {
-        id.and_then(|id| header.read_groups.iter().find(|g| g.id == id))
+        id.and_then(|id| group_place(&header.read_groups, id))
+            .map(|place| &header.read_groups[place])
     })
+}
+
+/// The place in `groups`, a header's, of the first called `id`.
+pub fn group_place(groups: &[htsjdk_bam::header::ReadGroup], id: &str) -> Option<usize> {
+    // The ids of a file mostly begin alike and are as long: their ends tell most apart.
+    let end = id.as_bytes().last();
+    (groups.iter()).position(|group| group.id.as_bytes().last() == end && group.id == id)
 }
 
 /// `SAMRecord.getOriginalBaseQualities()`: the `OQ` string, FASTQ-decoded.

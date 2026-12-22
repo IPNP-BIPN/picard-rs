@@ -13,7 +13,7 @@
 //!   details that were printed.
 
 use picard_analysis::collect_sequencing_artifact_metrics::{
-    error_summaries, file_names, ArtifactCounter, CounterMetrics,
+    error_summaries, file_names, ArtifactCounter, Contexts, CounterMetrics,
 };
 use picard_analysis::fasta_records::Reference;
 use picard_analysis::java_hash_map::JavaHashMap;
@@ -205,7 +205,10 @@ fn main() {
 
     let mut walker = ReferenceWalker::default();
     let mut bases_of = contigs.spots();
-    let mut contexts = Vec::new();
+    let (mut contexts, mut taken) = (Contexts::default(), Vec::new());
+    // The least quality as a byte, and whether any is that good.
+    let least = minimum_quality.clamp(-128, 127) as i8;
+    let good = u8::from(minimum_quality <= 127);
     let mut count = 0i64;
     let mut records = records.lend();
     while let Some(record) = records.next_record() {
@@ -255,27 +258,28 @@ fn main() {
                 if start >= end {
                     continue;
                 }
-                counter.contexts(
-                    reference_bases.slice(start - context_size..end + context_size),
-                    &mut contexts,
-                );
+                let contexts = contexts.over(index, start..end, context_size, reference_bases);
                 let read = block.read_start as usize - 1 + (start - first);
                 let read = read..read + (end - start);
                 let quals = &quals[read.clone()];
-                let good = |at: usize| i64::from(quals[at] as i8) >= minimum_quality;
-                let called = &record.read_bases[read];
-                if interval_mask.is_none() && db_snp.is_none() {
-                    counter.count(&contexts, called, good, negative, read_two);
-                    continue;
+                taken.clear();
+                taken.extend(quals.iter().map(|&q| good & u8::from(q as i8 >= least)));
+                if interval_mask.is_some() || db_snp.is_some() {
+                    for (at, taken) in taken
+                        .iter_mut()
+                        .enumerate()
+                        .filter(|(_, taken)| **taken > 0)
+                    {
+                        let position = (start + 1 + at) as i32;
+                        let kept = (interval_mask.as_ref())
+                            .is_none_or(|mask| mask.get(index, position))
+                            && !(db_snp.as_ref())
+                                .is_some_and(|db| db.is_db_snp_site(contig_name, position));
+                        *taken = u8::from(kept);
+                    }
                 }
-                let takes = |at: usize| {
-                    let position = (start + 1 + at) as i32;
-                    good(at)
-                        && (interval_mask.as_ref()).is_none_or(|mask| mask.get(index, position))
-                        && !(db_snp.as_ref())
-                            .is_some_and(|db| db.is_db_snp_site(contig_name, position))
-                };
-                counter.count(&contexts, called, takes, negative, read_two);
+                let called = &record.read_bases[read];
+                counter.count(contexts, called, &taken, negative, read_two);
             }
         }
         count += 1;

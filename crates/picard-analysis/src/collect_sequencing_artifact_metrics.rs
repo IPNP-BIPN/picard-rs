@@ -35,20 +35,78 @@ pub fn file_names(prefix: &str, extension: Option<&str>) -> Vec<String> {
     .collect()
 }
 
-/// In place of a context, or of a base's place in A, C, G, T: there is none.
+/// In place of a context: there is none.
 pub const NO_CONTEXT: u32 = 1 << 31;
 
-/// Each base's place in A, C, G, T, whatever its case.
-const CODES: [u32; 256] = {
-    let mut codes = [NO_CONTEXT; 256];
-    let mut i = 0;
-    while i < 4 {
-        codes[b"ACGT"[i] as usize] = i as u32;
-        codes[b"acgt"[i] as usize] = i as u32;
-        i += 1;
+/// A base's place in A, C, G, T, whatever its case, or a number with the top bit set. No table, for
+/// many to be read at once.
+fn code(base: u8) -> u8 {
+    let letter = base & !0x20;
+    let is = |known: u8| u8::from(letter == known);
+    let known = is(b'A') | is(b'C') | is(b'G') | is(b'T');
+    let place = letter >> 1 & 3;
+    place ^ place >> 1 | (1 - known) << 7
+}
+
+/// The contexts along a contig, each found once for all the reads over it.
+#[derive(Default)]
+pub struct Contexts {
+    contig: i32,
+    /// The place of the first of `held` on the contig.
+    start: usize,
+    held: Vec<u32>,
+    codes: Vec<u8>,
+}
+
+impl Contexts {
+    /// The contexts centred on `range` of `contig`, as [`ArtifactCounter::count`] takes them, of
+    /// `size` bases either side: [`NO_CONTEXT`] where a base of it is outside A, C, G, T, which
+    /// makes it no key of `full`. `reference` has the bases of them all.
+    pub fn over(
+        &mut self,
+        contig: i32,
+        range: Range<usize>,
+        size: usize,
+        reference: Stretch,
+    ) -> &[u32] {
+        const HELD: usize = 1 << 16;
+        const BEHIND: usize = 1 << 10;
+        let end = self.start + self.held.len();
+        if self.contig != contig || !(self.start..=end).contains(&range.start) {
+            (self.contig, self.start) = (contig, range.start);
+            self.held.clear();
+        } else if self.held.len() > HELD {
+            let done = (range.start - self.start).saturating_sub(BEHIND);
+            self.held.drain(..done);
+            self.start += done;
+        }
+        let end = self.start + self.held.len();
+        if range.end > end {
+            self.find(reference.slice(end - size..range.end + size), 2 * size + 1);
+        }
+        &self.held[range.start - self.start..range.end - self.start]
     }
-    codes
-};
+
+    /// Adds the contexts of `length` that begin at each of `bases` with as many after it.
+    fn find(&mut self, bases: &[u8], length: usize) {
+        self.codes.clear();
+        self.codes.extend(bases.iter().map(|&base| code(base)));
+        let from = self.held.len();
+        // Four counters each.
+        let widened = |&code: &u8| u32::from(code & 3) << 2 | u32::from(code >> 7) << 31;
+        (self.held).extend(self.codes[..bases.len() + 1 - length].iter().map(widened));
+        let found = &mut self.held[from..];
+        for ahead in 1..length {
+            for (context, code) in found.iter_mut().zip(&self.codes[ahead..]) {
+                let none = *context & NO_CONTEXT;
+                *context = (*context & !NO_CONTEXT) << 2 | widened(code) | none;
+            }
+        }
+        for context in found {
+            *context = (*context).min(NO_CONTEXT);
+        }
+    }
+}
 
 /// The four counters one context and one called base keep, split by end and by strand.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -227,8 +285,11 @@ pub fn detail_rows(context_size: usize) -> usize {
 // ---------------------------------------------------------------------------------------------
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ops::Range;
 
 use htsjdk_metrics::file::{MetricBean, Value};
+
+use crate::fasta_records::Stretch;
 
 /// `Transition.baseIndexMap`: A, C, G, T are 0..4, anything else has no index.
 pub fn base_index(base: u8) -> Option<usize> {
@@ -620,10 +681,11 @@ pub struct ArtifactCounter {
     trailing: HashSet<String>,
     /// `full`'s counters by context and called base read as one base-4 number (A, C, G, T): the
     /// order its sorted keys come in, so they are folded into it at `finish` without a lookup per
-    /// base. Read one's come first, then read two's, forward before reverse.
-    dense: Vec<[i64; 4]>,
-    /// The places of the bases [`Self::contexts`] is at, reused.
-    codes: Vec<u32>,
+    /// base. Read one's come first, then read two's, forward before reverse. The last of each
+    /// counts what is not counted.
+    dense: [Vec<i64>; 4],
+    /// Of the bases [`Self::count`] is at, reused.
+    places: Vec<u32>,
 }
 
 /// What `ArtifactCounter.finish` leaves behind, in the order its getters hand it out.
@@ -666,53 +728,38 @@ impl ArtifactCounter {
             full: ContextAccumulator::new(&full, tandem),
             half: ContextAccumulator::new(&half, tandem),
             zero: ContextAccumulator::new(&zero, tandem),
-            dense: vec![[0; 4]; full.len() * 4],
-            codes: Vec::new(),
+            dense: std::array::from_fn(|_| vec![0; full.len() * 4 + 1]),
+            places: Vec::new(),
             leading,
             trailing,
         }
     }
 
-    /// The context centred on each of `bases` that has one, as [`Self::count`] takes it:
-    /// [`NO_CONTEXT`] where a base of it is outside A, C, G, T in either case, which makes it no
-    /// key of `full`.
-    pub fn contexts(&mut self, bases: &[u8], out: &mut Vec<u32>) {
-        let length = 2 * self.context_size + 1;
-        self.codes.clear();
-        self.codes
-            .extend(bases.iter().map(|&base| CODES[base as usize]));
-        out.clear();
-        out.extend_from_slice(&self.codes[..(bases.len() + 1).saturating_sub(length)]);
-        // As many contexts as a power of four.
-        for ahead in 1..length {
-            for (context, code) in out.iter_mut().zip(&self.codes[ahead..]) {
-                let none = *context & NO_CONTEXT;
-                *context = (*context ^ none) << 2 | code | none;
-            }
-        }
-        for context in out {
-            if *context >= NO_CONTEXT {
-                *context = NO_CONTEXT;
-            }
-        }
-    }
-
-    /// `countRecord` for each of a read's bases that `takes` says to, `contexts` being the
+    /// `countRecord` for each of a read's bases that is `taken` (1, or else 0), `contexts` being the
     /// reference's under them.
     pub fn count(
         &mut self,
         contexts: &[u32],
         called: &[u8],
-        takes: impl Fn(usize) -> bool,
+        taken: &[u8],
         negative: bool,
         read_two: bool,
     ) {
-        for (at, (&context, &base)) in contexts.iter().zip(called).enumerate() {
-            let base = CODES[base as usize];
-            if context != NO_CONTEXT && base != NO_CONTEXT && takes(at) {
-                let counts = &mut self.dense[(context << 2 | base) as usize];
-                counts[usize::from(read_two) * 2 + usize::from(negative)] += 1;
-            }
+        let counts = &mut self.dense[usize::from(read_two) * 2 + usize::from(negative)];
+        let last = counts.len() as u32 - 1;
+        self.places.clear();
+        let bases = called.iter().zip(taken);
+        self.places.extend(
+            contexts
+                .iter()
+                .zip(bases)
+                .map(|(&context, (&base, &taken))| {
+                    let code = code(base) | (1 - taken) << 7;
+                    (context | u32::from(code & 3) | u32::from(code >> 7) << 31).min(last)
+                }),
+        );
+        for &place in &self.places {
+            counts[place as usize] += 1;
         }
     }
 
@@ -750,7 +797,8 @@ impl ArtifactCounter {
     /// Adds the dense counters to those of the contexts they spell.
     fn fold(&mut self) {
         let accumulators = self.full.map.values_mut().flatten();
-        for (into, &[r1_pos, r1_neg, r2_pos, r2_neg]) in accumulators.zip(&self.dense) {
+        for (at, into) in accumulators.enumerate() {
+            let [r1_pos, r1_neg, r2_pos, r2_neg] = self.dense.each_ref().map(|counts| counts[at]);
             into.r1_pos += r1_pos;
             into.r1_neg += r1_neg;
             into.r2_pos += r2_pos;
@@ -863,30 +911,39 @@ mod tests {
         for context_size in [0, 1, 2] {
             let mut counter = ArtifactCounter::new("s", "l", context_size, false);
             let keys: Vec<String> = counter.full.map.keys().cloned().collect();
-            let mut found = Vec::new();
+            let mut contexts = Contexts::default();
+            let mut over = |range: Range<usize>, bases: &[u8]| {
+                let found = contexts.over(0, range, context_size, bases.into());
+                found.to_vec()
+            };
             for (n, key) in keys.iter().enumerate().step_by(7) {
-                counter.contexts(key.to_lowercase().as_bytes(), &mut found);
-                assert_eq!(found, [n as u32]);
+                let contexts = Contexts::default()
+                    .over(
+                        0,
+                        context_size..context_size + 1,
+                        context_size,
+                        key.to_lowercase().as_bytes().into(),
+                    )
+                    .to_vec();
+                assert_eq!(contexts, [4 * n as u32]);
                 for _ in 0..=n % 5 {
-                    counter.count(
-                        &found,
-                        &b"ACGT"[n % 4..][..1],
-                        |_| true,
-                        n % 2 == 0,
-                        n % 3 == 0,
-                    );
+                    let called = &b"ACGT"[n % 4..][..1];
+                    counter.count(&contexts, called, &[1], n % 2 == 0, n % 3 == 0);
                 }
             }
-            counter.count(&[0, 0, NO_CONTEXT], b"NAA", |at| at != 1, false, false);
+            counter.count(&[0, 0, NO_CONTEXT], b"NAA", &[1, 0, 1], false, false);
             let bases = b"ACGTTGCANGATTACAcgtga.ACGTACG";
-            counter.contexts(bases, &mut found);
             let one = |window: &[u8]| {
                 let window = String::from_utf8_lossy(window).to_uppercase();
                 let place = keys.iter().position(|key| *key == window);
-                place.map_or(NO_CONTEXT, |n| n as u32)
+                place.map_or(NO_CONTEXT, |n| 4 * n as u32)
             };
             let each: Vec<u32> = bases.windows(2 * context_size + 1).map(one).collect();
-            assert_eq!(found, each);
+            // On, over what is held, past it, and back.
+            for (start, end) in [(2, 9), (3, 12), (3, 10), (12, 20), (22, 27), (5, 15)] {
+                let expected = &each[start - context_size..end - context_size];
+                assert_eq!(over(start..end, bases), expected);
+            }
             counter.fold();
             for (n, key) in keys.iter().enumerate() {
                 let mut expected = [Alignment::default(); 4];

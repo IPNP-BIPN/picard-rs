@@ -28,7 +28,7 @@ use picard_analysis::mate_cigar_duplicates::{
     refuse_up_front, skips, MateCigarOptions, Refusal, SortOrder as MateSortOrder,
 };
 use picard_analysis::mate_cigar_iterator::{Queue, Resolved};
-use picard_analysis::metrics_cli::string_tag;
+use picard_analysis::metrics_cli::{group_place, string_tag};
 use picard_analysis::stream_output::Output;
 
 const DUPLICATE_READ: u16 = 0x400;
@@ -161,7 +161,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         })
         .collect();
     let library_of = |id: Option<&str>| -> (Arc<str>, i32) {
-        let position = id.and_then(|id| header.read_groups.iter().position(|group| group.id == id));
+        let position = id.and_then(|id| group_place(&header.read_groups, id));
         match position {
             Some(position) => (libraries[position].clone(), position as i32),
             None => (unknown_library.clone(), -1),

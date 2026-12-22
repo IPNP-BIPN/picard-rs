@@ -25,7 +25,7 @@ use picard_analysis::mark_duplicates::{
     barcode_key, base_quality_score, Flags, Options, ReadEndsBuilder, Record, ScoringStrategy,
     Span, Spill, TaggingPolicy, Tally,
 };
-use picard_analysis::metrics_cli::string_tag;
+use picard_analysis::metrics_cli::{group_place, string_tag};
 use picard_analysis::stream_output::Output;
 use std::sync::Arc;
 
@@ -300,7 +300,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .collect();
     let read_group_of = |record: &BamRecord| {
         record.tags.with_str(Tag::new(b"RG"), |id| {
-            id.and_then(|id| header.read_groups.iter().position(|group| group.id == id))
+            id.and_then(|id| group_place(&header.read_groups, id))
         })
     };
 

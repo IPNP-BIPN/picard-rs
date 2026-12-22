@@ -22,7 +22,7 @@ use picard_analysis::collect_umi_prevalence_metrics::{
 use picard_analysis::duplicate_set::{cut_sets, read_coordinate, SetKey, PLACE};
 use picard_analysis::liftover_vcf::LineSpool;
 use picard_analysis::mark_duplicates::{Record as SetRecord, Span};
-use picard_analysis::metrics_cli::string_tag;
+use picard_analysis::metrics_cli::{group_place, string_tag};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     picard_analysis::argument_check::check("CollectUmiPrevalenceMetrics");
@@ -81,7 +81,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .collect();
     let library_of = |record: &BamRecord| -> u32 {
         let group = record.tags.with_str(Tag::new(b"RG"), |id| {
-            id.and_then(|id| header.read_groups.iter().position(|group| group.id == id))
+            id.and_then(|id| group_place(&header.read_groups, id))
         });
         group.map_or(0, |group| library_of_group[group])
     };
