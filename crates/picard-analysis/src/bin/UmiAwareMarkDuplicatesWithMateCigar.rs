@@ -18,10 +18,9 @@ use htsjdk_bam::tag::{Tag, TagValue};
 use htsjdk_metrics::file::MetricsFile;
 use picard_analysis::bam_stream::{Input, Records};
 use picard_analysis::mark_duplicates::{
-    base_quality_score, Options, Record, ScoringStrategy, Span,
+    base_quality_score, shared_read_group_id, Options, Record, ScoringStrategy, Span,
 };
 use picard_analysis::mate_cigar_duplicates::needs_mate_cigar;
-use picard_analysis::metrics_cli::string_tag;
 use picard_analysis::metrics_cli::{fail, read_input, thrown, Args};
 use picard_analysis::stream_output::Output;
 use picard_analysis::umi_aware::{decided_alone, run, Answer, Bucket, UmiAwareOptions, UmiWindow};
@@ -111,7 +110,10 @@ fn main() {
     // window. One input is streamed, and its first read checks the whole file, so a damaged one
     // is refused here as reading it whole refused it. Several are merged in memory by
     // `openInputs`, once per pass.
-    let open = |streamed: Option<bool>| -> (SamHeader, Records, bool) {
+    // `keep` names the tags of a pass that writes no record.
+    let open = |streamed: Option<bool>,
+                keep: Option<&'static [&'static [u8; 2]]>|
+     -> (SamHeader, Records, bool) {
         if let [input] = inputs.as_slice() {
             let opened = match streamed {
                 None => Input::open(input),
@@ -119,6 +121,10 @@ fn main() {
             }
             .unwrap_or_else(|e| fail(&e.message()));
             let streams = opened.streams();
+            let opened = match keep {
+                Some(keep) => opened.keeping_tags(keep),
+                None => opened,
+            };
             let (mut header, records) = opened.into_parts();
             if let Some(order) = assumed {
                 header.set_sort_order(order);
@@ -134,7 +140,7 @@ fn main() {
         let records = records.unwrap_or_default();
         (header, Records::Decoded(records.into_iter(), None), false)
     };
-    let (mut header, records, streamed) = open(None);
+    let (mut header, records, streamed) = open(None, Some(&[b"RG", b"MC"]));
     if header.attributes.get("SO") != Some("coordinate") {
         thrown("picard.PicardException: This program requires inputs in coordinate SortOrder");
     }
@@ -156,12 +162,7 @@ fn main() {
             None => unknown_library.clone(),
         })
         .collect();
-    let library_of = |record: &BamRecord| -> (Arc<str>, i32) {
-        let group = record.tags.find(Tag::new(b"RG"));
-        let id = match group.as_deref() {
-            Some(TagValue::Str(s)) => Some(s.as_str()),
-            _ => None,
-        };
+    let library_of = |id: Option<&str>| -> (Arc<str>, i32) {
         match id.and_then(|id| header.read_groups.iter().position(|group| group.id == id)) {
             Some(position) => (libraries[position].clone(), position as i32),
             None => (unknown_library.clone(), -1),
@@ -171,33 +172,44 @@ fn main() {
         let bytes = umi_tag.as_bytes();
         [bytes[0], bytes[1]]
     };
-    // Each record's UMI is kept beside what the marking keeps of it.
-    let to_record = |record: &BamRecord| -> (Record, Option<String>) {
-        let (library, read_group) = library_of(record);
-        let marked = Record {
-            name: record.read_name.clone(),
+    let [rg, mc] = [b"RG", b"MC"].map(Tag::new);
+    // What a record's place and library are read from: all that the first pass looks at.
+    let placed = |record: &BamRecord, group: Option<&str>, mate_cigar: Option<&str>| -> Record {
+        let (library, read_group) = library_of(group);
+        Record {
+            name: String::new(),
             flags: record.flags,
             reference_index: record.reference_index,
             alignment_start: record.alignment_start,
             span: Span::of(&record.cigar),
             read_length: record.read_bases.len() as u32,
-            base_quality_score: base_quality_score(&record.base_qualities),
+            base_quality_score: 0,
             mate_reference_index: record.mate_reference_index,
             library,
             read_group,
             barcode: None,
-            existing_dt: string_tag(record, b"DT"),
-            read_group_id: picard_analysis::mark_duplicates::read_group_id(record, &group_ids),
-            mate_span: match record.tags.find(Tag::new(b"MC")).as_deref() {
-                Some(TagValue::Str(text)) => htsjdk_bam::text_parse::parse_cigar(text)
-                    .ok()
-                    .as_ref()
-                    .map(Span::of),
-                _ => None,
-            },
+            existing_dt: None,
+            read_group_id: None,
+            mate_span: mate_cigar
+                .and_then(|text| htsjdk_bam::text_parse::parse_cigar(text).ok())
+                .as_ref()
+                .map(Span::of),
             mate_alignment_start: record.mate_alignment_start,
-        };
-        (marked, string_tag(record, umi_tag_name))
+        }
+    };
+    // Each record's UMI is kept beside what the marking keeps of it.
+    let tags = [rg, mc, Tag::new(b"DT"), Tag::new(&umi_tag_name)];
+    let to_record = |record: &BamRecord| -> (Record, Option<String>) {
+        record.tags.with_strs(tags, |[group, mate_cigar, dt, umi]| {
+            let marked = Record {
+                name: record.read_name.clone(),
+                base_quality_score: base_quality_score(&record.base_qualities),
+                existing_dt: dt.map(str::to_string),
+                read_group_id: shared_read_group_id(group, &group_ids),
+                ..placed(record, group, mate_cigar)
+            };
+            (marked, umi.map(str::to_string))
+        })
     };
 
     let contigs: Vec<String> = header.sequences.iter().map(|s| s.name.clone()).collect();
@@ -209,19 +221,19 @@ fn main() {
     // The refusal is htsjdk's, from `SAMUtils.getMateUnclippedStart`/`End`, and WHICH record it
     // names is decided by the sort `DuplicateSetIterator` runs before it cuts a set: Java's sort
     // begins by comparing `a[1]` against `a[0]`, so the record named is the second of the file.
-    let mut missing: [Option<String>; 3] = [None, None, None];
+    let mut missing: [Option<usize>; 3] = [None, None, None];
     let mut libraries: Vec<String> = Vec::new();
     let mut sorted = true;
     let mut reach = 0i32;
     let mut previous: Option<(i32, i32)> = None;
-    for (index, record) in records.enumerate() {
-        let (marked, _) = to_record(&record);
+    let mut records = records.lend();
+    let mut index = 0;
+    while let Some(record) = records.next_record() {
+        let marked = (record.tags).with_strs([rg, mc], |[rg, mc]| placed(record, rg, mc));
         if needs_mate_cigar(&marked) && marked.mate_span.is_none() {
-            let slot = &mut missing[index.min(2)];
-            if slot.is_none() {
-                *slot = Some(picard_analysis::view_sam::sam_string(&header, &record));
-            }
+            missing[index.min(2)].get_or_insert(index);
         }
+        index += 1;
         if !libraries.iter().any(|known| *known == *marked.library) {
             libraries.push(marked.library.to_string());
         }
@@ -250,8 +262,13 @@ fn main() {
         // `makeWriter` opened the output before the first record was read, and the throw
         // leaves it as it is, empty.
         let _ = std::fs::File::create(&output);
+        let named = open(Some(streamed), None)
+            .1
+            .nth(named)
+            .expect("read before");
         thrown(&format!(
-            "htsjdk.samtools.SAMException: Mate CIGAR (Tag MC) not found: {named}"
+            "htsjdk.samtools.SAMException: Mate CIGAR (Tag MC) not found: {}",
+            picard_analysis::view_sam::sam_string(&header, &named)
         ));
     }
 
@@ -321,7 +338,7 @@ fn main() {
         tied.push((written, answer.written));
     };
     let marked = (|| -> Result<(), String> {
-        for record in open(Some(streamed)).1 {
+        for record in open(Some(streamed), None).1 {
             let (marked, umi) = to_record(&record);
             window.push(marked, umi, record)?;
             while let Some((written, answer)) = window.pop() {
@@ -338,7 +355,7 @@ fn main() {
         if window_reach.is_some() {
             // The window counted some reads out of order: the whole file says which refusal is
             // thrown first.
-            let (records, umis): (Vec<Record>, Vec<Option<String>>) = open(Some(streamed))
+            let (records, umis): (Vec<Record>, Vec<Option<String>>) = open(Some(streamed), None)
                 .1
                 .map(|record| to_record(&record))
                 .unzip();

@@ -233,6 +233,15 @@ fn sorted_set(
 /// major sort key and decides the order the sets come out in, which a tool that walks them
 /// (`CollectIndependentReplicateMetrics`) sees.
 pub(crate) fn library_ids(records: &[Record]) -> Vec<i32> {
+    // The records of one library mostly share its name.
+    let first = records.first().map(|r| &r.library);
+    if records.iter().all(|r| {
+        Some(&r.library)
+            .zip(first)
+            .is_some_and(|(a, b)| Arc::ptr_eq(a, b))
+    }) {
+        return vec![0; records.len()];
+    }
     let mut names: Vec<&str> = records.iter().map(|r| &*r.library).collect();
     names.sort_unstable();
     names.dedup();

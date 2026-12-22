@@ -30,6 +30,7 @@
 //! and htsjdk's `DuplicateSet` and `StringUtil.isWithinHammingDistance` in Picard 3.4.0 and
 //! htsjdk 4.2.0.
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 
@@ -103,7 +104,11 @@ pub fn strand(record: &Record) -> Result<Strand, String> {
 }
 
 /// `UmiUtil.getTopStrandNormalizedUmi`, for a record that has a UMI.
-pub fn normalized_umi(record: &Record, umi: &str, duplex: bool) -> Result<String, String> {
+pub fn normalized_umi<'u>(
+    record: &Record,
+    umi: &'u str,
+    duplex: bool,
+) -> Result<Cow<'u, str>, String> {
     if !allowed_umi(umi) {
         return Err(
             "picard.PicardException: UMI found with illegal characters.  UMIs must match the \
@@ -112,7 +117,7 @@ pub fn normalized_umi(record: &Record, umi: &str, duplex: bool) -> Result<String
         );
     }
     if !duplex {
-        return Ok(umi.to_string());
+        return Ok(Cow::Borrowed(umi));
     }
     // `String.split("-")` drops trailing empty strings.
     let mut parts: Vec<&str> = umi.split('-').collect();
@@ -126,8 +131,8 @@ pub fn normalized_umi(record: &Record, umi: &str, duplex: bool) -> Result<String
         ));
     }
     Ok(match strand(record)? {
-        Strand::Bottom => format!("{}-{}", parts[1], parts[0]),
-        _ => umi.to_string(),
+        Strand::Bottom => Cow::Owned(format!("{}-{}", parts[1], parts[0])),
+        _ => Cow::Borrowed(umi),
     })
 }
 
@@ -254,14 +259,17 @@ impl UmiMetrics {
     }
 
     fn add_umi_observation(&mut self, observed: &str, inferred: &str) {
-        *self
-            .observed_umis
-            .entry(observed.to_string())
-            .or_insert(0.0) += 1.0;
-        *self
-            .inferred_umis
-            .entry(inferred.to_string())
-            .or_insert(0.0) += 1.0;
+        for (umis, umi) in [
+            (&mut self.observed_umis, observed),
+            (&mut self.inferred_umis, inferred),
+        ] {
+            match umis.get_mut(umi) {
+                Some(count) => *count += 1.0,
+                None => {
+                    umis.insert(umi.to_string(), 1.0);
+                }
+            }
+        }
         self.observed_umi_bases += observed.len() as i64;
         self.total_observed_umis_without_ns += 1;
     }
@@ -364,6 +372,111 @@ pub struct SetAnswers {
     pub sets: Vec<Vec<usize>>,
 }
 
+/// `UmiGraph.joinUmisIntoDuplicateSets` and the UMI each set is then assigned: the records of each
+/// by their place among `normalized`, in the order the reference comes to the sets.
+fn join_umis(
+    normalized: &[Cow<str>],
+    max_edit_distance_to_join: i32,
+) -> Result<Vec<(Vec<usize>, String)>, String> {
+    // Most sets have one UMI, which joins nothing.
+    if normalized.iter().all(|umi| *umi == normalized[0]) {
+        let assigned = normalized[0].to_string();
+        return Ok(vec![((0..normalized.len()).collect(), assigned)]);
+    }
+    // `groupingBy`: a HashMap filled by `computeIfAbsent`, whose key order numbers the UMIs.
+    let mut order: JavaHashMap<usize> = JavaHashMap::new();
+    let mut distinct: Vec<&str> = Vec::new();
+    let mut counts: HashMap<&str, i64> = HashMap::new();
+    for umi in normalized {
+        let umi: &str = umi;
+        if !counts.contains_key(umi) {
+            distinct.push(umi);
+            order.insert_front_if_absent(umi, distinct.len() - 1);
+        }
+        *counts.entry(umi).or_insert(0) += 1;
+    }
+    let umi_list: Vec<&str> = order.iter().map(|(_, &at)| distinct[at]).collect();
+    let n = umi_list.len();
+
+    // `joinUmisIntoDuplicateSets`: edges between UMIs within the distance, then union-find.
+    let mut neighbors: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for i in 0..n {
+        for j in (i + 1)..n {
+            if within_hamming_distance(umi_list[i], umi_list[j], max_edit_distance_to_join)? {
+                neighbors[i].push(j);
+                neighbors[j].push(i);
+            }
+        }
+    }
+    let mut cluster: Vec<usize> = (0..n).collect();
+    fn find(grouping: &mut [usize], node: usize) -> usize {
+        let mut representative = node;
+        while representative != grouping[representative] {
+            representative = grouping[representative];
+        }
+        let mut node = node;
+        while node != representative {
+            let next = grouping[node];
+            grouping[node] = representative;
+            node = next;
+        }
+        representative
+    }
+    for (i, adjacent) in neighbors.iter().enumerate() {
+        for &j in adjacent {
+            let rep_j = find(&mut cluster, j);
+            let rep_i = find(&mut cluster, i);
+            if rep_j != rep_i {
+                cluster[rep_j] = rep_i;
+            }
+        }
+    }
+    let mut set_id_of_umi: HashMap<&str, usize> = HashMap::new();
+    for (i, umi) in umi_list.iter().enumerate() {
+        let root = find(&mut cluster, i);
+        set_id_of_umi.insert(umi, root);
+    }
+
+    // Records grouped by set id, in the order the HashMap iterates the ids.
+    let mut by_id: HashMap<usize, Vec<usize>> = HashMap::new();
+    let mut first_seen: Vec<usize> = Vec::new();
+    for (position, umi) in normalized.iter().enumerate() {
+        let id = set_id_of_umi[&**umi];
+        if !by_id.contains_key(&id) {
+            first_seen.push(id);
+        }
+        by_id.entry(id).or_default().push(position);
+    }
+    let iteration = integer_hash_order(&first_seen);
+    let groups = iteration
+        .iter()
+        .map(|id| {
+            let positions = by_id.remove(id).expect("an id once");
+            // The assigned UMI: the most frequent without an N, else the one with the fewest Ns.
+            let mut max_count = 0i64;
+            let mut assigned: Option<&Cow<str>> = None;
+            let mut fewest_n: Option<&Cow<str>> = None;
+            let mut n_count = 0usize;
+            for &position in &positions {
+                let umi = &normalized[position];
+                if umi.contains('N') {
+                    let count = umi.matches('N').count();
+                    if n_count == 0 || count < n_count {
+                        n_count = count;
+                        fewest_n = Some(umi);
+                    }
+                } else if counts[&**umi] > max_count {
+                    max_count = counts[&**umi];
+                    assigned = Some(umi);
+                }
+            }
+            let assigned = assigned.or(fewest_n).map_or("", |umi| umi);
+            (positions, assigned.to_string())
+        })
+        .collect();
+    Ok(groups)
+}
+
 /// The whole of it. `umis[i]` is record `i`'s UMI tag; `contigs` names the reference sequences.
 pub fn run(
     records: &[Record],
@@ -395,7 +508,7 @@ pub fn mark_sets(
     let mut duplicate: Vec<bool> = records.iter().map(|r| r.flags & 0x400 != 0).collect();
     let mut molecular_identifier: Vec<Option<String>> = vec![None; records.len()];
     let mut umi_removed = vec![false; records.len()];
-    let mut inferred: Vec<Option<String>> = vec![None; records.len()];
+    let mut position_of = vec![0; records.len()];
     let mut out_sets: Vec<Vec<usize>> = Vec::new();
     let UmiTally {
         metrics_order,
@@ -418,11 +531,11 @@ pub fn mark_sets(
         )?;
 
         // UmiGraph's constructor: every record needs a UMI.
-        let mut umi_of: Vec<String> = Vec::with_capacity(sorted.len());
+        let mut umi_of: Vec<&str> = Vec::with_capacity(sorted.len());
         for &index in &sorted {
             match &umis[index] {
-                Some(umi) => umi_of.push(umi.clone()),
-                None if options.allow_missing_umis => umi_of.push(String::new()),
+                Some(umi) => umi_of.push(umi),
+                None if options.allow_missing_umis => umi_of.push(""),
                 None => {
                     return Err(format!(
                         "picard.PicardException: Read {} does not contain a UMI with the RX \
@@ -432,11 +545,11 @@ pub fn mark_sets(
                 }
             }
         }
-        let mut normalized: Vec<String> = Vec::with_capacity(sorted.len());
+        let mut normalized: Vec<Cow<str>> = Vec::with_capacity(sorted.len());
         for (position, &index) in sorted.iter().enumerate() {
             normalized.push(normalized_umi(
                 &records[index],
-                &umi_of[position],
+                umi_of[position],
                 options.duplex_umi,
             )?);
         }
@@ -450,109 +563,22 @@ pub fn mark_sets(
                 .to_string());
         }
 
-        // `groupingBy`: a HashMap filled by `computeIfAbsent`, whose key order numbers the UMIs.
-        let mut order: JavaHashMap<usize> = JavaHashMap::new();
-        let mut distinct: Vec<String> = Vec::new();
-        let mut counts: HashMap<String, i64> = HashMap::new();
-        for umi in &normalized {
-            if !counts.contains_key(umi) {
-                distinct.push(umi.clone());
-                order.insert_front_if_absent(umi, distinct.len() - 1);
-            }
-            *counts.entry(umi.clone()).or_insert(0) += 1;
-        }
-        let umi_list: Vec<String> = order.iter().map(|(_, &at)| distinct[at].clone()).collect();
-        let n = umi_list.len();
+        let groups = join_umis(&normalized, options.max_edit_distance_to_join)?;
 
-        // `joinUmisIntoDuplicateSets`: edges between UMIs within the distance, then union-find.
-        let mut neighbors: Vec<Vec<usize>> = vec![Vec::new(); n];
-        for i in 0..n {
-            for j in (i + 1)..n {
-                if within_hamming_distance(
-                    &umi_list[i],
-                    &umi_list[j],
-                    options.max_edit_distance_to_join,
-                )? {
-                    neighbors[i].push(j);
-                    neighbors[j].push(i);
-                }
-            }
+        let library = &*records[representative].library;
+        if !metrics_index.contains_key(library) {
+            metrics.push(UmiMetrics::new(library));
+            metrics_index.insert(library.to_string(), metrics.len() - 1);
+            metrics_order.insert_front_if_absent(library, metrics.len() - 1);
         }
-        let mut cluster: Vec<usize> = (0..n).collect();
-        fn find(grouping: &mut [usize], node: usize) -> usize {
-            let mut representative = node;
-            while representative != grouping[representative] {
-                representative = grouping[representative];
-            }
-            let mut node = node;
-            while node != representative {
-                let next = grouping[node];
-                grouping[node] = representative;
-                node = next;
-            }
-            representative
-        }
-        for (i, adjacent) in neighbors.iter().enumerate() {
-            for &j in adjacent {
-                let rep_j = find(&mut cluster, j);
-                let rep_i = find(&mut cluster, i);
-                if rep_j != rep_i {
-                    cluster[rep_j] = rep_i;
-                }
-            }
-        }
-        let mut set_id_of_umi: HashMap<String, usize> = HashMap::new();
-        for (i, umi) in umi_list.iter().enumerate() {
-            let root = find(&mut cluster, i);
-            set_id_of_umi.insert(umi.clone(), root);
-        }
+        let metric_at = metrics_index[library];
 
-        // Records grouped by set id, in the order the HashMap iterates the ids.
-        let mut by_id: HashMap<usize, Vec<usize>> = HashMap::new();
-        let mut first_seen: Vec<usize> = Vec::new();
-        for (position, _) in sorted.iter().enumerate() {
-            let id = set_id_of_umi[&normalized[position]];
-            if !by_id.contains_key(&id) {
-                first_seen.push(id);
-            }
-            by_id.entry(id).or_default().push(position);
-        }
-        let iteration = integer_hash_order(&first_seen);
-
-        let library = records[representative].library.to_string();
-        if !metrics_index.contains_key(&library) {
-            metrics.push(UmiMetrics::new(&library));
-            metrics_index.insert(library.clone(), metrics.len() - 1);
-            metrics_order.insert_front_if_absent(&library, metrics.len() - 1);
-        }
-        let metric_at = metrics_index[&library];
-
-        let mut subsets: Vec<Vec<usize>> = Vec::new();
-        for id in &iteration {
-            let positions = &by_id[id];
-            // The assigned UMI: the most frequent without an N, else the one with the fewest Ns.
-            let mut max_count = 0i64;
-            let mut assigned: Option<String> = None;
-            let mut fewest_n: Option<String> = None;
-            let mut n_count = 0usize;
-            for &position in positions {
-                let umi = &normalized[position];
-                if umi.contains('N') {
-                    let count = umi.matches('N').count();
-                    if n_count == 0 || count < n_count {
-                        n_count = count;
-                        fewest_n = Some(umi.clone());
-                    }
-                } else if counts[umi] > max_count {
-                    max_count = counts[umi];
-                    assigned = Some(umi.clone());
-                }
-            }
-            let assigned = assigned.or(fewest_n).unwrap_or_default();
-
+        let mut subsets: Vec<(Vec<usize>, &str)> = Vec::new();
+        for (positions, assigned) in &groups {
             let mut members: Vec<usize> = Vec::with_capacity(positions.len());
             for &position in positions {
                 let index = sorted[position];
+                position_of[index] = position;
                 if options.allow_missing_umis && umi_of[position].is_empty() {
                     umi_removed[index] = true;
                 } else if options.molecular_identifier_tag {
@@ -583,7 +609,6 @@ pub fn mark_sets(
                     }
                     molecular_identifier[index] = Some(identifier);
                 }
-                inferred[index] = Some(assigned.clone());
                 members.push(index);
             }
 
@@ -610,18 +635,13 @@ pub fn mark_sets(
                 options.base.scoring,
                 &mut duplicate,
             )?;
-            subsets.push(subset);
+            subsets.push((subset, assigned));
         }
 
         // The statistics, over each subset in turn.
-        let position_of: HashMap<usize, usize> = sorted
-            .iter()
-            .enumerate()
-            .map(|(position, &index)| (index, position))
-            .collect();
-        for subset in &subsets {
+        for (subset, inferred_umi) in &subsets {
             for &index in subset {
-                let position = position_of.get(&index).copied().unwrap_or(0);
+                let position = position_of[index];
                 if options.allow_missing_umis && umi_of[position].is_empty() {
                     continue; // the tag was taken off, so the UMI reads as null
                 }
@@ -640,16 +660,15 @@ pub fn mark_sets(
                                 .to_string(),
                         );
                     }
-                    let inferred_umi = inferred[index].clone().unwrap_or_default();
-                    metric.observed_base_errors += hamming_distance(current, &inferred_umi)?;
-                    metric.add_umi_observation(current, &inferred_umi);
+                    metric.observed_base_errors += hamming_distance(current, inferred_umi)?;
+                    metric.add_umi_observation(current, inferred_umi);
                 }
             }
         }
         let metric = &mut metrics[metric_at];
         metric.duplicate_sets_with_umi += subsets.len() as i64;
         metric.duplicate_sets_ignoring_umi += 1;
-        out_sets.extend(subsets);
+        out_sets.extend(subsets.into_iter().map(|(subset, _)| subset));
     }
 
     Ok(SetAnswers {
