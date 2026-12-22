@@ -3,9 +3,9 @@
 //! First ported from Picard 3.4.0, symbol by symbol, from the pinned clone in `picard/`; CI checks it
 //! against Picard 3.5.0.
 
-/// Every binary links this crate, so this is the allocator of every tool, unless it is built with
-/// the `system-allocator` feature.
-#[cfg(not(feature = "system-allocator"))]
+/// Every binary links this crate, so this is the allocator of every tool, unless it is built without
+/// the `mimalloc` feature.
+#[cfg(feature = "mimalloc")]
 #[global_allocator]
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
@@ -15,11 +15,11 @@ static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 /// that cuts the peak footprint by 22% for +0.2% CPU; a 0 ms delay cost 3 to 5% CPU in syscalls.
 /// The indices are mimalloc v3's, the C version libmimalloc-sys 0.1.49 builds, which Cargo.toml
 /// pins; the crate exports none of them.
-#[cfg(not(feature = "system-allocator"))]
+#[cfg(feature = "mimalloc")]
 pub const MIMALLOC_OPTIONS: [(i32, std::ffi::c_long); 4] = [(15, 10), (5, 1), (4, 0), (40, 1)];
 
 /// Sets [`MIMALLOC_OPTIONS`] before `main`, so before any thread starts, in every binary at once.
-#[cfg(not(feature = "system-allocator"))]
+#[cfg(feature = "mimalloc")]
 extern "C" fn set_mimalloc_options() {
     for (option, value) in MIMALLOC_OPTIONS {
         // SAFETY: plain C setters, called before any other thread exists.
@@ -27,7 +27,7 @@ extern "C" fn set_mimalloc_options() {
     }
 }
 
-#[cfg(not(feature = "system-allocator"))]
+#[cfg(feature = "mimalloc")]
 #[used]
 #[cfg_attr(target_os = "macos", link_section = "__DATA,__mod_init_func")]
 #[cfg_attr(not(target_os = "macos"), link_section = ".init_array")]

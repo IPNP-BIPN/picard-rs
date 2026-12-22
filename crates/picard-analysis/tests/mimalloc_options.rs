@@ -1,7 +1,7 @@
 //! The startup hook in lib.rs reaches a binary that links the crate as the tools do, and mimalloc
 //! reads back every option it sets.
 
-#[cfg(not(feature = "system-allocator"))]
+#[cfg(feature = "mimalloc")]
 #[test]
 fn every_mimalloc_option_is_set_before_main() {
     for (option, value) in picard_analysis::MIMALLOC_OPTIONS {
