@@ -41,6 +41,8 @@ The reference stays Picard 3.5.0, on htsjdk 5.0.0 through htsjdk-rs `2116a33`.
   input list carried.
 - Damaged Illumina, BPM and tile-metrics files, and ignored write errors, fail as in Picard.
 - `.clocs` and `_pos.txt` cluster positions are read.
+- A `JAVASCRIPT_FILE` script can ask a read for its start, end and CIGAR, reads a getter as a property
+  as Nashorn does, and fails when it asks an unpaired read about its pair.
 - Audit findings: the write-time BAI, MarkDuplicates barcodes and UMIs, SortVcf inputs, interval
   names, BED parsing.
 
