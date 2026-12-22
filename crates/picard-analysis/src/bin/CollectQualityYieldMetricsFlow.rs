@@ -22,7 +22,9 @@ fn main() {
     let args = Args::from_env(&[("I", "INPUT"), ("O", "OUTPUT"), ("R", "REFERENCE_SEQUENCE")]);
     let input = args.required("INPUT");
     let output = args.required("OUTPUT");
-    let (header, records) = open_input(&input).into_parts();
+    let (header, records) = open_input(&input)
+        .keeping_tags(&[b"RG", b"tp", b"t0"])
+        .into_parts();
 
     let mut collector = FlowCollector::new(
         args.bool("INCLUDE_SECONDARY_ALIGNMENTS", false),

@@ -12,6 +12,7 @@
 use htsjdk_bam::header::SamHeader;
 use htsjdk_bam::record::BamRecord;
 
+use crate::bam_stream::Records;
 use crate::metrics_cli::{check_coordinate_sorted, thrown, Args, ReferenceWalker};
 
 /// `makeItSo`, for a tool whose `usesNoRefReads()` is true (it reads past the mapped records into
@@ -21,7 +22,7 @@ pub fn run(
     args: &Args,
     input: &str,
     header: &SamHeader,
-    records: impl IntoIterator<Item = BamRecord>,
+    records: Records,
     mut accept: impl FnMut(&SamHeader, &BamRecord) -> Result<(), String>,
 ) {
     let assume_sorted = args.bool("ASSUME_SORTED", true);
@@ -32,8 +33,8 @@ pub fn run(
 
     let mut walker = ReferenceWalker::default();
     let mut count = 0i64;
-    for record in records {
-        let record = &record;
+    let mut records = records.lend();
+    while let Some(record) = records.next_record() {
         if with_reference && record.reference_index != -1 {
             walker.get(record.reference_index);
         }
