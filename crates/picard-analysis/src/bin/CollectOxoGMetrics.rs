@@ -134,6 +134,10 @@ fn library_of(group: Option<&htsjdk_bam::header::ReadGroup>) -> &str {
 /// Loci per entry of the walk's map: one entry per base was most of the walk.
 const CHUNK: usize = 64;
 
+/// The bases counted, and whether each is over a `G`: `C` and the `A` it may turn to over a `C`,
+/// their complements over a `G`.
+const COUNTED: [(u8, bool); 4] = [(b'A', false), (b'C', false), (b'T', true), (b'G', true)];
+
 /// A run of loci, what `computeAlleleFraction` asks of each counted as the reads go by.
 struct Chunk {
     /// The place in the calculators of each locus that may be a site, and whether its reference
@@ -141,9 +145,9 @@ struct Chunk {
     places: [Option<(u32, bool)>; CHUNK],
     /// Whether a read aligns a base there.
     covered: [bool; CHUNK],
-    /// By locus and library: the reads of `A` (or `T`, over a `G`) that are controls and those
-    /// that may be oxidated, then the same of `C` (or `G`).
-    counts: Box<[[u32; 4]]>,
+    /// By library, then by locus: the reads of each of [`COUNTED`] that are controls and those
+    /// that may be oxidated.
+    counts: Vec<[[u32; CHUNK]; 8]>,
     faults: Vec<(usize, Fault)>,
 }
 
@@ -371,9 +375,11 @@ fn main() {
             None => assert!(faults().next().is_none(), "a base for every aligned base"),
         }
         // computeAlleleFraction, every library's calculator at once.
-        let counts = &chunk.counts[i * libraries..(i + 1) * libraries];
-        for (calculator, counts) in calculators[found as usize].1.iter_mut().zip(counts) {
-            if *counts != [0; 4] {
+        let calculators = &mut calculators[found as usize].1;
+        for (calculator, counts) in calculators.iter_mut().zip(&chunk.counts) {
+            let first = 4 * usize::from(over_g);
+            let counts: [u32; 4] = std::array::from_fn(|which| counts[first + which][i]);
+            if counts != [0; 4] {
                 calculator.sites += 1;
                 let [control_a, oxidated_a, control_c, oxidated_c] = counts.map(i64::from);
                 let c = &mut calculator.counts;
@@ -392,6 +398,8 @@ fn main() {
         }
         true
     };
+    // A quality is compared as the signed byte it is in Java; none reaches more than 127.
+    let lowest_counted = i8::try_from(minimum_quality.max(i64::from(i8::MIN))).ok();
     // Every site, in locus order, until STOP_AFTER of them; `None` when a record of a file counted
     // as it was read reaches back before a locus already counted, which only a whole read answers.
     let walk = |records: picard_analysis::bam_stream::Records, as_read: bool| {
@@ -500,7 +508,7 @@ fn main() {
                             place((sequence, position), &mut reference, &mut context)
                         }),
                         covered: [false; CHUNK],
-                        counts: vec![[0; 4]; CHUNK * libraries].into(),
+                        counts: vec![[[0; CHUNK]; 8]; libraries],
                         faults: Vec::new(),
                     });
                     chunk.covered[first..first + length].fill(true);
@@ -521,25 +529,22 @@ fn main() {
                         };
                         chunk.faults.push((locus, fault));
                     }
-                    let (Some(Some(library)), 1..) = (library, whole) else {
+                    let (Some(Some(library)), Some(minimum), 1..) =
+                        (library, lowest_counted, whole)
+                    else {
                         continue;
                     };
-                    let bases = bases[offset..offset + whole].iter();
-                    let reads = bases.zip(&read[offset..offset + whole]);
-                    let places = &chunk.places[first..first + whole];
-                    for ((n, place), (&base, &quality)) in (first..).zip(places).zip(reads) {
-                        let Some((_, over_g)) = *place else {
-                            continue;
-                        };
-                        if i64::from(quality as i8) < minimum_quality {
-                            continue;
+                    // Each base in its own pass, which the compiler turns into vectors.
+                    for (which, &(counted, over_g)) in COUNTED.iter().enumerate() {
+                        let which = 2 * which + oxidated[usize::from(over_g)];
+                        let counts = &mut chunk.counts[library][which][first..first + whole];
+                        let bases = bases[offset..offset + whole].iter();
+                        for (n, (&base, &quality)) in counts
+                            .iter_mut()
+                            .zip(bases.zip(&read[offset..offset + whole]))
+                        {
+                            *n += u32::from((base == counted) & (quality as i8 >= minimum));
                         }
-                        let (reference, alternate) =
-                            [(b'C', b'A'), (b'G', b'T')][usize::from(over_g)];
-                        let matches = usize::from(base == reference);
-                        let counted = u32::from(base == reference || base == alternate);
-                        let which = 2 * matches + oxidated[usize::from(over_g)];
-                        chunk.counts[n * libraries + library][which] += counted;
                     }
                 }
             }
