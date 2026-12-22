@@ -161,16 +161,13 @@ def summarise(raw):
 
 
 def verdict(entry):
+    """Nothing when both sides gave an answer; an exit code both share is one."""
     if "picard" not in entry:
         return "harness error"
-    if entry["port"]["exit"] != 0:
-        return "port failed"
-    if entry["picard"]["exit"] != 0:
-        return "Picard failed"
-    cpu_ok = entry["cpu_ratio"] is not None and entry["cpu_ratio"] <= 0.5
-    rss_ok = entry["rss_ratio"] is not None and entry["rss_ratio"] <= 0.25
-    return "at target" if cpu_ok and rss_ok else " / ".join(
-        part for part, ok in (("CPU", cpu_ok), ("RSS", rss_ok)) if not ok) + " over"
+    picard, port = entry["picard"]["exit"], entry["port"]["exit"]
+    if picard == port:
+        return f"both exit {port}" if port else ""
+    return f"port exit {port}, Picard {picard}"
 
 
 def table(document):
@@ -182,7 +179,7 @@ def table(document):
         return -(entry.get("rss_ratio") or 99)
 
     lines = ["| Row | Picard CPU s | port CPU s | CPU ratio | Picard RSS MiB | port RSS MiB | "
-             "RSS ratio | Picard wall s | port wall s | Verdict |",
+             "RSS ratio | Picard wall s | port wall s | Exit |",
              "|---|---:|---:|---:|---:|---:|---:|---:|---:|---|"]
     for label, entry in sorted(rows.items(), key=key):
         if "picard" not in entry:

@@ -115,6 +115,19 @@ if not (BIG / "big.vcf").exists():
     shuffled = body[:]
     rng.shuffle(shuffled)
     write(BIG / "shuffled.vcf", head + shuffled)
+# The same trio with a PL per genotype, which FindMendelianViolations weighs its parents by.
+if not (BIG / "trio_pl.vcf").exists():
+    likelihoods = {"0/0": "0,30,300", "0/1": "30,0,30", "1/1": "300,30,0"}
+    with open(BIG / "big.vcf") as big, open(BIG / "trio_pl.vcf", "w") as out:
+        for line in big:
+            if line.startswith("#CHROM"):
+                out.write('##FORMAT=<ID=PL,Number=G,Type=Integer,Description="Likelihoods">\n')
+            if line[0] != "#":
+                fields = line.rstrip("\n").split("\t")
+                fields[8] += ":PL"
+                fields[9:] = [f"{g}:{likelihoods[g[:3]]}" for g in fields[9:]]
+                line = "\t".join(fields) + "\n"
+            out.write(line)
 write(BIG / "trio.ped", ["fam1\tchild\tfather\tmother\t1\t0\n", "fam1\tfather\t0\t0\t1\t0\n",
                          "fam1\tmother\t0\t0\t2\t0\n"])
 

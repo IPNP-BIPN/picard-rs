@@ -4,6 +4,7 @@
 # dbSNP's sites, intervals, chain, GFF), $N nonbam/ (make_nonbam_inputs.py), $P Picard-made
 # inputs (prep lines below, run once, unmeasured), $RUN/$R384 Illumina basecalls, $A arrays,
 # $O the row's output directory. Derived by tools/speed/make_scale_inputs.py.
+# A prep line is known to be done by its place in this list: new ones go last.
 prep CollectVariantCallingMetrics I=$G/big.vcf DBSNP=$N/dbsnp.vcf O=$P/cvcm SD=$D
 prep CrosscheckFingerprints I=$N/fp_many.vcf CROSSCHECK_BY=SAMPLE HAPLOTYPE_MAP=$N/hap.txt O=$P/xc.txt LOD_THRESHOLD=-5 EXIT_CODE_WHEN_MISMATCH=0
 prep ExtractIlluminaBarcodes BASECALLS_DIR=$RUN READ_STRUCTURE=25T8B25T BARCODE_FILE=$N/ill_barcodes.txt LANE=1 OUTPUT_DIR=$P/bc METRICS_FILE=$P/bc_metrics.txt
@@ -13,6 +14,9 @@ prep RevertSam I=$Q O=$P/unmapped.bam
 prep CollectInsertSizeMetrics I=$I O=$P/k.txt H=$P/k.pdf
 prep CollectSequencingArtifactMetrics I=$I O=$P/t R=$R
 prep CollectQualityYieldMetrics I=$I O=$P/qy.txt
+prep VcfFormatConverter I=$G/trio_pl.vcf O=$P/trio_pl.vcf.gz REQUIRE_INDEX=false
+prep UpdateVcfSequenceDictionary I=$S/truth.chr20.vcf.gz SD=$D O=$P/truth.vcf.gz CREATE_INDEX=true
+prep ExtractFingerprint I=$I H=$N/hap.txt O=$P/fp_one.vcf R=$R
 AddCommentsToBam I=$W/bench.bam O=$O/a.bam C=hello
 AddOATag I=$I O=$O/b.bam
 AddOrReplaceReadGroups I=$I O=$O/c.bam RGLB=l RGPL=ILLUMINA RGPU=u RGSM=s
@@ -45,7 +49,7 @@ CollectWgsMetricsWithNonZeroCoverage I=$I O=$O/w2.txt CHART=$O/w2.pdf R=$R
 CompareSAMs $I $B/coord.bam O=$O/x.txt
 DownsampleSam I=$I O=$O/y.bam P=0.5
 EstimateLibraryComplexity I=$I O=$O/z.txt
-FilterSamReads I=$Q O=$O/fa.bam FILTER=includeAligned
+FilterSamReads I=$P/unmapped.bam O=$O/fa.bam FILTER=excludeAligned
 FixMateInformation I=$Q O=$O/fb.bam
 GatherBamFiles I=$I O=$O/fc.bam
 MarkDuplicates I=$I O=$O/fd.bam M=$O/fd.txt
@@ -76,7 +80,7 @@ CheckDuplicateMarking I=$B/md.bam
 CollectVariantCallingMetrics I=$G/big.vcf DBSNP=$N/dbsnp.vcf O=$O/cvcm SD=$D
 AccumulateVariantCallingMetrics I=$P/cvcm I=$P/cvcm O=$O/avcm
 FilterVcf I=$G/big.vcf O=$O/filter.vcf MIN_DP=10 MIN_GQ=20 MIN_AB=0.2
-FindMendelianViolations I=$P/big.vcf.gz TRIOS=$G/trio.ped O=$O/mendel.txt
+FindMendelianViolations I=$P/trio_pl.vcf.gz TRIOS=$G/trio.ped O=$O/mendel.txt
 FixVcfHeader I=$N/big_missing.vcf O=$O/fixed.vcf
 GatherVcfs I=$N/part1.vcf I=$N/part2.vcf I=$N/part3.vcf I=$N/part4.vcf O=$O/gathered.vcf
 GenotypeConcordance TRUTH_VCF=$G/big.vcf CALL_VCF=$N/big_call.vcf TRUTH_SAMPLE=child CALL_SAMPLE=child O=$O/gc OUTPUT_VCF=true
@@ -103,7 +107,7 @@ CreateBafRegressMetricsFile I=$N/bafregress.txt O=$O/baf
 CreateVerifyIDIntensityContaminationMetricsFile I=$N/verifyidintensity.txt O=$O/verifyid
 ConvertHaplotypeDatabaseToVcf I=$N/hap.txt O=$O/hap.vcf R=$R
 LiftOverHaplotypeMap I=$N/hap.txt O=$O/hap_lifted.txt CHAIN=$G/identity.chain SD=$D
-CheckFingerprint I=$I GENOTYPES=$N/fp_many.vcf HAPLOTYPE_MAP=$N/hap.txt O=$O/cfp EXPECTED_SAMPLE_ALIAS=s000 R=$R
+CheckFingerprint I=$I GENOTYPES=$P/fp_one.vcf HAPLOTYPE_MAP=$N/hap.txt O=$O/cfp EXPECTED_SAMPLE_ALIAS=NA12878 R=$R
 ExtractFingerprint I=$I O=$O/efp.vcf HAPLOTYPE_MAP=$N/hap.txt R=$R
 IdentifyContaminant I=$I O=$O/contam.vcf HAPLOTYPE_MAP=$N/hap.txt R=$R
 CalculateFingerprintMetrics I=$I O=$O/cfm.txt HAPLOTYPE_MAP=$N/hap.txt R=$R
@@ -143,5 +147,5 @@ VcfToIntervalList@phase1 I=$S/phase1.chr20.vcf.gz O=$O/vcf.interval_list
 VcfFormatConverter@phase1 I=$S/phase1.chr20.vcf.gz O=$O/converted.vcf.gz
 UpdateVcfSequenceDictionary@phase1 I=$S/phase1.chr20.vcf.gz O=$O/updated.vcf.gz SD=$D
 LiftoverVcf@phase1 I=$S/phase1.chr20.vcf.gz O=$O/lifted.vcf.gz REJECT=$O/rejected.vcf.gz CHAIN=$G/identity.chain R=$R
-CollectVariantCallingMetrics@truth I=$S/truth.chr20.vcf.gz DBSNP=$S/dbsnp138.chr20.vcf.gz O=$O/cvcm SD=$D
+CollectVariantCallingMetrics@truth I=$P/truth.vcf.gz DBSNP=$N/dbsnp.vcf O=$O/cvcm SD=$D
 SortVcf@dbsnp I=$S/dbsnp138.chr20.vcf.gz O=$O/sorted.vcf.gz
