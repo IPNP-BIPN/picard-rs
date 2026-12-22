@@ -19,13 +19,14 @@
 //! no R (`r_charts`); the reference ignores R's exit status.
 
 use std::collections::BTreeMap;
+use std::io::{self, Write};
 
-use htsjdk_bam::alignment_block::alignment_blocks;
+use htsjdk_bam::alignment_block::{alignment_blocks, AlignmentBlock};
 use htsjdk_bam::header::ReadGroup;
-use htsjdk_bam::sequence::{
-    bases_equal, bisulfite_bases_equal, complement, count_mismatches, is_bisulfite_converted,
-};
+use htsjdk_bam::sequence::complement;
 use htsjdk_metrics::file::{MetricBean, MetricsFile, Value};
+use htsjdk_metrics::format::format_double;
+use picard_analysis::base_class::{all_match, BaseClasses};
 use picard_analysis::fasta_records::{Reference, Stretch};
 use picard_analysis::java_hash_map::JavaHashMap;
 use picard_analysis::metrics_cli::{
@@ -53,13 +54,55 @@ struct Unit {
     read_group: Option<String>,
     cyto_converted: i64,
     cyto_total: i64,
-    /// `Histogram<CpgLocation>`, a `TreeMap` on (sequence, position).
-    cpg_total: BTreeMap<(String, i32), i64>,
-    cpg_converted: BTreeMap<(String, i32), i64>,
+    /// `Histogram<CpgLocation>` of the sites seen and of those converted, by contig.
+    sites: Vec<Sites>,
     mapped: i64,
     small: i64,
     mismatched: i64,
     no_cpg: i64,
+}
+
+/// The CpG sites of a contig in order of position, once [`Sites::finish`] has run.
+#[derive(Default, Clone)]
+struct Sites(Vec<Site>);
+
+#[derive(Clone, Copy)]
+struct Site {
+    position: i32,
+    // shortcut: u32 counts, so at most 4G reads over a site.
+    total: u32,
+    converted: u32,
+}
+
+impl Sites {
+    /// Counts a read at `position`: with the sites last added, where the reads of a sorted file
+    /// have theirs, or as a site of its own, which [`Self::finish`] adds to the one there is.
+    fn add(&mut self, position: i32, converted: bool) {
+        let recent = self.0.len().saturating_sub(256);
+        let at = recent + self.0[recent..].partition_point(|site| site.position < position);
+        if self.0.get(at).is_none_or(|site| site.position != position) {
+            let site = Site {
+                position,
+                total: 0,
+                converted: 0,
+            };
+            self.0.insert(at, site);
+        }
+        self.0[at].total += 1;
+        self.0[at].converted += u32::from(converted);
+    }
+
+    fn finish(&mut self) {
+        self.0.sort_by_key(|site| site.position);
+        self.0.dedup_by(|next, site| {
+            let same = next.position == site.position;
+            if same {
+                site.total += next.total;
+                site.converted += next.converted;
+            }
+            same
+        });
+    }
 }
 
 fn opt(value: &Option<String>) -> Value {
@@ -102,9 +145,10 @@ impl MetricBean for Summary<'_> {
         } else {
             u.cyto_converted as f64 / u.cyto_total as f64
         };
-        let seen: i64 = u.cpg_total.values().sum();
-        let converted: i64 = u.cpg_converted.values().sum();
-        let seen = seen as i32;
+        let sites = || u.sites.iter().flat_map(|sites| &sites.0);
+        let total: i64 = sites().map(|site| i64::from(site.total)).sum();
+        let converted: i64 = sites().map(|site| i64::from(site.converted)).sum();
+        let seen = total as i32;
         let converted = converted as i32;
         let cpg_rate = if seen == 0 {
             0.0
@@ -112,18 +156,25 @@ impl MetricBean for Summary<'_> {
             f64::from(converted) / f64::from(seen)
         };
         // Histogram.getMeanBinSize and getMedianBinSize.
-        let mean = u.cpg_total.values().sum::<i64>() as f64 / u.cpg_total.len() as f64;
-        let median = if u.cpg_total.is_empty() {
-            0.0
-        } else {
-            let mut bins: Vec<f64> = u.cpg_total.values().map(|&v| v as f64).collect();
-            bins.sort_by(f64::total_cmp);
-            let mid = bins.len() / 2;
-            let mut m = bins[mid];
-            if bins.len().is_multiple_of(2) {
-                m = (m + bins[mid - 1]) / 2.0;
-            }
-            m
+        let bins = sites().count();
+        let mean = total as f64 / bins as f64;
+        // How many sites have each count, for the count of the one at a place in their order.
+        let mut depths: BTreeMap<u32, usize> = BTreeMap::new();
+        for site in sites() {
+            *depths.entry(site.total).or_default() += 1;
+        }
+        let nth = |n: usize| {
+            let mut before = 0;
+            let holds = depths.iter().find(|(_, sites)| {
+                before += **sites;
+                n < before
+            });
+            holds.map_or(0.0, |(depth, _)| f64::from(*depth))
+        };
+        let median = match bins {
+            0 => 0.0,
+            _ if bins.is_multiple_of(2) => (nth(bins / 2) + nth(bins / 2 - 1)) / 2.0,
+            _ => nth(bins / 2),
         };
         vec![
             Value::Long(u.mapped),
@@ -145,47 +196,61 @@ impl MetricBean for Summary<'_> {
     }
 }
 
-struct Detail<'a> {
-    unit: &'a Unit,
-    sequence: &'a str,
-    position: i32,
-    total: i64,
-    converted: i64,
-}
-
-impl MetricBean for Detail<'_> {
-    fn class_name(&self) -> &str {
-        "picard.analysis.RrbsCpgDetailMetrics"
+/// Writes the metrics file of `RrbsCpgDetailMetrics`, whose rows are a site each and too many to
+/// hold: each unit's by contig name as a string and then position.
+fn write_details(
+    path: &str,
+    headers: &MetricsFile,
+    distributors: &[(Level, Units)],
+    sequences: &[&str],
+) -> io::Result<()> {
+    let mut out = io::BufWriter::new(std::fs::File::create(path)?);
+    let empty = headers.write();
+    let (before, after) = empty.split_at(empty.len() - 2);
+    out.write_all(before.as_bytes())?;
+    let mut order: Vec<usize> = (0..sequences.len()).collect();
+    order.sort_by_key(|&contig| sequences[contig]);
+    let mut first = true;
+    for (_, unit) in distributors.iter().flat_map(|(_, units)| units) {
+        let of = [&unit.sample, &unit.library, &unit.read_group]
+            .map(|value| value.as_deref().unwrap_or(""))
+            .join("\t");
+        for &contig in &order {
+            let Some(sites) = unit.sites.get(contig) else {
+                continue;
+            };
+            for site in &sites.0 {
+                if std::mem::take(&mut first) {
+                    out.write_all(
+                        b"## METRICS CLASS\tpicard.analysis.RrbsCpgDetailMetrics\n\
+                        SEQUENCE_NAME\tPOSITION\tTOTAL_SITES\tCONVERTED_SITES\tPCT_CONVERTED\t\
+                        SAMPLE\tLIBRARY\tREAD_GROUP\n",
+                    )?;
+                }
+                let Site {
+                    position,
+                    total,
+                    converted,
+                } = *site;
+                write!(
+                    out,
+                    "{}\t{position}\t{total}\t{converted}\t",
+                    sequences[contig]
+                )?;
+                match converted {
+                    0 => out.write_all(b"0")?,
+                    _ if converted == total => out.write_all(b"1")?,
+                    _ => {
+                        let pct = f64::from(converted) / f64::from(total);
+                        out.write_all(format_double(pct).as_bytes())?;
+                    }
+                }
+                writeln!(out, "\t{of}")?;
+            }
+        }
     }
-    fn columns(&self) -> &[&'static str] {
-        &[
-            "SEQUENCE_NAME",
-            "POSITION",
-            "TOTAL_SITES",
-            "CONVERTED_SITES",
-            "PCT_CONVERTED",
-            "SAMPLE",
-            "LIBRARY",
-            "READ_GROUP",
-        ]
-    }
-    fn values(&self) -> Vec<Value> {
-        let pct = if self.converted == 0 {
-            0.0
-        } else {
-            self.converted as f64 / self.total as f64
-        };
-        vec![
-            Value::Str(self.sequence.to_string()),
-            Value::Long(i64::from(self.position)),
-            Value::Long(self.total),
-            Value::Long(self.converted),
-            Value::Double(pct),
-            opt(&self.unit.sample),
-            opt(&self.unit.library),
-            opt(&self.unit.read_group),
-        ]
-    }
+    out.write_all(after.as_bytes())?;
+    out.flush()
 }
 
 /// One level's units, keyed the way `Distributor` keys them (`None` for a read group without the
@@ -200,29 +265,40 @@ struct Thresholds {
 }
 
 /// `isAboveCytoQcThreshold`.
-fn above_threshold(qualities: &[u8], index: usize, t: &Thresholds) -> bool {
-    index + 1 < qualities.len()
-        && i64::from(qualities[index] as i8) >= t.c_quality
-        && i64::from(qualities[index + 1] as i8) >= t.next_quality
+fn above_threshold(quality: u8, next: u8, t: &Thresholds) -> bool {
+    i64::from(quality as i8) >= t.c_quality && i64::from(next as i8) >= t.next_quality
 }
 
-/// `isC`: a C in the reference, read as itself or as its bisulfite conversion.
-fn is_c(reference: u8, read: u8) -> bool {
-    bases_equal(reference, b'C') && bisulfite_bases_equal(false, read, reference)
-}
-
-fn reverse_complement(bases: &mut [u8]) {
-    bases.reverse();
-    for b in bases.iter_mut() {
-        *b = complement(*b);
-    }
+/// `SequenceUtil.countMismatches` of a bisulfite read.
+fn count_mismatches(
+    read: &[u8],
+    blocks: &[AlignmentBlock],
+    reference: Stretch,
+    negative: bool,
+) -> i64 {
+    let classes = BaseClasses::get();
+    let (from, to) = if negative { (b'G', b'A') } else { (b'C', b'T') };
+    let of = |block: &AlignmentBlock| {
+        let length = block.length as usize;
+        let read = &read[block.read_start as usize - 1..][..length];
+        let start = block.reference_start as usize - 1;
+        let under = reference.slice(start..start + length);
+        if all_match(read, under) {
+            return 0;
+        }
+        let differ = |(&read, &under): &(&u8, &u8)| {
+            !(classes.equal(read, under) || classes.equal(under, from) && classes.equal(read, to))
+        };
+        read.iter().zip(under).filter(differ).count() as i64
+    };
+    blocks.iter().map(of).sum()
 }
 
 /// `PerUnitRrbsMetricsCollector.acceptRecord`.
 fn accept(
     unit: &mut Unit,
     record: &htsjdk_bam::record::BamRecord,
-    sequence: &str,
+    contig: usize,
     reference: Stretch,
     t: &Thresholds,
 ) {
@@ -235,64 +311,57 @@ fn accept(
         return;
     }
     let bound = (length as f64 * t.max_mismatch_rate + 0.5).floor() as i64;
-    if i64::from(count_mismatches(
-        &record.read_bases,
-        &blocks,
-        reference.bases,
-        reference.start as i32,
-        negative,
-        true,
-    )) > bound
-    {
+    if count_mismatches(&record.read_bases, &blocks, reference, negative) > bound {
         unit.mismatched += 1;
         return;
     }
-    let read_qualities = &record.base_qualities;
+    let classes = BaseClasses::get();
+    let equal = |lhs, rhs| classes.equal(lhs, rhs);
+    // A base on the strand the read was sequenced from.
+    let sequenced = |base: u8| if negative { complement(base) } else { base };
+    let cytosine = sequenced(b'C');
     let mut record_cpgs = 0;
     for block in &blocks {
-        let block_length = block.length as usize;
+        let length = block.length as usize;
         let ref_start = (block.reference_start - 1) as usize;
         let read_start = (block.read_start - 1) as usize;
-        let mut ref_fragment = reference
-            .slice(ref_start..ref_start + block_length)
-            .to_vec();
-        let mut read_fragment = record.read_bases[read_start..read_start + block_length].to_vec();
-        let mut quality_fragment = read_qualities[read_start..read_start + block_length].to_vec();
-        if negative {
-            reverse_complement(&mut ref_fragment);
-            reverse_complement(&mut read_fragment);
-            quality_fragment.reverse();
-        }
-        let mut i = 0usize;
-        while i + 1 < block_length {
-            let current = if negative {
-                ref_start + (block_length - 1) - i - 1
-            } else {
-                ref_start + i
-            } as i32;
-            if bases_equal(ref_fragment[i], b'C') && bases_equal(ref_fragment[i + 1], b'G') {
-                let valid = is_c(ref_fragment[i], read_fragment[i])
-                    && bases_equal(ref_fragment[i + 1], read_fragment[i + 1])
-                    && above_threshold(&quality_fragment, i, t);
-                if valid {
+        let bases = reference.slice(ref_start..ref_start + length);
+        let read = &record.read_bases[read_start..read_start + length];
+        let qualities = &record.base_qualities[read_start..read_start + length];
+        // Every site begins at a C, one with a base after it: before it, on the other strand.
+        let places = usize::from(negative)..length - usize::from(!negative);
+        for at in places {
+            if bases[at] & !0x20 != cytosine {
+                continue;
+            }
+            let next = if negative { at - 1 } else { at + 1 };
+            let converted = equal(sequenced(read[at]), b'T');
+            if !(converted || equal(sequenced(read[at]), b'C')) {
+                continue;
+            }
+            let (under, base) = (sequenced(bases[next]), sequenced(read[next]));
+            if equal(under, b'G') {
+                if equal(under, base) && above_threshold(qualities[at], qualities[next], t) {
                     record_cpgs += 1;
-                    let key = (sequence.to_string(), current);
-                    *unit.cpg_total.entry(key.clone()).or_insert(0) += 1;
-                    if is_bisulfite_converted(read_fragment[i], ref_fragment[i], false) {
-                        *unit.cpg_converted.entry(key).or_insert(0) += 1;
+                    if unit.sites.len() <= contig {
+                        unit.sites.resize(contig + 1, Sites::default());
                     }
+                    let position = ref_start + at.min(next);
+                    unit.sites[contig].add(position as i32, converted);
                 }
-                i += 1;
-            } else if is_c(ref_fragment[i], read_fragment[i])
-                && above_threshold(read_qualities, i, t)
-                && bisulfite_bases_equal(false, read_fragment[i + 1], ref_fragment[i + 1])
+                continue;
+            }
+            // The whole read's qualities, by the place in the block.
+            let index = if negative { length - 1 - at } else { at };
+            if above_threshold(
+                record.base_qualities[index],
+                record.base_qualities[index + 1],
+                t,
+            ) && (equal(base, under) || equal(under, b'C') && equal(base, b'T'))
             {
                 unit.cyto_total += 1;
-                if is_bisulfite_converted(read_fragment[i], ref_fragment[i], false) {
-                    unit.cyto_converted += 1;
-                }
+                unit.cyto_converted += i64::from(converted);
             }
-            i += 1;
         }
     }
     if record_cpgs == 0 {
@@ -445,9 +514,10 @@ fn main() {
         if record.flags & UNMAPPED != 0 {
             continue;
         }
+        let contig = record.reference_index.max(0) as usize;
         let sequence = header
             .sequences
-            .get(record.reference_index.max(0) as usize)
+            .get(contig)
             .map(|s| s.name.as_str())
             .unwrap_or("*");
         if !sequence_names.is_empty() && !sequence_names.contains_key(sequence) {
@@ -457,12 +527,11 @@ fn main() {
         let bases = bases_of
             .under(record, 0)
             .expect("a contig of the reference");
-        let group = read_group(&header, record);
         for (level, units) in distributors.iter_mut() {
             let index = if *level == Level::AllReads {
                 0
             } else {
-                let key = group
+                let key = read_group(&header, record)
                     .and_then(|g| key_of(*level, g))
                     .unwrap_or_else(|| UNKNOWN.to_string());
                 match units.iter().position(|(k, _)| k.as_deref() == Some(&key)) {
@@ -478,7 +547,7 @@ fn main() {
                     }
                 }
             };
-            accept(&mut units[index].1, record, sequence, bases, &t);
+            accept(&mut units[index].1, record, contig, bases, &t);
         }
     }
 
@@ -489,28 +558,15 @@ fn main() {
             file.add_header(&header);
         }
     }
-    for (_, units) in &distributors {
-        for (_, unit) in units {
-            summary_file.add_metric(&Summary(unit));
-            for ((sequence, position), &total) in &unit.cpg_total {
-                details_file.add_metric(&Detail {
-                    unit,
-                    sequence,
-                    position: *position,
-                    total,
-                    converted: unit
-                        .cpg_converted
-                        .get(&(sequence.clone(), *position))
-                        .copied()
-                        .unwrap_or(0),
-                });
-            }
-        }
+    for (_, unit) in distributors.iter_mut().flat_map(|(_, units)| units) {
+        unit.sites.iter_mut().for_each(Sites::finish);
+        summary_file.add_metric(&Summary(unit));
     }
-    for (path, file) in [(&summary_out, &summary_file), (&details_out, &details_file)] {
-        if let Err(e) = std::fs::write(path, file.write()) {
-            fail(&format!("{e}"));
-        }
+    let sequences: Vec<&str> = header.sequences.iter().map(|s| s.name.as_str()).collect();
+    if let Err(e) = std::fs::write(&summary_out, summary_file.write())
+        .and_then(|()| write_details(&details_out, &details_file, &distributors, &sequences))
+    {
+        fail(&format!("{e}"));
     }
     if plots {
         use picard_analysis::r_charts as r;
