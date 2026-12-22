@@ -26,6 +26,7 @@ use rayon::prelude::*;
 use std::cell::Cell;
 use std::sync::Arc;
 
+use crate::bam_stream::AsRead;
 use crate::java_hash_map::string_hash_code;
 
 /// `MathUtil.MAX_PROB_BELOW_ONE`.
@@ -1413,6 +1414,28 @@ struct Observed {
     quality: u8,
 }
 
+/// The bases that the reads one thread has show at the SNPs.
+#[derive(Default)]
+struct Shown {
+    /// Each with the place of its SNP among those of the map.
+    bases: Vec<(usize, Observed)>,
+    // shortcut: u32 read numbers, so at most 4G reads that show a base; widen if one ever has more.
+    reads: Vec<Shows>,
+    /// The names of the reads with no group of the header's, which a refusal prints.
+    ungrouped: Vec<(u32, Box<str>)>,
+}
+
+/// A read that shows any.
+struct Shows {
+    /// Its place among the records read.
+    number: u64,
+    name: NameHash,
+    /// The place of its read group in the header, `NO_GROUP` where that has not got it.
+    group: u32,
+}
+
+const NO_GROUP: u32 = u32::MAX;
+
 /// `FingerprintChecker.loadFingerprints` on a VCF: one fingerprint per sample, keyed by sample,
 /// in the `HashMap` order of the names, with every header sample present even when it has no
 /// genotypes (`computeIfAbsent`).
@@ -1918,40 +1941,32 @@ pub fn fingerprint_sam_input(
         .map(|s| on_contig.get(s.name.as_str()).unwrap_or(&none).as_slice())
         .collect();
 
-    // `SamLocusIterator` over the loci with `FingerprintChecker`'s settings, one read at a time:
-    // one list per locus, holding each passing base in the order the reads came. Secondary and
-    // supplementary reads are dropped, and duplicates too unless `allow_duplicates` (which swaps
-    // the filters for `SecondaryAlignmentFilter` alone, so a supplementary read is then KEPT); so
-    // are unmapped reads and reads below the mapping-quality cutoff, and bases below the
-    // base-quality cutoff. Only the reads that show a base are kept: their name and read group.
-    let mut piles: Vec<Vec<Observed>> = (0..loci.len()).map(|_| Vec::new()).collect();
-    // shortcut: u32 read numbers, so at most 4G reads that show a base; widen if one ever has more.
-    let mut names: Vec<NameHash> = Vec::new();
-    // The place of each one's read group in the header, `NO_GROUP` where that has not got it.
-    const NO_GROUP: u32 = u32::MAX;
-    let mut group_of: Vec<u32> = Vec::new();
-    // The names of the reads with no group of the header's, which a refusal prints.
-    let mut ungrouped: foldhash::HashMap<u32, Box<str>> = foldhash::HashMap::default();
-    // Whether a record, whose tags are not looked at, shows a base, as the read of that number.
-    let mut shows = |r: &htsjdk_bam::record::BamRecord, read: u32| {
+    // `SamLocusIterator` over the loci with `FingerprintChecker`'s settings: one list per locus,
+    // holding each passing base in the order the reads came. Secondary and supplementary reads are
+    // dropped, and duplicates too unless `allow_duplicates` (which swaps the filters for
+    // `SecondaryAlignmentFilter` alone, so a supplementary read is then KEPT); so are unmapped reads
+    // and reads below the mapping-quality cutoff, and bases below the base-quality cutoff. Only the
+    // reads that show a base are kept: their name and read group.
+    let look = |own: &mut Shown, read: &mut AsRead| {
+        let r = &*read.record;
         let filtered = if options.allow_duplicates {
             r.flags & 0x100 != 0
         } else {
             r.flags & (0x100 | 0x800 | 0x400) != 0
         };
         if filtered || r.flags & 0x4 != 0 || r.mapping_quality < options.min_mapping_quality {
-            return false;
+            return;
         }
         let Some(&on) = usize::try_from(r.reference_index)
             .ok()
             .and_then(|i| by_reference.get(i))
         else {
-            return false;
+            return;
         };
         if on.is_empty() {
-            return false;
+            return;
         }
-        let mut shown = false;
+        let (at_first, place) = (own.bases.len(), own.reads.len() as u32);
         let mut position = r.alignment_start;
         let mut offset = 0usize;
         for e in &r.cigar.elements {
@@ -1968,12 +1983,12 @@ pub fn fingerprint_sam_input(
                         if r.base_qualities.is_empty()
                             || q.is_some_and(|q| q >= options.min_base_quality)
                         {
-                            piles[at].push(Observed {
-                                read,
+                            let base = Observed {
+                                read: place,
                                 base: r.read_bases.get(offset + step).copied(),
                                 quality: q.unwrap_or(0),
-                            });
-                            shown = true;
+                            };
+                            own.bases.push((at, base));
                         }
                     }
                     offset += length;
@@ -1984,21 +1999,20 @@ pub fn fingerprint_sam_input(
                 _ => {}
             }
         }
-        shown
-    };
-    let mut note = |r: &htsjdk_bam::record::BamRecord| {
-        // The header's read group, by its place, which is its place among `groups` too.
-        let read_group = r.tags.with_str(htsjdk_bam::tag::Tag::new(b"RG"), |id| {
-            header.read_groups.iter().position(|g| Some(&*g.id) == id)
-        });
-        if read_group.is_none() {
-            ungrouped.insert(names.len() as u32, r.read_name.as_str().into());
+        if own.bases.len() == at_first {
+            return;
         }
-        names.push(hash_name(&r.read_name));
-        group_of.push(read_group.map_or(NO_GROUP, |at| at as u32));
-        names.len() as u32
+        // The header's read group, by its place, which is its place among `groups` too.
+        let group = read.group_place(&header.read_groups);
+        if group.is_none() {
+            own.ungrouped.push((place, r.read_name.as_str().into()));
+        }
+        own.reads.push(Shows {
+            number: read.number,
+            name: hash_name(&r.read_name),
+            group: group.map_or(NO_GROUP, |at| at as u32),
+        });
     };
-    let mut read = 0;
     // `SamLocusIterator` reads an indexed file by its regions; the filters above stand either way.
     // It costs more a record than the whole file does, so only for a part of it.
     let index = |c: &str| dictionary.iter().position(|d| d.name == c);
@@ -2012,24 +2026,68 @@ pub fn fingerprint_sam_input(
             let whole = std::fs::metadata(path).map_or(0, |file| file.len());
             query.compressed_bytes() < whole / 2
         });
-    match query {
-        Some(query) => query.for_each(|record| {
-            if shows(&record, read) {
-                read = note(&record);
+    let all = match query {
+        Some(query) => {
+            let mut own = Shown::default();
+            for (number, mut record) in (0..).zip(query) {
+                let mut read = AsRead {
+                    record: &mut record,
+                    bytes: None,
+                    group: None,
+                    number,
+                };
+                look(&mut own, &mut read);
             }
-        }),
+            vec![own]
+        }
         None => {
-            // Few reads show a base, and only of those is the read group asked for.
-            let mut records = records.keeping_tags(&[]).lend_encoded(true);
-            while let Some(mut lent) = records.next_encoded() {
-                if shows(lent.record, read) {
-                    read = note(&lent.take_whole());
+            let accept = |own: &mut Shown, read: &mut AsRead| {
+                look(own, read);
+                true
+            };
+            let shared = records
+                .keeping_tags(&[])
+                .fold(false, Shown::default, accept);
+            shared.unwrap_or_else(|records| {
+                let (mut own, mut records) = (Shown::default(), records.lend());
+                while let Some(mut read) = records.next_encoded() {
+                    look(&mut own, &mut read);
                 }
-            }
+                vec![own]
+            })
+        }
+    };
+    // The reads in the order of the file, by their places in what a thread has.
+    let mut order: Vec<(u64, usize, usize)> = (all.iter().enumerate())
+        .flat_map(|(thread, own)| {
+            let reads = own.reads.iter().enumerate();
+            reads.map(move |(at, read)| (read.number, thread, at))
+        })
+        .collect();
+    order.sort_unstable();
+    let mut place_of: Vec<Vec<u32>> = all.iter().map(|own| vec![0; own.reads.len()]).collect();
+    for (&(_, thread, at), place) in order.iter().zip(0..) {
+        place_of[thread][at] = place;
+    }
+    let read = |&(_, thread, at): &(u64, usize, usize)| &all[thread].reads[at];
+    let names: Vec<NameHash> = order.iter().map(|at| read(at).name).collect();
+    let group_of: Vec<u32> = order.iter().map(|at| read(at).group).collect();
+    drop(order);
+    let mut ungrouped: foldhash::HashMap<u32, Box<str>> = foldhash::HashMap::default();
+    let mut piles: Vec<Vec<Observed>> = (0..loci.len()).map(|_| Vec::new()).collect();
+    for (own, place_of) in all.into_iter().zip(place_of) {
+        let named = own.ungrouped.into_iter();
+        ungrouped.extend(named.map(|(at, name)| (place_of[at as usize], name)));
+        for (at, base) in own.bases {
+            let read = place_of[base.read as usize];
+            piles[at].push(Observed { read, ..base });
         }
     }
+    for pile in &mut piles {
+        pile.sort_by_key(|base| base.read);
+    }
     // A number for each name, in the place of its hash: that of one of the reads that have it.
-    let mut by_name: Vec<u32> = (0..read).collect();
+    let mut by_name: Vec<u32> = (0..names.len() as u32).collect();
     by_name.sort_unstable_by_key(|&read| names[read as usize]);
     let mut name_of = vec![0; by_name.len()];
     for same in by_name.chunk_by(|&a, &b| names[a as usize] == names[b as usize]) {
