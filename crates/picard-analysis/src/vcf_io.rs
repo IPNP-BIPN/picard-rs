@@ -1826,6 +1826,9 @@ impl RawTypes {
     /// `parsed` or not. `None` when a line cannot be known without the encoder: the samples are
     /// not the same ones.
     ///
+    /// The block of an `input` whose samples are in order is copied, parsed or not, in the order it
+    /// has: `output` may well name its columns otherwise.
+    ///
     /// An `output` without samples is for a tool that drops the genotypes.
     pub fn new(input: &VcfHeader, output: &VcfHeader, parsed: bool) -> Option<Self> {
         let same_samples = || {
@@ -1843,7 +1846,7 @@ impl RawTypes {
             Some(Vec::new())
         } else if input.samples.is_empty() {
             return None;
-        } else if parsed {
+        } else if parsed && !is_sorted(&input.samples) {
             let samples = same_samples()?;
             (!samples.is_sorted()).then(|| {
                 std::iter::once(0)
@@ -3432,6 +3435,13 @@ mod tests {
         }
         for samples in [&["a"][..], &["a", "c"], &["a", "a"]] {
             assert!(RawTypes::new(&file.header, &named(samples), true).is_none());
+        }
+        // The block of a file that has them in order is written as it stands under any header.
+        let file = read_vcf(&header.replace("FORMAT\tb\ta", "FORMAT\ta\tb")).unwrap();
+        for samples in [&["a", "b"][..], &["b", "a"], &["c", "d"]] {
+            let types = RawTypes::new(&file.header, &named(samples), true).unwrap();
+            let record = raw_record(&line, &file.header, &types).unwrap();
+            assert_eq!(record.raw.as_ref(), Some(&line));
         }
     }
 
