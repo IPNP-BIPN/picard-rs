@@ -431,13 +431,24 @@ pub const COLUMNS: [&str; 29] = [
 
 /// One row of the written manifest: the input's own columns, then the seven computed ones.
 pub fn render_row(input_columns: &[String], extension: &Extension) -> String {
-    let mut columns = input_columns.to_vec();
-    columns.push(extension.b37_chr.clone());
-    columns.push(extension.b37_pos.to_string());
-    columns.push(extension.ref_allele.clone());
-    columns.push(extension.allele_a.clone());
-    columns.push(extension.allele_b.clone());
-    columns.push(extension.rs_id.clone());
-    columns.push(extension.flag.name().to_string());
-    columns.join(",")
+    let mut row = input_columns.join(",");
+    push_extension(&mut row, extension);
+    row
+}
+
+/// The seven computed columns, after the input's own.
+pub fn push_extension(row: &mut String, extension: &Extension) {
+    let position = extension.b37_pos.to_string();
+    for column in [
+        extension.b37_chr.as_str(),
+        &position,
+        &extension.ref_allele,
+        &extension.allele_a,
+        &extension.allele_b,
+        &extension.rs_id,
+        extension.flag.name(),
+    ] {
+        row.push(',');
+        row.push_str(column);
+    }
 }
