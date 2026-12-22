@@ -161,6 +161,7 @@ pub mod revert_original_quals_add_mate_cigar;
 pub mod revert_sam;
 pub mod rnaseq_metrics;
 pub mod sam_format_converter;
+pub mod sam_text;
 pub mod sam_to_fastq;
 pub mod sam_to_fastq_full;
 pub mod sam_to_fastq_with_tags;

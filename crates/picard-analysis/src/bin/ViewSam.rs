@@ -23,10 +23,10 @@
 
 use std::io::{Read, Write};
 
-use htsjdk_bam::record::BamRecord;
 use htsjdk_bam::sam_file::read_sam_with;
 use htsjdk_bam::text_parse::ValidationStringency;
 use picard_analysis::args::{arg, flag};
+use picard_analysis::sam_text::push_line;
 use picard_analysis::view_sam::{keep, AlignmentStatus, Options, PfStatus};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -77,16 +77,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         read.clone()
     };
-    let line = |record: &BamRecord| -> Result<Option<String>, String> {
-        if !keep(record, &options) {
-            return Ok(None);
-        }
-        let mut text = picard_analysis::bam_stream::sam_line(&header, record)
-            .ok_or("records failed to re-encode as SAM")?;
-        text.push('\n');
-        Ok(Some(text))
-    };
-
     // The whole text was built before any of it was printed, so a run that fails prints nothing:
     // a failure before the buffer first fills leaves it unprinted, as the whole text was.
     let mut stdout = std::io::BufWriter::with_capacity(1 << 20, std::io::stdout().lock());
@@ -96,15 +86,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     // HEADER_ONLY stops after the header, once every record has been read as before.
     // On this thread: a line takes less than waking a worker for it costs.
-    let mut records = records.lend();
-    while let Some(record) = records.next_record() {
-        match line(record) {
-            Ok(Some(text)) if !options.header_only => stdout.write_all(text.as_bytes())?,
-            Ok(_) => {}
-            Err(e) => {
-                std::mem::forget(stdout);
-                return Err(e.into());
-            }
+    let mut line = Vec::new();
+    let mut records = records.keeping_tags(&[]).lend_encoded(true);
+    while let Some(mut read) = records.next_encoded() {
+        if !keep(read.record, &options) {
+            continue;
+        }
+        line.clear();
+        if !push_line(&mut line, &header, &mut read) {
+            std::mem::forget(stdout);
+            return Err("records failed to re-encode as SAM".into());
+        }
+        if !options.header_only {
+            stdout.write_all(&line)?;
         }
     }
     stdout.flush()?;

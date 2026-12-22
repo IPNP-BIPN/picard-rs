@@ -19,6 +19,10 @@ use htsjdk_bam::writer::WriteError;
 use crate::sort_sam::encoded::{too_long_for_a_bin, Encoded, EncodedBamWriter};
 
 use crate::java_writer;
+use crate::sam_text::push_line;
+
+/// What a run that writes a record SAM text cannot carry ends with.
+const NOT_SAM: &str = "records failed to re-encode as SAM";
 
 /// The outputs being written, each with whether a refusal leaves it empty rather than absent, for
 /// [`crate::metrics_cli::thrown`] to clean up after a reader that throws mid-stream.
@@ -151,6 +155,8 @@ pub struct Output {
     editor: Editor,
     /// The bytes of the record [`Self::write_edited`] writes, reused.
     edited: Vec<u8>,
+    /// The line of the record it writes as text, reused.
+    line: Vec<u8>,
     /// Whether the header says coordinate, the only order htsjdk's writer indexes a BAM in.
     coordinate: bool,
 }
@@ -233,7 +239,7 @@ impl Output {
         let sink = if crate::cram_output::is_cram(path) {
             Sink::Cram(crate::cram_output::CramFile::create(path, header)?)
         } else if sam {
-            let mut out = BufWriter::new(File::create(path)?);
+            let mut out = BufWriter::with_capacity(1 << 20, File::create(path)?);
             let text = header.encode_replacing_version();
             out.write_all(text.as_bytes())?;
             Sink::Sam(out, header.clone(), text.len())
@@ -251,17 +257,22 @@ impl Output {
         let mut lengths = header.sequences.iter().map(|s| s.length);
         Ok(Output {
             path: path.to_string(),
-            takes_encoded: matches!(sink, Sink::Bam(_)) && !lengths.any(too_long_for_a_bin),
+            takes_encoded: match sink {
+                Sink::Bam(_) => !lengths.any(too_long_for_a_bin),
+                Sink::Sam(..) => true,
+                Sink::Cram(_) => false,
+            },
             sink: Some(sink),
             checker: Checker::for_header(header),
             editor: Editor::default(),
             edited: Vec::new(),
+            line: Vec::new(),
             coordinate,
         })
     }
 
-    /// Whether records can be given with the bytes they were read from: a BAM, whose indexing bins
-    /// are all computed.
+    /// Whether records can be given with the bytes they were read from: SAM text, or a BAM whose
+    /// indexing bins are all computed.
     pub fn takes_encoded(&self) -> bool {
         self.takes_encoded
     }
@@ -288,16 +299,32 @@ impl Output {
             let written = self.editor.write(bytes, read.record, edits, &mut edited);
             if written {
                 self.check_order(read.record)?;
-                let Some(Sink::Bam(writer)) = &mut self.sink else {
-                    unreachable!("it takes encoded records");
+                let failed = match self.sink.as_mut().expect("open until finished") {
+                    Sink::Bam(writer) => writer
+                        .write_edited(&edited, read.record)
+                        .err()
+                        .map(|e| format!("{:?}", WriteError::Io(e))),
+                    Sink::Sam(out, header, _) => {
+                        let mut read = AsRead {
+                            record: &mut *read.record,
+                            bytes: Some(&edited),
+                        };
+                        self.line.clear();
+                        if push_line(&mut self.line, header, &mut read) {
+                            out.write_all(&self.line)?;
+                            None
+                        } else {
+                            Some(NOT_SAM.to_string())
+                        }
+                    }
+                    Sink::Cram(_) => unreachable!("it takes no encoded record"),
                 };
-                let encoded = writer.write_edited(&edited, read.record);
                 self.edited = edited;
-                if let Err(e) = encoded {
-                    self.abandon();
-                    return Err(format!("{:?}", WriteError::Io(e)).into());
-                }
-                return Ok(());
+                let Some(failed) = failed else {
+                    return Ok(());
+                };
+                self.abandon();
+                return Err(failed.into());
             }
             self.edited = edited;
         }
@@ -349,7 +376,7 @@ impl Output {
                     out.write_all(b"\n")?;
                     return Ok(());
                 }
-                None => "records failed to re-encode as SAM".to_string(),
+                None => NOT_SAM.to_string(),
             },
             Sink::Bam(writer) => match writer.write_record(record) {
                 Ok(()) => return Ok(()),

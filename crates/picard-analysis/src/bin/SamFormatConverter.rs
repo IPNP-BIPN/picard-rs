@@ -21,19 +21,9 @@
 //! magic, and `makeSAMOrBAMWriter` writes SAM only for a `.sam` name and BAM for anything else,
 //! including the `output.txt` the arrays pass.
 
-use std::io::Write;
-
-use htsjdk_bam::build_index::build_bam_index;
 use htsjdk_bam::text_parse::ValidationStringency;
 use picard_analysis::args::arg;
-
-/// `BAMFileWriter.createBamIndex`: the `.bam` suffix is dropped, anything else is kept.
-fn index_path(output: &str) -> String {
-    match output.strip_suffix(".bam") {
-        Some(stem) => format!("{stem}.bai"),
-        None => format!("{output}.bai"),
-    }
-}
+use picard_analysis::stream_output::Output;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     picard_analysis::argument_check::check("SamFormatConverter");
@@ -70,49 +60,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::process::exit(1);
     }
 
-    if output.ends_with(".sam") {
-        let mut out = std::io::BufWriter::new(std::fs::File::create(&output)?);
-        out.write_all(header.encode_replacing_version().as_bytes())?;
-        for record in records {
-            // `write_sam` refused the file for one record it could not encode, which left the
-            // empty file opened above: written line by line, the same file is emptied again.
-            let Some(line) = picard_analysis::bam_stream::sam_line(&header, &record) else {
-                drop(out);
-                std::fs::File::create(&output)?;
-                return Err("records failed to re-encode as SAM".into());
-            };
-            out.write_all(line.as_bytes())?;
-            out.write_all(b"\n")?;
-        }
-        out.flush()?;
-        return Ok(());
+    // A failure leaves the empty file opened above.
+    let mut out = Output::create(&output, &header, true)?;
+    let mut records = records.keeping_tags(&[]).lend_encoded(out.takes_encoded());
+    while let Some(mut read) = records.next_encoded() {
+        out.write_as_read(&mut read)?;
     }
-
-    if picard_analysis::cram_output::is_cram(&output) {
-        let mut writer = picard_analysis::output::bam_writer(Vec::new(), &header)?;
-        for record in records {
-            writer.write(&record).map_err(|e| format!("{e:?}"))?;
-        }
-        let bam = writer.finish()?;
-        picard_analysis::cram_output::write_from_bam(&output, &bam, create_index)?;
-        return Ok(());
-    }
-    let file = std::io::BufWriter::new(std::fs::File::create(&output)?);
-    let mut writer = picard_analysis::output::bam_writer(file, &header)?;
-    for record in records {
-        if let Err(e) = writer.write(&record) {
-            // The BAM was built whole before it was written, so a record the encoder refused left
-            // the empty file opened above.
-            drop(writer);
-            std::fs::File::create(&output)?;
-            return Err(format!("{e:?}").into());
-        }
-    }
-    writer.finish()?.flush()?;
-    if create_index {
-        let bam = std::fs::read(&output)?;
-        let index = build_bam_index(&bam).map_err(|e| format!("{e:?}"))?;
-        std::fs::write(index_path(&output), index)?;
-    }
-    Ok(())
+    out.finish(create_index, create_index)
 }
