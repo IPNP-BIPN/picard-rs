@@ -1188,10 +1188,7 @@ impl LevelCollectors {
                 );
             }
         }
-        let collectors = units
-            .iter()
-            .map(|_| GroupCollector::new(options.clone()))
-            .collect();
+        let collectors = vec![GroupCollector::new(options.clone()); units.len()];
         LevelCollectors {
             units,
             collectors,

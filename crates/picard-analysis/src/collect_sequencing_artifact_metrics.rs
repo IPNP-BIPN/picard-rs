@@ -670,19 +670,16 @@ impl ContextAccumulator {
     }
 }
 
-/// `ArtifactCounter`: one library's accumulators, and the four lists its `finish` builds.
+/// `ArtifactCounter`: one library's counts, of which `finish` makes its accumulators and the four
+/// lists.
 #[derive(Clone)]
 pub struct ArtifactCounter {
     sample_alias: String,
     library: String,
     context_size: usize,
-    full: ContextAccumulator,
-    half: ContextAccumulator,
-    zero: ContextAccumulator,
-    leading: HashSet<String>,
-    trailing: HashSet<String>,
-    /// `full`'s counters by context and called base read as one base-4 number (A, C, G, T): the
-    /// order its sorted keys come in, so they are folded into it at `finish` without a lookup per
+    tandem: bool,
+    /// The full contexts' counters by context and called base read as one base-4 number (A, C, G,
+    /// T): the order the sorted keys come in, so they are folded in at `finish` without a lookup per
     /// base. Read one's come first, then read two's, forward before reverse. The last of each
     /// counts what is not counted.
     dense: [Vec<i64>; 4],
@@ -701,39 +698,15 @@ pub struct CounterMetrics {
 
 impl ArtifactCounter {
     pub fn new(sample_alias: &str, library: &str, context_size: usize, tandem: bool) -> Self {
-        let length = 2 * context_size + 1;
-        let mut full: Vec<String> = vec![String::new()];
-        for _ in 0..length {
-            full = full
-                .iter()
-                .flat_map(|prefix| BASES.iter().map(move |&b| format!("{prefix}{}", b as char)))
-                .collect();
-        }
-        let padding = "N".repeat(context_size);
-        let mut leading = HashSet::new();
-        let mut trailing = HashSet::new();
-        let mut zero = HashSet::new();
-        for context in &full {
-            let central = &context[context_size..context_size + 1];
-            leading.insert(format!("{}{central}{padding}", &context[..context_size]));
-            trailing.insert(format!(
-                "{padding}{central}{}",
-                &context[context_size + 1..]
-            ));
-            zero.insert(format!("{padding}{central}{padding}"));
-        }
-        let half: HashSet<String> = leading.union(&trailing).cloned().collect();
+        // Each base of a context is one of four, and so is the one called.
+        let bases = 2 * context_size + 1 + 1;
         ArtifactCounter {
             sample_alias: sample_alias.to_string(),
             library: library.to_string(),
             context_size,
-            full: ContextAccumulator::new(&full, tandem),
-            half: ContextAccumulator::new(&half, tandem),
-            zero: ContextAccumulator::new(&zero, tandem),
-            dense: std::array::from_fn(|_| vec![0; full.len() * 4 + 1]),
+            tandem,
+            dense: std::array::from_fn(|_| vec![0; (1 << (2 * bases)) + 1]),
             places: Vec::new(),
-            leading,
-            trailing,
         }
     }
 
@@ -806,27 +779,54 @@ impl ArtifactCounter {
         (pre.expect("worst").clone(), bait.expect("worst").clone())
     }
 
-    /// Adds the dense counters to those of the contexts they spell.
-    fn fold(&mut self) {
-        let accumulators = self.full.map.values_mut().flatten();
-        for (at, into) in accumulators.enumerate() {
-            let [r1_pos, r1_neg, r2_pos, r2_neg] = self.dense.each_ref().map(|counts| counts[at]);
-            into.r1_pos += r1_pos;
-            into.r1_neg += r1_neg;
-            into.r2_pos += r2_pos;
-            into.r2_neg += r2_neg;
+    /// The full contexts, with the dense counters each of them spells.
+    fn full(&self) -> ContextAccumulator {
+        let mut contexts: Vec<String> = vec![String::new()];
+        for _ in 0..2 * self.context_size + 1 {
+            contexts = contexts
+                .iter()
+                .flat_map(|prefix| BASES.iter().map(move |&b| format!("{prefix}{}", b as char)))
+                .collect();
         }
+        let mut full = ContextAccumulator::new(&contexts, self.tandem);
+        for (at, into) in full.map.values_mut().flatten().enumerate() {
+            let [r1_pos, r1_neg, r2_pos, r2_neg] = self.dense.each_ref().map(|counts| counts[at]);
+            *into = Alignment {
+                r1_pos,
+                r1_neg,
+                r2_pos,
+                r2_neg,
+            };
+        }
+        full
     }
 
     /// `finish`: the detail metrics of every alternate transition, and a summary row for each.
-    pub fn finish(mut self) -> CounterMetrics {
-        self.fold();
-        let details = self.full.calculate(&self.sample_alias, &self.library);
+    pub fn finish(self) -> CounterMetrics {
+        let (full, context_size) = (self.full(), self.context_size);
+        let padding = "N".repeat(context_size);
+        let mut leading_contexts = HashSet::new();
+        let mut trailing_contexts = HashSet::new();
+        let mut zero = HashSet::new();
+        for context in full.map.keys() {
+            let central = &context[context_size..context_size + 1];
+            leading_contexts.insert(format!("{}{central}{padding}", &context[..context_size]));
+            trailing_contexts.insert(format!(
+                "{padding}{central}{}",
+                &context[context_size + 1..]
+            ));
+            zero.insert(format!("{padding}{central}{padding}"));
+        }
+        let half = leading_contexts.union(&trailing_contexts);
+        let mut half = ContextAccumulator::new(half, self.tandem);
+        let mut zero = ContextAccumulator::new(&zero, self.tandem);
+
+        let details = full.calculate(&self.sample_alias, &self.library);
         // getSummaryMetrics recomputes the full metrics; they are the same rows.
-        self.half.fill_half(&self.full, self.context_size);
-        let half = self.half.calculate(&self.sample_alias, &self.library);
-        self.zero.fill_zero(&self.full, self.context_size);
-        let zero = self.zero.calculate(&self.sample_alias, &self.library);
+        half.fill_half(&full, context_size);
+        let half = half.calculate(&self.sample_alias, &self.library);
+        zero.fill_zero(&full, context_size);
+        let zero = zero.calculate(&self.sample_alias, &self.library);
 
         let mut out = CounterMetrics::default();
         for transition in ALT_TRANSITIONS {
@@ -841,10 +841,10 @@ impl ArtifactCounter {
             let mut leading = Vec::new();
             let mut trailing = Vec::new();
             for pair in &half[&transition] {
-                if self.leading.contains(&pair.0.context) {
+                if leading_contexts.contains(&pair.0.context) {
                     leading.push(pair);
                 }
-                if self.trailing.contains(&pair.0.context) {
+                if trailing_contexts.contains(&pair.0.context) {
                     trailing.push(pair);
                 }
             }
@@ -922,7 +922,7 @@ mod tests {
     fn dense_counts_fold_into_the_keys_they_spell() {
         for context_size in [0, 1, 2] {
             let mut counter = ArtifactCounter::new("s", "l", context_size, false);
-            let keys: Vec<String> = counter.full.map.keys().cloned().collect();
+            let keys: Vec<String> = counter.full().map.keys().cloned().collect();
             let mut contexts = Contexts::default();
             let mut over = |range: Range<usize>, bases: &[u8]| {
                 let found = contexts.over(0, range, context_size, bases.into());
@@ -956,7 +956,7 @@ mod tests {
                 let expected = &each[start - context_size..end - context_size];
                 assert_eq!(over(start..end, bases), expected);
             }
-            counter.fold();
+            let full = counter.full();
             for (n, key) in keys.iter().enumerate() {
                 let mut expected = [Alignment::default(); 4];
                 if n % 7 == 0 {
@@ -964,7 +964,7 @@ mod tests {
                         expected[n % 4].count(n % 2 == 0, true, n % 3 == 0);
                     }
                 }
-                assert_eq!(counter.full.map[key], expected, "{key}");
+                assert_eq!(full.map[key], expected, "{key}");
             }
         }
     }

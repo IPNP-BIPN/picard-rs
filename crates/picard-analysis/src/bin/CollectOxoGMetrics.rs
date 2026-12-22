@@ -142,24 +142,33 @@ struct Chunk {
     places: [u32; CHUNK],
     /// The loci a read aligns a base to.
     covered: u64,
-    /// By library.
-    counts: Vec<Counted>,
+    /// The libraries that have reads here: a file may have hundreds, and few of them at a place.
+    counts: Vec<(usize, Counted)>,
     faults: Vec<(usize, Fault)>,
 }
 
 impl Chunk {
+    /// What is counted of `library`.
+    fn of(&mut self, library: usize) -> &mut Counted {
+        let at = self.counts.iter().position(|(of, _)| *of == library);
+        let at = at.unwrap_or_else(|| {
+            self.counts.push((library, Counted::NONE));
+            self.counts.len() - 1
+        });
+        &mut self.counts[at].1
+    }
+
     /// Counts the reads that `other`, of the same loci, has too.
     fn merge(&mut self, other: Chunk) {
         self.covered |= other.covered;
-        for (own, other) in self.counts.iter_mut().zip(other.counts) {
-            own.merge(other);
+        for (library, other) in other.counts {
+            self.of(library).merge(other);
         }
         self.faults.extend(other.faults);
     }
 }
 
 /// By locus, the reads of each of [`COUNTED`] that are controls and those that may be oxidated.
-#[derive(Clone)]
 struct Counted {
     /// A byte each, so that the compiler counts sixteen loci at a time.
     few: [[u8; CHUNK]; 8],
@@ -170,6 +179,12 @@ struct Counted {
 }
 
 impl Counted {
+    const NONE: Counted = Counted {
+        few: [[0; CHUNK]; 8],
+        reads: 0,
+        more: None,
+    };
+
     /// Counts a read's `letters`, 0 where it has none to count.
     fn add(&mut self, letters: &[u8; CHUNK], oxidated: [usize; 2]) {
         if self.reads == u8::MAX {
@@ -505,7 +520,6 @@ fn main() {
         (sites, over_g, places)
     };
     // One site, counted into `calculators`.
-    let libraries = calculators.first().map_or(0, |(_, list)| list.len());
     let count = |calculators: &mut Vec<(String, Vec<Calculator>)>, chunk: &Chunk, i: usize| {
         let over_g = chunk.over_g >> i & 1 == 1;
         let faults = || chunk.faults.iter().filter(|(at, _)| *at == i);
@@ -519,7 +533,8 @@ fn main() {
         }
         // computeAlleleFraction, every library's calculator at once.
         let calculators = &mut calculators[chunk.places[i] as usize].1;
-        for (calculator, counts) in calculators.iter_mut().zip(&chunk.counts) {
+        for (library, counts) in &chunk.counts {
+            let calculator = &mut calculators[*library];
             let first = 4 * usize::from(over_g);
             let counts: [i64; 4] = std::array::from_fn(|which| counts.at(first + which, i));
             if counts != [0; 4] {
@@ -617,17 +632,12 @@ fn main() {
                 let chunk = chunks.entry((sequence, key)).or_insert_with(|| {
                     let start = (sequence, key * CHUNK as i32);
                     let (sites, over_g, places) = places(start, reference, context);
-                    let none = Counted {
-                        few: [[0; CHUNK]; 8],
-                        reads: 0,
-                        more: None,
-                    };
                     Chunk {
                         sites,
                         over_g,
                         places,
                         covered: 0,
-                        counts: vec![none; libraries],
+                        counts: Vec::with_capacity(1),
                         faults: Vec::new(),
                     }
                 });
@@ -661,7 +671,7 @@ fn main() {
                 {
                     *letter = if quality as i8 >= minimum { base } else { 0 };
                 }
-                chunk.counts[library].add(&letters, oxidated);
+                chunk.of(library).add(&letters, oxidated);
             }
         }
     };

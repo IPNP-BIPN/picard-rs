@@ -22,6 +22,7 @@
 //!     two `N`s is dropped entirely rather than being allowed two free mismatches.
 
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 use crate::base_class::BaseClasses;
 use htsjdk_bam::record::BamRecord;
@@ -74,8 +75,9 @@ fn reverse_complement(s: &[u8]) -> Vec<u8> {
 #[derive(Clone)]
 pub struct AdapterUtility {
     /// A bit per kmer, `words` of them for each place in it and each base a read may have there:
-    /// whether the kmer's base equals that one.
-    equal: Vec<u64>,
+    /// whether the kmer's base equals that one. It is some 200 KiB, and one for all clones: there is
+    /// one of those for each read group on each thread.
+    equal: Arc<[u64]>,
     words: usize,
 }
 
@@ -107,7 +109,7 @@ impl AdapterUtility {
     pub fn new(adapter_sequences: &[&str]) -> Self {
         let kmers = kmers(adapter_sequences);
         let words = kmers.len().div_ceil(64);
-        let mut equal = vec![0; (ADAPTER_MATCH_LENGTH << 8) * words];
+        let mut equal = vec![0u64; (ADAPTER_MATCH_LENGTH << 8) * words];
         let classes = BaseClasses::get();
         for (k, kmer) in kmers.iter().enumerate() {
             for (i, &a) in kmer.iter().enumerate() {
@@ -116,7 +118,10 @@ impl AdapterUtility {
                 }
             }
         }
-        AdapterUtility { equal, words }
+        AdapterUtility {
+            equal: equal.into(),
+            words,
+        }
     }
 
     /// `AdapterUtility` with Picard's default adapter list.
