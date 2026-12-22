@@ -6,16 +6,28 @@ its branch), vendored as is: every tool run Picard's `src/test/java` makes, read
 the sources can be followed and taken from a capture of Picard's own Gradle test run where a test
 builds its input in Java (`SamFileTester`, `SAMRecordSetBuilder`). gatk-rs replays the 17 Picard
 tools it carries under `gatk <Tool>`; this replays every tool picard-rs's manifest names, against
-`java -jar picard.jar <Tool>` in the oracle image and against the port, with `test_resources.py`'s
-runners for the reference (`java -jar picard.jar` in the oracle image at `/work/fixtures` + `/work/out`)
-and the port run in a container at the same mounts and working directory, so no path differs.
+`java -jar picard.jar <Tool>` in the oracle image and against the port, both in a container at
+`/work/fixtures` (the pinned checkout, read-only) + `/work/out`, so no path differs.
 
-Each invocation is replayed on its own. What the test made before the tool ran is made once, then
+What the extraction lost of a test's set-up (an argument set on a Java field, a file made by a
+helper, a directory copied before the class's tests, an environment variable, what the test expects)
+is put back by `picard_tests/set-up.json`, read by hand from the tests, each entry with its line.
+`MakeInputs.java` is the Java of four test classes that build their input.
+
+Each run is replayed on its own. What the test made before the tool ran is made once, then
 copied to both sides, so a date or a hash order in it is not compared: the directories and empty
 files it created, the inputs it built in Java (`copy`, from the captured blobs) and the earlier
 tool runs it chained (`before`, by the reference jar). A row whose reference does not do what the
 test expects of it (`expected_exit`, `unexpected_exit`, `expects_exception`; zero against non-zero)
 did not run what the test ran, and is `unreproduced`, never matched.
+
+Every file a run writes is compared as `run_array.read_output` reads it, but for three kinds. A BAM
+index is compared by what it answers: its virtual offsets are resolved in the BAM beside it, whose
+blocks the two sides deflate with other libraries (htsjdk-rs decision 0056). A PDF is compared by
+its pages, since the port draws them with scripts of its own (docs/plots.md). A Tribble index's
+time stamp is masked. A row that differs is run once more by the reference with HotSpot's
+`Math` intrinsics off, which is Java's fdlibm on every other platform and the port's on all of them
+(htsjdk-rs decision 0052): one that matches then is counted, and marked `fdlibm`.
 
     # the captured blobs, by content digest (a release asset; see the workflow's job)
     python3 tools/coverage/picard_tests.py run --picard picard-src --inputs picard-inputs \
@@ -27,35 +39,100 @@ did not run what the test ran, and is `unreproduced`, never matched.
 
 import argparse
 import concurrent.futures
+import contextlib
+import hashlib
 import json
 import os
+import re
 import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
+import threading
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import run_array  # noqa: E402
-import test_resources as tr  # noqa: E402
 
 DATA = HERE / "picard_tests"
 INVOCATIONS = DATA / "picard.json"
+SET_UP = DATA / "set-up.json"
 INAPPLICABLE = DATA / "picard-inapplicable.json"
 MEASURED = DATA / "measured.json"
+MANIFEST = HERE.parent / "conformance" / "manifest.json"
+
+# Where the checkout and a row's output directory are, on both sides.
+ROOT = "/work/fixtures"
+OUT = "/work/out"
+CAPTURED = f"{ROOT}/replay-inputs/"
+
+EXPECTATIONS = ("expected_exit", "unexpected_exit", "expects_exception")
+FDLIBM = "-XX:+UnlockDiagnosticVMOptions -XX:DisableIntrinsic=_dlog,_dlog10,_dexp,_dpow"
 
 
-def reproduced(invocation, exit_code):
+def coverage_entries():
+    """The tools whose port lives here, with how `run_array.py` compares each one's answer."""
+    return {e["tool"]: e for e in json.loads(MANIFEST.read_text())["coverage"]["tools"]}
+
+
+def carried():
+    return set(coverage_entries())
+
+
+def reproduced(row, exit_code):
     """Whether the reference did what the test expects of it. Only zero against non-zero is
     compared: a test that asserts a return of 1 accepts any refusal."""
-    if invocation.get("expects_exception"):
+    if row.get("expects_exception"):
         return exit_code != 0
-    if "expected_exit" in invocation:
-        return (exit_code == 0) == (invocation["expected_exit"] == 0)
-    if "unexpected_exit" in invocation:
-        return (exit_code == 0) != (invocation["unexpected_exit"] == 0)
+    if "expected_exit" in row:
+        return (exit_code == 0) == (row["expected_exit"] == 0)
+    if "unexpected_exit" in row:
+        return (exit_code == 0) != (row["unexpected_exit"] == 0)
     return exit_code == 0
+
+
+def amended(row, entry, found, earlier):
+    """One run with what one entry of `set-up.json` puts back (its `keys` say what each does)."""
+    args = entry.get("args", row["args"])
+    for old, new in entry.get("move", {}).items():
+        args = [a.replace(old, new) for a in args]
+    for name, value in entry.get("set", {}).items():
+        args = [a for a in args if not a.startswith(f"{name}=")]
+        args += [f"{name}={v}" for v in (value if isinstance(value, list) else [value])]
+    named = dict(a.split("=", 1) for a in args if "=" in a)
+    entry = json.loads(re.sub(r"\$(\w+)", lambda m: named[m[1]], json.dumps(entry)))
+    row = {**row, "args": args}
+    if any(key in entry for key in EXPECTATIONS):
+        row = {key: value for key, value in row.items() if key not in EXPECTATIONS}
+    replaced = ("touch", "env", "cwd", "write", "delete", "read_only", "descriptor_9", *EXPECTATIONS)
+    row.update({key: entry[key] for key in replaced if key in entry})
+    for key in ("mkdir", "copy"):
+        row[key] = row.get(key, []) + entry.get(key, [])
+    row["before"] = entry.get("before", []) + row.get("before", [])
+    if "after" in entry:
+        # What the earlier run leaves is what the test found, not the capture's copy of it.
+        row.update(after=earlier[found.expand(entry["after"])], copy=[])
+    return row
+
+
+def invocations():
+    """picard.json's runs with `set-up.json` applied. An overloaded test method gives two runs one
+    id: the second is `<id>~2`."""
+    entries = [(re.compile(entry["id"]), entry) for entry in json.loads(SET_UP.read_text())["rows"]]
+    runs = {}
+    for row in json.loads(INVOCATIONS.read_text())["invocations"]:
+        name = row["id"]
+        while name in runs:
+            name += "~2"
+        row = {"mkdir": [], "touch": [], "copy": [], "before": [], **row, "id": name}
+        for pattern, entry in entries:
+            found = pattern.fullmatch(name)
+            if found:
+                row = amended(row, entry, found, runs)
+        runs[name] = row
+    return list(runs.values())
 
 
 def inapplicable(missed):
@@ -68,126 +145,339 @@ def exclusions():
     return json.loads(INAPPLICABLE.read_text()).get("excluded", {})
 
 
-def carried():
-    return set(tr.coverage_entries())
-
-
 def chosen(options):
-    data = json.loads(INVOCATIONS.read_text())
     tools, excluded = carried(), exclusions()
-    picked = [i for i in data["invocations"] if i["tool"] in tools and i["id"] not in excluded
+    picked = [i for i in invocations() if i["tool"] in tools and i["id"] not in excluded
               and (not options.tool or i["tool"] in options.tool)
               and (not options.id or i["id"] in options.id)]
     index, count = (int(x) for x in options.shard.split("/"))
     return picked[index::count]
 
 
+def below(path):
+    """A path of one of the two mounts, relative to it."""
+    return path[len(OUT if path.startswith(f"{OUT}/") else ROOT) + 1:]
+
+
 def blob(inputs, source):
     """A captured input, named in picard.json under the mount (`/work/fixtures/replay-inputs/<digest>`)."""
-    return Path(inputs) / source.rsplit("/", 1)[1]
+    return Path(inputs) / source[len(CAPTURED):]
 
 
-def writable(invocation, picard, base):
-    """The invocation with a private copy of each input the tool asks to write before it reads it
+def fasta_index(raw):
+    """The `.fai` that htsjdk's FastaReferenceWriter leaves beside the reference it writes."""
+    contigs, at = [], 0
+    for line in raw.splitlines(keepends=True):
+        at += len(line)
+        if line.startswith(b">"):
+            contigs.append([line[1:].split()[0].decode(), 0, at, 0, 0])
+            continue
+        bases = len(line.rstrip(b"\r\n"))
+        contigs[-1][1] += bases
+        if not contigs[-1][3]:
+            contigs[-1][3:] = bases, len(line)
+    return "".join("\t".join(map(str, contig)) + "\n" for contig in contigs)
+
+
+def place(source, made, picard, inputs):
+    """A writable copy of a captured input or of a file of the checkout."""
+    captured = source.startswith(CAPTURED)
+    source = blob(inputs, source) if captured else Path(picard) / below(source)
+    made.parent.mkdir(parents=True, exist_ok=True)
+    if source.is_dir():
+        shutil.copytree(source, made, dirs_exist_ok=True)
+        for path in (made, *made.rglob("*")):
+            path.chmod(0o755 if path.is_dir() else 0o644)
+    else:
+        shutil.copyfile(source, made)
+    if captured and made.suffix == ".fasta":
+        # The capture holds the reference a test wrote, and not the index written beside it.
+        Path(f"{made}.fai").write_text(fasta_index(made.read_bytes()))
+    if captured and made.suffix == ".tsv":
+        # An index map holds absolute paths: the capture's checkout is the mount here.
+        made.write_text(re.sub(r"[^\t\n]*/picard-capture/", f"{ROOT}/", made.read_text()))
+
+
+def writable(row, picard, base):
+    """The run with a private copy of each input the tool asks to write before it reads it
     (`$writable`, as the arrays do): Picard's tests own their checkout, the replay's is read-only."""
-    names = {n.lstrip("-") for n in run_array.tool_extras(invocation["tool"])[0]}
+    names = {n.lstrip("-") for n in run_array.tool_extras(row["tool"])[0]}
     args = []
-    for token in invocation["args"]:
+    for token in row["args"]:
         name, sep, value = token.partition("=")
-        if sep and name in names and value.startswith(f"{tr.ROOT}/"):
+        if sep and name in names and value.startswith(f"{ROOT}/"):
             (base / "inputs").mkdir(exist_ok=True)
             copy = base / "inputs" / Path(value).name
-            shutil.copyfile(Path(picard) / value[len(tr.ROOT) + 1:], copy)
+            shutil.copyfile(Path(picard) / below(value), copy)
             copy.chmod(0o644)
-            token = f"{name}={tr.OUT}/inputs/{copy.name}"
+            token = f"{name}={OUT}/inputs/{copy.name}"
         args.append(token)
-    return {**invocation, "args": args}
+    return {**row, "args": args}
 
 
-def set_up(invocation, picard, inputs, base):
-    """What the test had made before the tool ran, in `base`, once for both sides."""
-    # shortcut: a path the extraction left relative (a class fixture's file) is not made; the row
-    # comes out unreproduced, which is what it is until the extraction places it.
-    tr.prepare({k: [p for p in invocation[k] if p.startswith(f"{tr.OUT}/")] for k in ("mkdir", "touch")}, base)
-    for source, target in invocation.get("copy", []):
-        made = base / target[len(tr.OUT) + 1:]
-        made.parent.mkdir(parents=True, exist_ok=True)
-        if blob(inputs, source).is_dir():
-            shutil.copytree(blob(inputs, source), made, dirs_exist_ok=True)
+def words(row):
+    """The run's arguments as a shell reads them, with the file it is given open on descriptor 9."""
+    line = " ".join(shlex.quote(a) for a in row["args"])
+    return line + (f" 9<{shlex.quote(row['descriptor_9'])}" if "descriptor_9" in row else "")
+
+
+def in_container(command, row, picard, out_dir, side="reference", image=run_array.IMAGE,
+                 platform=run_array.PLATFORM, mounts=()):
+    """One shell command at the replay's mounts, in the working directory and the environment of the row."""
+    name = f"picard-rs-{side}-{os.getpid()}-{os.urandom(4).hex()}"
+    options = ["-v", f"{picard}:{ROOT}:ro", "-v", f"{out_dir}:{OUT}", "-w", row.get("cwd", ROOT)]
+    options += [word for mount in mounts for word in ("-v", f"{mount}:ro")]
+    options += [word for pair in row.get("env", {}).items() for word in ("-e", "=".join(pair))]
+    if side == "before" or row.get("read_only"):
+        # Not as root: the harness goes on with an earlier run's files, and to root no file is read-only.
+        options += ["--user", f"{os.getuid()}:{os.getgid()}"]
+    return run_array.run_captured(
+        ["docker", "run", "--rm", "--name", name, "--platform", platform, *options,
+         "--entrypoint", "/bin/sh", image, "-c", command], side=side, container=name)
+
+
+def run_before(row, steps, picard, base):
+    """The test's earlier steps, in one container: a tool of the reference jar, whose words are not
+    this row's answer and whose failure leaves what the test's own run found, or an input that
+    `MakeInputs.java` builds, which must not fail."""
+    line = ""
+    for step in steps:
+        if "make" in step:
+            line += f"java -cp $PICARD_JAR /work/harness/MakeInputs.java {' '.join(map(shlex.quote, step['make']))} || exit 1; "
         else:
-            shutil.copyfile(blob(inputs, source), made)
-    if invocation.get("before"):
-        # The test's earlier runs, by the reference jar in one container; what they print is not
-        # this row's answer, and one that fails leaves what the test's own run would have found.
-        earlier = "".join(f"java -jar $PICARD_JAR {shlex.quote(step['tool'])} "
-                          f"{' '.join(shlex.quote(a) for a in step['args'])} >/dev/null 2>&1; "
-                          for step in invocation["before"])
-        container = f"picard-rs-before-{os.getpid()}-{os.urandom(4).hex()}"
-        run_array.run_captured([
-            "docker", "run", "--rm", "--name", container, "--platform", run_array.PLATFORM,
-            "-v", f"{picard}:{tr.ROOT}:ro", "-v", f"{base}:{tr.OUT}", "-w", tr.ROOT, run_array.IMAGE,
-            earlier + "true"], side="reference", container=container)
+            line += f"java -jar $PICARD_JAR {shlex.quote(step['tool'])} {words(step)} >/dev/null 2>&1; "
+    result = in_container(line + "true", row, picard, base, side="before", mounts=[f"{DATA}:/work/harness"])
+    if result.returncode:
+        raise RuntimeError(f"{row['id']}: its input was not made: {result.stderr[-2000:]}")
 
 
-def kept(invocation, options):
-    return Path(options.keep) / invocation["id"].replace("/", "_") if options.keep else None
+def set_up(row, picard, inputs, base):
+    """What the test had made before the tool ran, in `base`, once for both sides."""
+    if "after" in row:
+        set_up(row["after"], picard, inputs, base)
+        run_before(row["after"], [row["after"]], picard, base)
+    # A path the extraction left relative (a class fixture's file) is under no mount and is not made.
+    for path in (p for p in row["mkdir"] if p.startswith(f"{OUT}/")):
+        (base / below(path)).mkdir(parents=True, exist_ok=True)
+    for path in (p for p in row["touch"] if p.startswith(f"{OUT}/")):
+        made = base / below(path)
+        made.parent.mkdir(parents=True, exist_ok=True)
+        if not made.exists():
+            made.touch()
+    for source, target in row["copy"]:
+        place(source, base / below(target), picard, inputs)
+    if row["before"]:
+        run_before(row, row["before"], picard, base)
+    for pattern in row.get("delete", []):
+        for path in base.glob(below(pattern)):
+            path.unlink()
+    for path, text in row.get("write", {}).items():
+        made = base / below(path)
+        made.parent.mkdir(parents=True, exist_ok=True)
+        made.write_text("0" * text if isinstance(text, int) else text)
+    for path in row.get("read_only", []):
+        (base / below(path)).chmod(0o444)
 
 
-def reference(invocation, picard, out_dir, entry, options):
-    """The reference's run or, with `--keep`, the one an earlier replay of this row kept there."""
-    store = kept(invocation, options)
-    if store and (store / "run.json").exists():
-        shutil.copytree(store / "reference", out_dir, symlinks=True, dirs_exist_ok=True)
-        return subprocess.CompletedProcess([], **json.loads((store / "run.json").read_text())), lambda text: text
-    result, back = tr.oracle(invocation, picard, out_dir, entry)
+def kept(row, options):
+    return Path(options.keep) / row["id"].replace("/", "_") if options.keep else None
+
+
+def reference(row, picard, out_dir, options, math=None):
+    """The reference's run or, with `--keep`, the one an earlier replay of this row kept there. With
+    `math`, the same with `Math`'s logarithms and exponentials as fdlibm gives them."""
+    store, kind = kept(row, options), math or "reference"
+    if store and (store / f"{kind}.json").exists():
+        shutil.copytree(store / kind, out_dir, symlinks=True, dirs_exist_ok=True)
+        return subprocess.CompletedProcess([], **json.loads((store / f"{kind}.json").read_text()))
+    java = f"java {FDLIBM}" if math else "java"
+    result = in_container(f"{java} -jar $PICARD_JAR {shlex.quote(row['tool'])} {words(row)}", row, picard, out_dir)
     if store:
-        shutil.copytree(out_dir, store / "reference", symlinks=True)
-        (store / "run.json").write_text(json.dumps({k: getattr(result, k) for k in ("returncode", "stdout", "stderr")}))
-    return result, back
+        shutil.copytree(out_dir, store / kind, symlinks=True)
+        (store / f"{kind}.json").write_text(
+            json.dumps({k: getattr(result, k) for k in ("returncode", "stdout", "stderr")}))
+    return result
 
 
-def port(invocation, picard, out_dir, entry, options):
-    """The port in a container at the reference's mounts, with the reference's working directory:
-    every path it prints or writes, a BAM's `@PG CL` inside BGZF blocks included, is the one the
-    reference printed or wrote, so nothing is mapped back."""
-    cli = " ".join(shlex.quote(t) for t in invocation["args"])
-    container = f"picard-rs-port-{os.getpid()}-{os.urandom(4).hex()}"
-    result = run_array.run_captured([
-        "docker", "run", "--rm", "--name", container, "--platform", options.port_platform,
-        "-v", f"{picard}:{tr.ROOT}:ro", "-v", f"{out_dir}:{tr.OUT}",
-        "-v", f"{Path(options.port_dir).resolve()}:/work/bin:ro", "-w", tr.ROOT,
-        "--entrypoint", "/bin/sh", options.port_image, "-c", f"/work/bin/{shlex.quote(entry['port'])} {cli}",
-    ], container=container)
-    return result, lambda text: text
+def port(row, picard, out_dir, entry, options):
+    """The port in a container at the reference's mounts, with the reference's words and working
+    directory: every path it prints or writes, a BAM's `@PG CL` inside BGZF blocks included, is the
+    one the reference printed or wrote, so nothing is mapped back."""
+    return in_container(f"/work/bin/{shlex.quote(entry['port'])} {words(row)}", row, picard, out_dir, side="port",
+                        image=options.port_image, platform=options.port_platform,
+                        mounts=[f"{Path(options.port_dir).resolve()}:/work/bin"])
 
 
-def replay(invocation, options, entry):
+def snapshot(directory):
+    """Each file's and each link's stamp; a link the container made points nowhere on this side."""
+    return {p: (p.lstat().st_size, p.lstat().st_mtime_ns) for p in directory.rglob("*") if p.is_symlink() or p.is_file()}
+
+
+def written(directory, before, strip_pg):
+    """Every file the run wrote or rewrote, by its path under the output directory; a test's outputs
+    have the names it chose, so none is named in advance."""
+    names = sorted(str(p.relative_to(directory)) for p, stamp in snapshot(directory).items() if before.get(p) != stamp)
+    return "".join(f"== {name}\n{content(directory, name, strip_pg)}\n" for name in names)
+
+
+def content(directory, name, strip_pg):
+    """One file as `run_array.read_output` reads it, but for the kinds the module's text names."""
+    path = directory / name
+    if path.is_symlink():
+        return f"-> {os.readlink(path)}"
+    raw = path.read_bytes()
+    if raw[:4] == b"TIDX":
+        return tribble_index(raw)
+    if raw[:4] == b"BAI\1":
+        # Without the BAM beside it, it indexes an input: the same offsets on both sides.
+        bam = next((b for b in (path.with_suffix(""), path.with_suffix(".bam")) if b.is_file()), None)
+        if bam:
+            return bam_index(raw, block_starts(bam.read_bytes()))
+    if raw[:5] == b"%PDF-":
+        return pdf_pages(raw)
+    return run_array.read_output(directory, strip_pg, name)
+
+
+def tribble_index(raw):
+    """A tribble `.idx`, digested with its header's timestamp masked: the indexed file's
+    modification time, which no two runs share, so the reference itself has no stable byte there
+    (htsjdk-rs's index suite masks the same eight bytes)."""
+    end = raw.index(b"\0", 12)
+    masked = raw[:end + 9] + bytes(8) + raw[end + 17:]
+    return f"TRIBBLE-INDEX(timestamp masked) sha256={hashlib.sha256(masked).hexdigest()} bytes={len(masked)}"
+
+
+def block_starts(bam):
+    """Each BGZF block's address, with the position of its first byte in the inflated text."""
+    starts, at, position = {}, 0, 0
+    while at < len(bam):
+        starts[at] = position
+        size = int.from_bytes(bam[at + 16:at + 18], "little") + 1
+        position += int.from_bytes(bam[at + size - 4:at + size], "little")
+        at += size
+    return {**starts, at: position}
+
+
+def bam_index(raw, starts):
+    """A `.bai` with each virtual offset as a position in the inflated BAM. An offset in no block is
+    UNRESOLVED and differs. A bin's place in the file is its writer's; the bins are sorted."""
+    at = 4
+
+    def take(size):
+        nonlocal at
+        at += size
+        return int.from_bytes(raw[at - size:at], "little")
+
+    def offset():
+        pointer = take(8)
+        start = starts.get(pointer >> 16)
+        return f"UNRESOLVED:{pointer}" if start is None else str(start + (pointer & 0xFFFF))
+
+    lines = []
+    for reference_index in range(take(4)):
+        bins = []
+        for _ in range(take(4)):
+            number, chunks = take(4), take(4)
+            if number == 37450:  # the metadata: where the reference's reads are, then two counts
+                bins.append(f"metadata {offset()} {offset()} {take(8)} {take(8)}")
+            else:
+                bins.append(f"bin {number} " + " ".join(f"{offset()}-{offset()}" for _ in range(chunks)))
+        linear = " ".join(offset() for _ in range(take(4)))
+        lines += [f"reference {reference_index}", *sorted(bins), f"linear {linear}"]
+    text = "\n".join([*lines, f"unplaced {raw[at:].hex()}"])
+    return f"BAM-INDEX(offsets resolved) sha256={hashlib.sha256(text.encode()).hexdigest()} lines={len(lines) + 1}"
+
+
+def pdf_pages(raw):
+    sizes = [b" ".join(box.split()).decode("latin-1") for box in re.findall(rb"/MediaBox\s*\[([^\]]*)\]", raw)]
+    return f"PDF pages={len(re.findall(rb'/Type */Page[^s]', raw))} sizes={sorted(set(sizes))}"
+
+
+ANSWER = threading.Lock()
+
+# The notice Picard logs before running a `NAME=value` command line (`CommandLineProgram.instanceMain`):
+# the syntax's transition, not the tool's answer, and a refusal printed without a stack trace is
+# read from the last block of standard error, which the notice can be.
+LEGACY_NOTE = re.compile(r"(?m)^INFO\t[^\n]*\t\n(\n|\*{10}[^\n]*\n)+")
+
+
+def side_answer(start, row, out_dir, entry):
+    """(exit code, the answer compared), read as `run_array.py` reads a row's."""
+    before = snapshot(out_dir)
+    try:
+        result = start()
+    except run_array.RowTimeout as hung:
+        return None, f"TIMEOUT: the {hung} ran past {run_array.ROW_TIMEOUT} s"
+    result.stderr = LEGACY_NOTE.sub("", result.stderr)
+    if entry.get("output") == "stdout":
+        text = result.stdout
+    else:
+        text = written(out_dir, before, bool(entry.get("strip_program_records")))
+        if entry.get("output") == "stderr":
+            text = run_array.stream_answer(result, "stderr") + text
+        elif result.stdout:  # a tool given no output file prints its answer (ValidateSamFile's report)
+            text += f"== <stdout>\n{result.stdout}\n"
+    with ANSWER:  # `canonical` reads a module-wide list of prefixes
+        run_array.EXTRA_PREFIXES[:] = entry.get("strip_line_prefixes", [])
+        answer = run_array.outcome(result.returncode, text, run_array.first_error(result.stderr or result.stdout),
+                                   row["tool"], bool(entry.get("exit_code_is_a_result")))
+    return result.returncode, answer
+
+
+@contextlib.contextmanager
+def scratch_dir(prefix):
+    """mkdtemp rather than TemporaryDirectory, as run_fuzz.py does: the container writes as root,
+    and TemporaryDirectory's cleanup raises PermissionError on those files even with
+    ignore_cleanup_errors (CI run 46708142006, after IntervalListToolsTest)."""
+    path = tempfile.mkdtemp(prefix=prefix)
+    try:
+        yield path
+    finally:
+        shutil.rmtree(path, ignore_errors=True)
+
+
+def first_difference(reference_answer, port_answer):
+    """Where two answers part, since a head kept to 4000 characters may not reach it."""
+    # `canonical` escapes a metrics file's newlines.
+    left, right = (text.replace("\\n", "\n").split("\n") for text in (reference_answer, port_answer))
+    for line, (a, b) in enumerate(zip(left, right)):
+        if a != b:
+            return {"line": line, "reference": a[:2000], "port": b[:2000]}
+    return {"line": min(len(left), len(right)), "reference": f"{len(left)} lines", "port": f"{len(right)} lines"}
+
+
+def replay(row, options, entry):
     picard, inputs = Path(options.picard).resolve(), Path(options.inputs).resolve()
-    with tr.scratch_dir("picard-tests-") as tmp:
-        base, theirs, ours = Path(tmp) / "base", Path(tmp) / "reference", Path(tmp) / "port"
+    with scratch_dir("picard-tests-") as tmp:
+        base = Path(tmp) / "base"
         base.mkdir()
-        set_up(invocation, picard, inputs, base)
-        invocation = writable(invocation, picard, base)
-        shutil.copytree(base, theirs, symlinks=True)
-        shutil.copytree(base, ours, symlinks=True)
-        code, reference_answer = tr.side_answer(
-            lambda: reference(invocation, picard, theirs, entry, options), invocation, theirs, entry)
-        port_code, answer = tr.side_answer(lambda: port(invocation, picard, ours, entry, options), invocation, ours, entry)
+        set_up(row, picard, inputs, base)
+        row = writable(row, picard, base)
+
+        def side(name, start):
+            out = Path(tmp) / name
+            shutil.copytree(base, out, symlinks=True)
+            return side_answer(lambda: start(out), row, out, entry)
+
+        code, theirs = side("reference", lambda out: reference(row, picard, out, options))
+        port_code, ours = side("port", lambda out: port(row, picard, out, entry, options))
+        result = {"id": row["id"], "tool": row["tool"], "reference_exit": code, "port_exit": port_code,
+                  "matched": ours == theirs, "reproduced": reproduced(row, code),
+                  "reference": theirs[:4000], "port": ours[:4000]}
+        if ours != theirs:
+            result["first_difference"] = first_difference(theirs, ours)
+            if side("fdlibm", lambda out: reference(row, picard, out, options, "fdlibm")) == (port_code, ours):
+                result.update(matched=True, math="fdlibm")
         if options.keep:
-            shutil.rmtree(kept(invocation, options) / "port", ignore_errors=True)
-            shutil.copytree(ours, kept(invocation, options) / "port", symlinks=True)
-    result = {"id": invocation["id"], "tool": invocation["tool"], "reference_exit": code, "port_exit": port_code,
-              "matched": answer == reference_answer, "reproduced": reproduced(invocation, code),
-              "reference": reference_answer[:4000], "port": answer[:4000]}
-    if answer != reference_answer:
-        # `canonical` escapes a metrics file's newlines: part the answers on both.
-        result["first_difference"] = tr.first_difference(reference_answer.replace("\\n", "\n"), answer.replace("\\n", "\n"))
+            shutil.rmtree(kept(row, options) / "port", ignore_errors=True)
+            shutil.copytree(Path(tmp) / "port", kept(row, options) / "port", symlinks=True)
     return result
 
 
 def run(options):
-    entries, picked = tr.coverage_entries(), chosen(options)
-    missing = sorted({s for i in picked for s, _ in i.get("copy", []) if not blob(options.inputs, s).exists()})
+    entries, picked = coverage_entries(), chosen(options)
+    missing = sorted({s for i in picked for s, _ in i["copy"]
+                      if s.startswith(CAPTURED) and not blob(options.inputs, s).exists()})
     if missing:
         print(f"{len(missing)} captured inputs are not in {options.inputs}, first {missing[0]}")
         return 1
@@ -195,6 +485,8 @@ def run(options):
     with concurrent.futures.ThreadPoolExecutor(options.jobs) as pool:
         for result in pool.map(lambda i: replay(i, options, entries[i["tool"]]), picked):
             state = "match" if result["matched"] else "DIFFERS"
+            if "math" in result:
+                state += f" with {result['math']}'s Math"
             if not result["reproduced"]:
                 state += ", NOT REPRODUCED"
             print(f"{result['id']}: {state} (reference exit {result['reference_exit']}, port {result['port_exit']})", flush=True)
@@ -209,8 +501,8 @@ def run(options):
 
 def fold(results, tools):
     """Per tool: what Picard's tests ran, what was replayed, matched, and why the rest was not. A
-    row the reference did not reproduce is `unreproduced`, never matched. A tool no test runs from
-    its command line is `{}`."""
+    row the reference did not reproduce is `unreproduced`, never matched; `fdlibm` counts the matched
+    ones whose reference ran with fdlibm's Math. A tool no test runs from its command line is `{}`."""
     data = json.loads(INVOCATIONS.read_text())
     excluded = exclusions()
     folded, unattributed = {}, []
@@ -219,10 +511,10 @@ def fold(results, tools):
         return folded.setdefault(tool, {"extracted": 0, "replayed": 0, "matched": 0, "excluded": 0, "unextracted": 0,
                                         "inapplicable": 0, "diverged": [], "unreproduced": []})
 
-    for invocation in data["invocations"]:
-        if invocation["tool"] in tools:
-            entry(invocation["tool"])["extracted"] += 1
-            entry(invocation["tool"])["excluded"] += invocation["id"] in excluded
+    for row in invocations():
+        if row["tool"] in tools:
+            entry(row["tool"])["extracted"] += 1
+            entry(row["tool"])["excluded"] += row["id"] in excluded
     for missed in data["unextracted"]:
         tool = data["classes"].get(missed["id"].split("#")[0])
         if tool in tools:
@@ -236,6 +528,8 @@ def fold(results, tools):
             found["unreproduced"].append(result["id"])
         elif result["matched"]:
             found["matched"] += 1
+            if "math" in result:
+                found[result["math"]] = found.get(result["math"], 0) + 1
         else:
             found["diverged"].append(result["id"])
     for found in folded.values():
@@ -284,9 +578,11 @@ def check(options):
     exclusion or inapplicable test names something the extraction holds."""
     committed = json.loads(MEASURED.read_text())
     data = json.loads(INVOCATIONS.read_text())
-    ids, missed = {i["id"] for i in data["invocations"]}, {m["id"] for m in data["unextracted"]}
+    ids, missed = {i["id"] for i in invocations()}, {m["id"] for m in data["unextracted"]}
     listed = json.loads(INAPPLICABLE.read_text())
-    problems = [f"picard-inapplicable.json: {i} is not an unextracted test" for i in listed["tests"] if i not in missed]
+    problems = [f"set-up.json: {e['id']} is no run's id" for e in json.loads(SET_UP.read_text())["rows"]
+                if not any(re.fullmatch(e["id"], i) for i in ids)]
+    problems += [f"picard-inapplicable.json: {i} is not an unextracted test" for i in listed["tests"] if i not in missed]
     problems += [f"picard-inapplicable.json: {i} is not an invocation" for i in listed["excluded"] if i not in ids]
     tools = carried()
     replayed = [{"id": i, "tool": tool, "matched": False, "reproduced": key == "diverged"}
@@ -319,7 +615,21 @@ def self_check():
     assert not reproduced({"expects_exception": True, "expected_exit": 0}, 0)
     assert reproduced({"expected_exit": 1}, 2) and not reproduced({"expected_exit": 0}, 1)
     assert not reproduced({"unexpected_exit": 0}, 0) and reproduced({"unexpected_exit": 0}, 1)
-    assert blob("/b", f"{tr.ROOT}/replay-inputs/abc") == Path("/b/abc")
+    assert blob("/b", f"{CAPTURED}abc") == Path("/b/abc") and below(f"{OUT}/a/b") == below(f"{ROOT}/a/b") == "a/b"
+    first = {"id": "T#t[0].0", "args": ["I=/a", "O=/b"], "expects_exception": True, "copy": [["x", "y"]], "mkdir": []}
+    entry = {"set": {"O": "/c", "L": ["1", "2"]}, "move": {"/a": "/d"}, "delete": ["$O"], "expected_exit": 1, "after": r"T#t[\1].0"}
+    second = amended(first, entry, re.fullmatch(r"T#t\[(\d)\]\.0", first["id"]), {first["id"]: first})
+    assert second["args"] == ["I=/d", "O=/c", "L=1", "L=2"] and second["delete"] == ["/c"] and second["copy"] == []
+    assert second["after"] is first and second["expected_exit"] == 1 and "expects_exception" not in second
+    assert fasta_index(b">a x\nACGT\nAC\n>b\nA\n") == "a\t6\t5\t4\t5\nb\t1\t16\t1\t2\n"
+    # One record of 40 bytes at 10, in blocks of 100 inflated bytes that two libraries deflated to 30 and to 28.
+    index = [b"BAI\1", (1).to_bytes(4, "little"), (1).to_bytes(4, "little"), (4681).to_bytes(4, "little"), (1).to_bytes(4, "little")]
+    two = [b"".join([*index, *(((at << 16) + 10).to_bytes(8, "little") for at in ends), bytes(4)]) for ends in ((30, 60), (28, 56))]
+    ends = [bam_index(raw, {0: 0, size: 100, 2 * size: 200}) for raw, size in zip(two, (30, 28))]
+    assert ends[0] == ends[1] != bam_index(two[0], {0: 0, 28: 100, 56: 200})
+    assert pdf_pages(b"%PDF-1.4 /Type /Pages /MediaBox [0 0 504 504] /Type /Page\n/Type /Page\n") == "PDF pages=2 sizes=['0 0 504 504']"
+    note = "INFO\t2026-01-01 00:00:00\tSortSam\t\n\n********** NOTE: x\n**********\n\nERROR: y\n"
+    assert LEGACY_NOTE.sub("", note) == "ERROR: y\n"
 
 
 def main(argv):

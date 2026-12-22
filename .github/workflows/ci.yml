@@ -409,6 +409,9 @@ jobs:
             docker build --platform linux/amd64 -t picard-rs-oracle:3.5.0 tools/oracle
           fi
 
+      - name: The port's image, the oracle's with the R packages of its charts
+        run: docker build --platform linux/amd64 -t picard-rs-port-with-r:3.5.0 tools/coverage/port-with-r
+
       - name: Picard's sources at the pinned tag, read-only on both sides
         run: |
           git clone -q --depth 1 --branch "$(python3 -c "import json; print(json.load(open('tools/coverage/picard_tests/picard.json'))['source']['tag'])")" https://github.com/broadinstitute/picard.git picard-src
@@ -442,7 +445,8 @@ jobs:
       - name: Replay this shard's invocations
         run: |
           python3 tools/coverage/picard_tests.py run --picard picard-src --inputs picard-inputs \
-            --port-dir target/release --shard ${{ matrix.shard }}/16 --jobs 3 --out picard-tests-shard-${{ matrix.shard }}.json
+            --port-dir target/release --port-image picard-rs-port-with-r:3.5.0 \
+            --shard ${{ matrix.shard }}/16 --jobs 3 --out picard-tests-shard-${{ matrix.shard }}.json
 
       - uses: actions/upload-artifact@v7
         if: always()
