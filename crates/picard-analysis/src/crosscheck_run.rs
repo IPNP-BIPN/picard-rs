@@ -15,12 +15,11 @@
 //! ([`crate::fingerprint::reference_path`]).
 
 use crate::fingerprint::{
-    block_terms, calculate_match_lods, calculate_match_results, file_uri, fingerprint_sam_file,
-    java_hash_order, load_vcf_fingerprints, BlockTerms, Fingerprint, HaplotypeMap, IdDetails,
-    MatchResults, Probs, SamOptions, SharedRandom,
+    calculate_match_results, file_uri, fingerprint_sam_file, java_hash_order,
+    load_vcf_fingerprints, match_lods, Fingerprint, HaplotypeMap, IdDetails, ListTerms, Probs,
+    SamOptions, SharedRandom,
 };
 use crate::java_hash_map::string_hash_code;
-use rayon::prelude::*;
 
 /// `CrosscheckMetric.DataType`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -599,7 +598,9 @@ pub struct Metric {
     pub right: IdDetails,
     pub result: &'static str,
     pub data_type: DataType,
-    pub results: MatchResults,
+    pub lod: f64,
+    pub lod_tn: f64,
+    pub lod_nt: f64,
 }
 
 /// A matrix's row keys, column keys and LODs.
@@ -693,37 +694,21 @@ pub fn run(options: &Options) -> Result<Outcome, String> {
         let mut lods = vec![vec![0.0; rhs.len()]; lhs.len()];
         // Every comparison is independent: computed on all cores, then taken in order, with each
         // side's per-block terms worked out once rather than once per pair.
-        fn terms(list: &[(IdDetails, Fingerprint)], p_loh: f64) -> Vec<Vec<BlockTerms>> {
-            list.par_iter()
-                .map(|(_, fp)| block_terms(fp, p_loh))
-                .collect()
-        }
-        let lterms = terms(lhs, options.loss_of_het_rate);
-        // A list crossed with itself shares its terms.
-        let own;
-        let rterms = if std::ptr::eq(lhs, rhs) {
-            &lterms
-        } else {
-            own = terms(rhs, options.loss_of_het_rate);
-            &own
+        let terms = |list: &[(IdDetails, Fingerprint)]| {
+            let list: Vec<&Fingerprint> = list.iter().map(|(_, fp)| fp).collect();
+            ListTerms::new(&list, options.loss_of_het_rate)
         };
-        let all: Vec<Vec<MatchResults>> = lterms
-            .par_iter()
-            .map(|left| {
-                rhs.iter()
-                    .zip(rterms)
-                    .map(|((_, rfp), right)| {
-                        calculate_match_lods(left, rfp, right, options.tumor_aware)
-                    })
-                    .collect()
-            })
-            .collect();
+        let left = terms(lhs);
+        // A list crossed with itself shares its terms.
+        let right = (!std::ptr::eq(lhs, rhs)).then(|| terms(rhs));
+        let all = match_lods(&left, right.as_ref().unwrap_or(&left), options.tumor_aware);
         for (row, (lid, _)) in lhs.iter().enumerate() {
             for (col, (rid, _)) in rhs.iter().enumerate() {
                 let expected = options.expect_all_groups_to_match
                     || resolve(&lid.sample) == resolve(&rid.sample);
-                let results = &all[row][col];
-                let v = verdict(expected, results.lod, options.lod_threshold);
+                let [same, by_chance, lod_tn, lod_nt] = all[row][col];
+                let lod = same - by_chance;
+                let v = verdict(expected, lod, options.lod_threshold);
                 if !options.output_errors_only
                     || v == Verdict::Inconclusive
                     || v.is_expected() == Some(false)
@@ -733,16 +718,18 @@ pub fn run(options: &Options) -> Result<Outcome, String> {
                         right: rid.clone(),
                         result: v.name(),
                         data_type: by,
-                        results: results.clone(),
+                        lod,
+                        lod_tn,
+                        lod_nt,
                     });
                 }
                 if v.is_expected() == Some(false) {
                     unexpected += 1;
                 }
-                if results.lod != 0.0 {
+                if lod != 0.0 {
                     found_non_zero_lod = true;
                 }
-                lods[row][col] = results.lod;
+                lods[row][col] = lod;
             }
         }
         if options.matrix_output.is_some() {
@@ -833,7 +820,9 @@ pub fn run(options: &Options) -> Result<Outcome, String> {
                         right: rid.clone(),
                         result: v.name(),
                         data_type: DataType::Sample,
-                        results: results.clone(),
+                        lod: results.lod,
+                        lod_tn: results.lod_tn,
+                        lod_nt: results.lod_nt,
                     });
                 }
                 if v.is_expected() == Some(false) {
@@ -938,9 +927,9 @@ impl htsjdk_metrics::file::MetricBean for Metric {
             s(&self.right.group),
             Value::Str(self.result.to_string()),
             Value::Str(self.data_type.name().to_string()),
-            Value::Double(self.results.lod),
-            Value::Double(self.results.lod_tn),
-            Value::Double(self.results.lod_nt),
+            Value::Double(self.lod),
+            Value::Double(self.lod_tn),
+            Value::Double(self.lod_nt),
             s(&self.left.run_barcode),
             i(&self.left.run_lane),
             s(&self.left.molecular_barcode),

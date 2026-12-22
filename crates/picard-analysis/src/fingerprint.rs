@@ -22,6 +22,7 @@
 
 #![allow(clippy::needless_range_loop)]
 
+use rayon::prelude::*;
 use std::sync::Arc;
 
 use crate::java_hash_map::string_hash_code;
@@ -871,21 +872,26 @@ pub struct NormalGivenTumor<'a> {
     pub p_loh: f64,
 }
 
+/// A tumour's likelihoods as those of the normal it came from, a heterozygous site of which has
+/// lost one allele or the other with probability `p_loh`.
+fn normal_given_tumor(t: [f64; 3], p_loh: f64) -> [f64; 3] {
+    let m = [
+        [1.0, 0.0, 0.0],
+        [p_loh / 2.0, 1.0 - p_loh, p_loh / 2.0],
+        [0.0, 0.0, 1.0],
+    ];
+    let mut n = [0.0; 3];
+    for g_n in 0..3 {
+        for g_t in 0..3 {
+            n[g_n] += t[g_t] * m[g_n][g_t];
+        }
+    }
+    n
+}
+
 impl NormalGivenTumor<'_> {
     pub fn likelihoods(&self) -> [f64; 3] {
-        let t = self.tumor.likelihoods();
-        let m = [
-            [1.0, 0.0, 0.0],
-            [self.p_loh / 2.0, 1.0 - self.p_loh, self.p_loh / 2.0],
-            [0.0, 0.0, 1.0],
-        ];
-        let mut n = [0.0; 3];
-        for g_n in 0..3 {
-            for g_t in 0..3 {
-                n[g_n] += t[g_t] * m[g_n][g_t];
-            }
-        }
-        n
+        normal_given_tumor(self.tumor.likelihoods(), self.p_loh)
     }
 
     fn posterior_likelihoods(&self) -> [f64; 3] {
@@ -1228,9 +1234,8 @@ pub fn calculate_match_results(
 }
 
 /// What [`calculate_match_results`] reads of one block's evidence when it has some, worked out
-/// once for a fingerprint that is compared many times.
+/// once for evidence that is compared many times.
 pub struct BlockTerms {
-    rank: usize,
     likelihoods: [f64; 3],
     posterior_likelihoods: [f64; 3],
     shifted_log_evidence: f64,
@@ -1239,64 +1244,144 @@ pub struct BlockTerms {
     tumor_shifted_log_evidence: f64,
 }
 
-/// [`BlockTerms`] of every block with evidence, in the fingerprint's block order.
-pub fn block_terms(fp: &Fingerprint, p_loh: f64) -> Vec<BlockTerms> {
-    fp.values()
-        .filter(|probs| probs.has_evidence())
-        .map(|probs| {
-            let tumor = NormalGivenTumor {
-                tumor: probs,
-                p_loh,
-            };
-            BlockTerms {
-                rank: probs.block.rank,
-                likelihoods: probs.likelihoods(),
-                posterior_likelihoods: probs.posterior_likelihoods(),
-                shifted_log_evidence: probs.shifted_log_evidence(),
-                tumor_likelihoods: tumor.likelihoods(),
-                tumor_shifted_log_evidence: tumor.shifted_log_evidence(),
+impl BlockTerms {
+    /// `None` for a block without evidence.
+    pub fn of(probs: &Probs, p_loh: f64) -> Option<BlockTerms> {
+        probs
+            .has_evidence()
+            .then(|| BlockTerms::from(probs.likelihoods(), probs.block.frequencies, p_loh))
+    }
+
+    fn from(likelihoods: [f64; 3], frequencies: [f64; 3], p_loh: f64) -> BlockTerms {
+        let tumor_likelihoods = normal_given_tumor(likelihoods, p_loh);
+        BlockTerms {
+            likelihoods,
+            posterior_likelihoods: std::array::from_fn(|g| likelihoods[g] * frequencies[g]),
+            shifted_log_evidence: log_evidence(likelihoods, frequencies),
+            tumor_likelihoods,
+            tumor_shifted_log_evidence: log_evidence(tumor_likelihoods, frequencies),
+        }
+    }
+
+    /// What the block adds to the likelihood of one sample, to that of two, and to the two
+    /// tumour-aware LODs, which are 0 unless `tumor_aware`.
+    pub fn against(&self, two: &BlockTerms, tumor_aware: bool) -> [f64; 4] {
+        let mut added = [
+            log_evidence(self.likelihoods, two.posterior_likelihoods),
+            self.shifted_log_evidence + two.shifted_log_evidence,
+            0.0,
+            0.0,
+        ];
+        if tumor_aware {
+            added[2] = log_evidence(self.tumor_likelihoods, two.posterior_likelihoods)
+                - self.tumor_shifted_log_evidence
+                - two.shifted_log_evidence;
+            added[3] = log_evidence(two.tumor_likelihoods, self.posterior_likelihoods)
+                - two.tumor_shifted_log_evidence
+                - self.shifted_log_evidence;
+        }
+        added
+    }
+}
+
+/// The evidence of a list of fingerprints, block by block: the [`BlockTerms`] of each that differs,
+/// and which of them every fingerprint has, counted from 1, 0 for one without evidence there.
+pub struct ListTerms {
+    fingerprints: usize,
+    blocks: Vec<(Vec<BlockTerms>, Vec<u32>)>,
+}
+
+/// How many evidences of a block are told apart. Genotypes make three.
+const FEW: usize = 15;
+
+impl ListTerms {
+    pub fn new(list: &[&Fingerprint], p_loh: f64) -> ListTerms {
+        let blocks = list.iter().map(|fp| fp.blocks.len()).max().unwrap_or(0);
+        let blocks = (0..blocks).into_par_iter().map(|rank| {
+            let mut distinct: Vec<BlockTerms> = Vec::new();
+            let mut which = vec![0; list.len()];
+            for (fp, which) in list.iter().zip(&mut which) {
+                let Some(Some(probs)) = fp.blocks.get(rank) else {
+                    continue;
+                };
+                if !probs.has_evidence() {
+                    continue;
+                }
+                let likelihoods = probs.likelihoods();
+                let same = |terms: &BlockTerms| {
+                    terms.likelihoods.map(f64::to_bits) == likelihoods.map(f64::to_bits)
+                };
+                let known = (distinct.len() <= FEW).then(|| distinct.iter().position(same));
+                let at = known.flatten().unwrap_or_else(|| {
+                    let terms = BlockTerms::from(likelihoods, probs.block.frequencies, p_loh);
+                    distinct.push(terms);
+                    distinct.len() - 1
+                });
+                *which = at as u32 + 1;
             }
+            (distinct, which)
+        });
+        ListTerms {
+            fingerprints: list.len(),
+            blocks: blocks.collect(),
+        }
+    }
+}
+
+/// [`calculate_match_results`] without locus results of every fingerprint of a list against every
+/// one of another: the same terms summed in the same order, so the same doubles. By row, the
+/// likelihood of one sample, that of two, and the two tumour-aware LODs.
+pub fn match_lods(left: &ListTerms, right: &ListTerms, tumor_aware: bool) -> Vec<Vec<[f64; 4]>> {
+    let pairs = left.fingerprints * right.fingerprints;
+    // Where a block has few evidences, what each pair of them adds, with zeros for a side that has
+    // none; where it has many, nothing, and each pair of fingerprints works its own out.
+    let blocks: Vec<_> = (left.blocks.par_iter().zip(&right.blocks))
+        .map(|((ones, of_left), (twos, of_right))| {
+            let width = twos.len() + 1;
+            let mut table = Vec::new();
+            if ones.len().max(twos.len()) <= FEW && 2 * ones.len() * twos.len() <= pairs {
+                table.resize((ones.len() + 1) * width, [0.0; 4]);
+                for (one, row) in ones.iter().zip(table[width..].chunks_exact_mut(width)) {
+                    for (two, added) in twos.iter().zip(&mut row[1..]) {
+                        *added = one.against(two, tumor_aware);
+                    }
+                }
+            }
+            (table, width, ones, of_left, twos, of_right)
+        })
+        .collect();
+    (0..left.fingerprints)
+        .into_par_iter()
+        .map(|row| {
+            let mut sums = vec![[0.0; 4]; right.fingerprints];
+            for (table, width, ones, of_left, twos, of_right) in &blocks {
+                let one = of_left[row] as usize;
+                if one == 0 {
+                    continue;
+                }
+                if table.is_empty() {
+                    let one = &ones[one - 1];
+                    add_each(&mut sums, of_right, |two| match two {
+                        0 => [0.0; 4],
+                        two => one.against(&twos[two - 1], tumor_aware),
+                    });
+                } else {
+                    let added = &table[one * width..][..*width];
+                    add_each(&mut sums, of_right, |two| added[two]);
+                }
+            }
+            sums
         })
         .collect()
 }
 
-/// [`calculate_match_results`] without locus results, from both sides' [`block_terms`]: the same
-/// terms summed in the same order, so the same doubles.
-pub fn calculate_match_lods(
-    observed: &[BlockTerms],
-    expected_fp: &Fingerprint,
-    expected: &[BlockTerms],
-    tumor_aware: bool,
-) -> MatchResults {
-    let (mut no_swap, mut swap, mut tn, mut nt) = (0.0, 0.0, 0.0, 0.0);
-    let mut at = 0;
-    for two in expected {
-        while at < observed.len() && observed[at].rank < two.rank {
-            at += 1;
+/// Adds to each sum what its fingerprint's evidence of a block does.
+fn add_each(sums: &mut [[f64; 4]], evidence: &[u32], added: impl Fn(usize) -> [f64; 4]) {
+    for (sums, &at) in sums.iter_mut().zip(evidence) {
+        let added = added(at as usize);
+        for (sum, added) in sums.iter_mut().zip(added) {
+            *sum += added;
         }
-        let Some(one) = observed.get(at).filter(|one| one.rank == two.rank) else {
-            continue;
-        };
-        no_swap += log_evidence(one.likelihoods, two.posterior_likelihoods);
-        swap += one.shifted_log_evidence + two.shifted_log_evidence;
-        if tumor_aware {
-            tn += log_evidence(one.tumor_likelihoods, two.posterior_likelihoods)
-                - one.tumor_shifted_log_evidence
-                - two.shifted_log_evidence;
-            nt += log_evidence(two.tumor_likelihoods, one.posterior_likelihoods)
-                - two.tumor_shifted_log_evidence
-                - one.shifted_log_evidence;
-        }
-    }
-    MatchResults {
-        source: expected_fp.source.clone(),
-        sample: expected_fp.sample.clone(),
-        sample_likelihood: no_swap,
-        population_likelihood: swap,
-        lod: no_swap - swap,
-        lod_tn: tn,
-        lod_nt: nt,
-        locus_results: Vec::new(),
     }
 }
 
@@ -1383,7 +1468,7 @@ pub fn load_vcf_fingerprints(
         // failing those the first genotype. Here the records are added in file order, each kept
         // over what a block holds when it would have come later in SNP order. Per sample and
         // block: whether from likelihoods, and the SNP rank.
-        let mut ranks: Vec<Vec<Option<(bool, usize)>>> = Vec::new();
+        let mut ranks: Vec<Vec<Option<(bool, u32)>>> = Vec::new();
         while let Some(record) = vcf.try_next() {
             let v = record?.variant;
             let Some(on) = on_contig.get(v.contig.as_str()) else {
@@ -1407,6 +1492,7 @@ pub fn load_vcf_fingerprints(
                 vc_probs(map, &fingerprints, &v, genotyping_error_rate)
             {
                 let held = &mut ranks[sample][probs.block.rank];
+                let (lo, hi) = (lo as u32, hi as u32);
                 let wins = match (*held, from_likelihoods) {
                     (None, _) | (Some((false, _)), true) => true,
                     (Some((true, rank)), true) => hi > rank,
@@ -2037,24 +2123,28 @@ mod tests {
             Some([-2.5, -0.1, -6.0]),
             Some([-0.2, -1.0, -2.0]),
         ]);
-        for tumor_aware in [false, true] {
-            let slow = calculate_match_results(&map, &one, &two, 0.5, false, tumor_aware);
-            let fast = calculate_match_lods(
-                &block_terms(&one, 0.5),
-                &two,
-                &block_terms(&two, 0.5),
-                tumor_aware,
-            );
-            for (a, b) in [
-                (slow.sample_likelihood, fast.sample_likelihood),
-                (slow.population_likelihood, fast.population_likelihood),
-                (slow.lod, fast.lod),
-                (slow.lod_tn, fast.lod_tn),
-                (slow.lod_nt, fast.lod_nt),
-            ] {
-                assert_eq!(a.to_bits(), b.to_bits());
+        // A list long enough for the blocks to have tables, and one too short.
+        let long = [&one, &two, &one, &two, &one];
+        for list in [&long[..], &long[1..2]] {
+            for tumor_aware in [false, true] {
+                let terms = ListTerms::new(list, 0.5);
+                let ones = ListTerms::new(&long[..2], 0.5);
+                let fast = match_lods(&ones, &terms, tumor_aware);
+                for (row, left) in long[..2].iter().enumerate() {
+                    for (col, right) in list.iter().enumerate() {
+                        let slow =
+                            calculate_match_results(&map, left, right, 0.5, false, tumor_aware);
+                        let slow = [
+                            slow.sample_likelihood,
+                            slow.population_likelihood,
+                            slow.lod_tn,
+                            slow.lod_nt,
+                        ];
+                        assert_eq!(slow.map(f64::to_bits), fast[row][col].map(f64::to_bits));
+                        assert_ne!(slow[0], slow[1]);
+                    }
+                }
             }
-            assert_ne!(fast.lod, 0.0);
         }
     }
 
