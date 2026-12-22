@@ -160,7 +160,7 @@ impl Validator {
         if self.stringency == Stringency::Silent {
             return Ok(());
         }
-        let errors = self.is_valid(rec, self.stringency == Stringency::Strict)?;
+        let errors = self.is_valid(rec, self.stringency == Stringency::Strict, false)?;
         self.process(errors, self.record_number)?;
         // A read whose sequence is empty never reaches the CIGAR in `isValid`; it is decoded when
         // the tool first asks for it. shortcut: checked right after `isValid`, as a tool that asks
@@ -193,7 +193,7 @@ impl Validator {
         if self.stringency == Stringency::Silent {
             return true;
         }
-        matches!(self.is_valid(rec, self.stringency == Stringency::Strict), Ok(errors) if errors.is_empty())
+        matches!(self.is_valid(rec, true, true), Ok(errors) if errors.is_empty())
             && !(rec.read_bases.is_empty()
                 && !CIGAR_NEVER_DECODED.load(Ordering::Relaxed)
                 && !self.validate_cigar(rec).is_empty())
@@ -248,8 +248,14 @@ impl Validator {
             .and_then(|i| self.sequences.get(i))
     }
 
-    /// `SAMRecord.isValid(firstOnly)`. `Err` is the CIGAR check thrown from inside it.
-    fn is_valid(&self, rec: &BamRecord, first_only: bool) -> Result<Vec<ValidationError>, String> {
+    /// `SAMRecord.isValid(firstOnly)`. `Err` is the CIGAR check thrown from inside it, or `silently`
+    /// what it would print.
+    fn is_valid(
+        &self,
+        rec: &BamRecord,
+        first_only: bool,
+        silently: bool,
+    ) -> Result<Vec<ValidationError>, String> {
         let mut ret = Vec::new();
         let flags = rec.flags;
         let add = |ret: &mut Vec<ValidationError>, kind: &'static str, message: String| {
@@ -435,7 +441,11 @@ impl Validator {
             return Ok(ret);
         }
         if !rec.read_bases.is_empty() {
-            self.process(self.validate_cigar(rec), -1)?;
+            let errors = self.validate_cigar(rec);
+            if silently && !errors.is_empty() {
+                return Err(String::new());
+            }
+            self.process(errors, -1)?;
             let cigar_length = rec.cigar.read_length() as usize;
             if cigar_length != 0
                 && cigar_length != rec.read_bases.len()
@@ -710,10 +720,10 @@ mod tests {
     }
 
     #[test]
-    fn what_passes_plainly_passes() {
+    fn what_passes_plainly_passes_whether_faults_are_thrown_or_printed() {
         let mut header = SamHeader::new();
         header.sequences.push(SequenceRecord::new("chr1", 100));
-        let validator = Validator::new(&header, &[]);
+        let mut validator = Validator::new(&header, &[]);
         let mut plain = 0;
         for i in 0..20_000usize {
             let pick = |by: usize, of: usize| i / by % of;
@@ -737,10 +747,15 @@ mod tests {
                     op: Op::S,
                 });
             }
+            validator.stringency = Stringency::Strict;
+            let passes = validator.passes(&rec);
             if validator.plainly_passes(&rec, 4) {
-                assert!(validator.passes(&rec), "{rec:?}");
+                assert!(passes, "{rec:?}");
                 plain += 1;
             }
+            // What is thrown at the one is printed at the other.
+            validator.stringency = Stringency::Lenient;
+            assert_eq!(validator.passes(&rec), passes, "{rec:?}");
         }
         assert!(plain > 100, "{plain}");
     }
