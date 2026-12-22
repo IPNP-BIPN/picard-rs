@@ -35,6 +35,8 @@ assert levels[0] == levels[1] == (
     "# CollectInsertSizeMetrics --INPUT x --METRIC_ACCUMULATION_LEVEL ALL_READS "
     "--METRIC_ACCUMULATION_LEVEL SAMPLE --MINIMUM_PCT 0.05\\nA\\n"), levels[0]
 assert levels[1] != levels[2]
+assert run_array.outcome(0, "# T METRIC_ACCUMULATION_LEVEL=[SAMPLE, ALL_READS] A=[b, a]\n", "") == (
+    "# T METRIC_ACCUMULATION_LEVEL=[ALL_READS, SAMPLE] A=[b, a]\\n")
 
 # Every rewrite is declared, and the ones the texts above went through were noted.
 import re  # noqa: E402
