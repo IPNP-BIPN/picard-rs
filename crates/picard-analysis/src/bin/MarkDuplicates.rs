@@ -391,8 +391,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let tmp_dir = arg(&args, "TMP_DIR=")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
-    // `CommandLineProgram` makes each missing TMP_DIR, and goes on if it can't.
-    let _ = std::fs::create_dir_all(&tmp_dir);
     let tag_duplicate_set_members = flag("TAG_DUPLICATE_SET_MEMBERS=", false);
     let gathering = || {
         let ends = Gathering::new(&options).on(cores()).spilling(Spill {

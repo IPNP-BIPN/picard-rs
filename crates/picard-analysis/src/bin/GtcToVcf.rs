@@ -184,7 +184,6 @@ fn main() {
     // memory never writes there, so a TMP_DIR that cannot take the spill falls back to the
     // system's.
     let spill_in = |dir: std::path::PathBuf| {
-        let _ = std::fs::create_dir_all(&dir);
         let path = dir.join(format!("GtcToVcf-{}.lines", std::process::id()));
         std::fs::OpenOptions::new()
             .read(true)

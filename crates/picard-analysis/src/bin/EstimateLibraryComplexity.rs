@@ -116,10 +116,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .map_err(|_| format!("MAX_RECORDS_IN_RAM is not an integer: {value}"))?,
         None => picard_analysis::estimate_library_complexity::DEFAULT_MAX_PAIRS_IN_RAM,
     };
-    // `CommandLineProgram.instanceMain` makes every TMP_DIR that does not exist, unchecked.
-    for dir in every(&args, "TMP_DIR=") {
-        let _ = std::fs::create_dir_all(dir);
-    }
     // shortcut: the first TMP_DIR only, where htsjdk picks the one with the most free space.
     let tmp_dir = arg(&args, "TMP_DIR=")
         .map(std::path::PathBuf::from)
