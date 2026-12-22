@@ -2012,6 +2012,35 @@ mod tests {
     }
 
     #[test]
+    fn a_read_group_without_evidence_matches_itself_by_a_plain_zero() {
+        // The five blocks of CrosscheckFingerprintsTest#testCramBamComparison's map, and a read
+        // group that shows no base on any, capped as the tool caps it. `calculateMatchResults`
+        // (FingerprintChecker.java:879) adds and takes off the same evidence, and arm64 Java
+        // prints the three LODs as `0`. What is left is the rounding of `Math.log10`: with another
+        // one than fdlibm's (htsjdk-rs decision 0052) two of them fall below zero and print as `-0`.
+        let path = std::env::temp_dir().join(format!("fp-empty-{}.txt", std::process::id()));
+        std::fs::write(
+            &path,
+            "@HD\tVN:1.5\n@SQ\tSN:1\tLN:1000\n@SQ\tSN:3\tLN:1000\n@SQ\tSN:4\tLN:1000\n\
+             @SQ\tSN:5\tLN:1000\n@SQ\tSN:7\tLN:1000\n1\t251\trs7555566\tA\tG\t0.223794\n\
+             3\t251\trs17272796\tC\tT\t0.623026\n4\t251\trs6834736\tC\tG\t0.512884\n\
+             5\t251\trs2862058\tA\tG\t0.349127\n7\t251\trs314605\tC\tT\t0.786367\n",
+        )
+        .unwrap();
+        let map = HaplotypeMap::load(path.to_str().unwrap()).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let mut fp = Fingerprint::new(None, None, None);
+        for block in 0..map.blocks.len() {
+            fp.add(&map, Probs::sequence(&map, block).capped(-3.0));
+        }
+        assert_eq!(fp.blocks.len(), 5);
+        let m = calculate_match_results(&map, &fp, &fp, 0.5, false, true);
+        for lod in [m.lod, m.lod_tn, m.lod_nt] {
+            assert!(lod.is_sign_positive() && lod < 1e-9, "{lod:e}");
+        }
+    }
+
+    #[test]
     fn a_gvcf_site_reads_as_its_subset() {
         // `subsetVCToMatchSnp` on HaplotypeCaller's records (PLs from Picard's NA12891.g.vcf): a
         // variant with `<NON_REF>` after it, the same with the alternates swapped, and a reference

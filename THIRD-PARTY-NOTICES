@@ -70,7 +70,7 @@ Copyright notice:
 ================================================================================
 FDLIBM 5.3 -- Sun Microsystems permissive notice
 
-Ported (reached through htsjdk-rs, which picard-rs links): htsjdk-rs crates/jmath (strict_exp.rs, strict_log.rs, strict_pow.rs).
+Ported (reached through htsjdk-rs, which picard-rs links): htsjdk-rs crates/jmath (strict_exp.rs, strict_log.rs, strict_log10.rs, strict_pow.rs).
 
 Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.
 
