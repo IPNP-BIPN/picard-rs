@@ -8,7 +8,9 @@
 //! unit tests only, no new Picard oracle. CRAM inputs and the sort-order assertion (the primitive
 //! already produces the correct index for a coordinate-sorted BAM) are out of scope here.
 
+use crate::bam_stream::Outlines;
 use htsjdk_bam::build_index::BuildIndexError;
+use htsjdk_bam::header::SamHeader;
 use htsjdk_bam::index::{BamIndexer, Chunk};
 use htsjdk_bam::record::BamRecord;
 use htsjdk_bam::writer::BAM_MAGIC;
@@ -24,15 +26,20 @@ pub fn build_bam_index(bam: &[u8]) -> Result<Vec<u8>, BuildIndexError> {
 /// the same loop, the same virtual file pointers around each record's bytes, the same errors. The
 /// record's bytes go through one buffer reused from record to record.
 pub fn build_bam_index_from(bam: impl Read) -> Result<Vec<u8>, BuildIndexError> {
-    index_records(BgzfReader::new(bam))
+    index_records(BgzfReader::new(bam), None)
 }
 
 /// [`build_bam_index_from`] inflating with libdeflate, through noodles' reader, whose virtual
 /// position is `getFilePointer`'s: past an exhausted block, the next block's address. It checks
 /// each block's CRC, which htsjdk's reader does not, so an error here is not the tool's answer:
-/// the caller reads the file again through [`build_bam_index_from`] for that.
-pub fn build_bam_index_libdeflate(bam: impl Read) -> Result<Vec<u8>, BuildIndexError> {
-    index_records(noodles_bgzf::io::Reader::new(bam))
+/// the caller reads the file again through [`build_bam_index_from`] for that. Of each record it reads
+/// what the index is made of, with `header` to know the read groups of.
+pub fn build_bam_index_libdeflate(
+    bam: impl Read,
+    header: &SamHeader,
+) -> Result<Vec<u8>, BuildIndexError> {
+    let outlines = Outlines::new(header);
+    index_records(noodles_bgzf::io::Reader::new(bam), Some(outlines))
 }
 
 /// A BGZF reader that says where the next byte it returns came from.
@@ -52,10 +59,17 @@ impl<R: Read> VirtualPosition for noodles_bgzf::io::Reader<R> {
     }
 }
 
-fn index_records(mut reader: impl VirtualPosition) -> Result<Vec<u8>, BuildIndexError> {
+fn index_records(
+    mut reader: impl VirtualPosition,
+    mut outlines: Option<Outlines>,
+) -> Result<Vec<u8>, BuildIndexError> {
     let (reference_names, reference_lengths) = consume_header(&mut reader)?;
     let mut indexer = BamIndexer::new(reference_lengths);
-    let mut full = Vec::new();
+    let (mut full, mut record) = (Vec::new(), BamRecord::default());
+    let whole = |full: &[u8]| match BamRecord::decode(full)? {
+        Some((record, _)) => Ok(record),
+        None => Err(BuildIndexError::Truncated),
+    };
     loop {
         let start_offset = reader.virtual_position();
         let mut size_bytes = [0u8; 4];
@@ -70,7 +84,10 @@ fn index_records(mut reader: impl VirtualPosition) -> Result<Vec<u8>, BuildIndex
             .read_exact(&mut full[4..])
             .map_err(|_| BuildIndexError::Truncated)?;
         let stop_offset = reader.virtual_position();
-        let (record, _) = BamRecord::decode(&full)?.ok_or(BuildIndexError::Truncated)?;
+        let read = |outlines: &mut Outlines| outlines.read(&full, &mut record);
+        if !outlines.as_mut().is_some_and(read) {
+            record = whole(&full)?;
+        }
         indexer
             .process(
                 record.reference_index,
@@ -84,11 +101,11 @@ fn index_records(mut reader: impl VirtualPosition) -> Result<Vec<u8>, BuildIndex
             )
             // As htsjdk-rs's `build_bam_index` words it: `BAMIndexer` refuses a read past
             // `BIN_GENOMIC_SPAN`, and the message names the record.
-            .map_err(|_| {
-                BuildIndexError::Index(format!(
+            .or_else(|_| {
+                Err(BuildIndexError::Index(format!(
                     "Exception creating BAM index for record {}",
-                    htsjdk_bam::text::sam_string(&record, &reference_names)
-                ))
+                    htsjdk_bam::text::sam_string(&whole(&full)?, &reference_names)
+                )))
             })?;
     }
     Ok(indexer.finish())
@@ -210,7 +227,7 @@ mod tests {
         let bam = bam_of(&reads);
         assert!(bam.len() > 4 * 65536, "several blocks");
         assert_eq!(
-            build_bam_index_libdeflate(&bam[..]).unwrap(),
+            build_bam_index_libdeflate(&bam[..], &SamHeader::new()).unwrap(),
             build_bam_index(&bam).unwrap()
         );
     }

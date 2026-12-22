@@ -60,10 +60,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let streamed = picard_analysis::bam_stream::header_only(&input)
         .filter(|header| header.attributes.get("SO") == Some("coordinate"))
-        .and_then(|_| {
+        .and_then(|header| {
             let file =
                 std::io::BufReader::with_capacity(1 << 20, std::fs::File::open(&input).ok()?);
-            picard_analysis::build_bam_index::build_bam_index_libdeflate(file).ok()
+            picard_analysis::build_bam_index::build_bam_index_libdeflate(file, &header).ok()
         });
     let bai = match streamed {
         Some(bai) => bai,

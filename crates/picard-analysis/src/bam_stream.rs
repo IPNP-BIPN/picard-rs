@@ -583,6 +583,34 @@ impl BatchReader {
     }
 }
 
+/// Reads the fields of records, without their tags, bases and qualities.
+pub struct Outlines {
+    how: Decoding,
+    scratch: Vec<u8>,
+}
+
+impl Outlines {
+    pub fn new(header: &SamHeader) -> Outlines {
+        Outlines {
+            how: Decoding {
+                validator: Validator::new(header, &[]),
+                keep: Some(&[]),
+                over: true,
+                encoded: false,
+                sequences: false,
+                used: Used::default(),
+            },
+            scratch: Vec::new(),
+        }
+    }
+
+    /// Reads those of the record of `bytes` over `record`: `false` where only the whole decode can
+    /// answer.
+    pub fn read(&mut self, bytes: &[u8], record: &mut BamRecord) -> bool {
+        decode_over(bytes, &self.how, &mut self.scratch, record).is_some()
+    }
+}
+
 /// Whether `bytes`, which [`decode_over`] read `record` from, are what encoding the record read
 /// whole would write, once they have the bin it would compute: all else is written back as it was
 /// read, unless the name has no NUL or a read of an odd length has something after its last base.
