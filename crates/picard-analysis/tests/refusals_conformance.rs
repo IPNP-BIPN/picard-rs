@@ -66,6 +66,33 @@ const CASES: &[Case] = &[
         exit: 3,
         said: "ERROR::MISSING_READ_GROUP:Read groups is empty\n",
     },
+    // GenotypeConcordanceGA4GHSchemeWithMissingTest: GenotypeConcordance.java:279, before the files
+    // are opened.
+    Case {
+        tool: env!("CARGO_BIN_EXE_GenotypeConcordance"),
+        args: &[
+            "TRUTH_VCF={}/in.sam",
+            "CALL_VCF={}/in.sam",
+            "O={}/o",
+            "MISSING_SITES_HOM_REF=true",
+        ],
+        exit: 1,
+        said: "\n\nYou cannot use the MISSING_HOM option without also supplying an interval list over \
+               which missing sites are considered confident homozygous reference calls.\n",
+    },
+    Case {
+        tool: env!("CARGO_BIN_EXE_GenotypeConcordance"),
+        args: &[
+            "TRUTH_VCF={}/in.sam",
+            "CALL_VCF={}/in.sam",
+            "O={}/o",
+            "USE_VCF_INDEX=true",
+        ],
+        exit: 1,
+        said: "The index file was not found for the TRUTH VCF.  Note that if intervals are \
+               specified, the VCF files must be indexed.\nThe index file was not found for the CALL \
+               VCF.  Note that if intervals are specified, the VCF files must be indexed.\n",
+    },
     // CollectAlignmentSummaryMetricsTest.testNoPFReads: AlignmentSummaryMetricsCollector.java:304.
     Case {
         tool: env!("CARGO_BIN_EXE_CollectAlignmentSummaryMetrics"),
