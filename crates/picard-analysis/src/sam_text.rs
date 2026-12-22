@@ -100,7 +100,7 @@ fn push_sequence(out: &mut Vec<u8>, packed: &[u8], quals: &[u8]) -> Option<()> {
     // All 0xFF is how a BAM spells no qualities.
     if !quals.iter().any(|&quality| quality != 0xFF) {
         out.push(b'*');
-    } else if quals.iter().all(|&quality| quality < 95) {
+    } else if !crate::base_class::any(quals, |quality| quality >= 95) {
         out.extend(quals.iter().map(|&quality| quality + 33));
     } else {
         return None;

@@ -367,7 +367,7 @@ fn push_block(
         && !rec.read_bases.is_empty()
         && !rec.base_qualities.is_empty()
         && rec.read_bases.is_ascii()
-        && rec.base_qualities.iter().all(|&quality| quality <= 93);
+        && !crate::base_class::any(&rec.base_qualities, |quality| quality > 93);
     if !as_it_is {
         let block = fastq_block(rec, mate, opts, bases_to_trim, max_bases)?;
         out.extend_from_slice(block.as_bytes());
