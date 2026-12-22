@@ -110,6 +110,18 @@ pub fn is_no_call(base: u8) -> bool {
     (base | 0x20 == b'n') | (base == b'.')
 }
 
+/// `SequenceUtil.reverseComplement`, as [`htsjdk_bam::sequence::reverse_complement`], many bases at
+/// a time: the two letters of a pair differ in the same bits in either case.
+pub fn reverse_complement(bases: &mut [u8]) {
+    bases.reverse();
+    for base in bases {
+        let is = |letter: u8| u8::from(*base & !0x20 == letter);
+        let at = is(b'A') | is(b'T');
+        let cg = is(b'C') | is(b'G');
+        *base ^= ((b'A' ^ b'T') * at) | ((b'C' ^ b'G') * cg);
+    }
+}
+
 /// `SAMUtils.fastqToPhred`, as [`htsjdk_bam::fastq::fastq_to_phred`], many characters at a time.
 pub fn fastq_to_phred(text: &str) -> Vec<u8> {
     if any(text.as_bytes(), |byte| byte.wrapping_sub(33) > 126 - 33) {
@@ -194,6 +206,17 @@ mod tests {
         for base in 0..=255 {
             let theirs = htsjdk_bam::sequence::is_no_call(base);
             assert_eq!(super::is_no_call(base), theirs);
+        }
+    }
+
+    #[test]
+    fn a_reverse_complement_is_the_one_of_htsjdk() {
+        let bases: Vec<u8> = (0..=255).collect();
+        for length in [0, 1, 7, 150, 256] {
+            let (mut ours, mut theirs) = (bases[..length].to_vec(), bases[..length].to_vec());
+            super::reverse_complement(&mut ours);
+            htsjdk_bam::sequence::reverse_complement(&mut theirs);
+            assert_eq!(ours, theirs);
         }
     }
 

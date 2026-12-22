@@ -27,10 +27,10 @@
 use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader, Read, Write};
 
+use crate::base_class::reverse_complement;
 use htsjdk_bam::fasta::FastaError;
 use htsjdk_bam::fasta_index::FastaIndexEntry;
 use htsjdk_bam::interval::{Interval, IntervalList, ParseError};
-use htsjdk_bam::sequence::reverse_complement;
 
 /// `ExtractSequences`'s options.
 #[derive(Debug, Clone, Copy)]

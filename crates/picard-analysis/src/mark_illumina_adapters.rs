@@ -221,7 +221,7 @@ pub const ADAPTER_PAIRS: [(&str, &str, &str); 9] = [
 /// declared one. The enum computes it in its constructor; nothing searches the declared form.
 pub fn reverse_complement(sequence: &str) -> String {
     let mut bases = sequence.as_bytes().to_vec();
-    htsjdk_bam::sequence::reverse_complement(&mut bases);
+    crate::base_class::reverse_complement(&mut bases);
     String::from_utf8(bases).expect("a complemented base is still ASCII")
 }
 
@@ -316,7 +316,7 @@ pub fn read_bases_in_read_order(bases: &[u8], negative_strand: bool) -> Cow<'_, 
         return Cow::Borrowed(bases);
     }
     let mut copy = bases.to_vec();
-    htsjdk_bam::sequence::reverse_complement(&mut copy);
+    crate::base_class::reverse_complement(&mut copy);
     Cow::Owned(copy)
 }
 

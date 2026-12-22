@@ -36,10 +36,12 @@ use htsjdk_bam::header::SamHeader;
 use htsjdk_bam::query_name;
 use htsjdk_bam::record::BamRecord;
 use htsjdk_bam::sam_file::{read_sam_with, write_sam};
-use htsjdk_bam::sequence::{reverse_complement, reverse_qualities};
+use htsjdk_bam::sequence::reverse_qualities;
 use htsjdk_bam::tag::{Tag, TagValue};
 use htsjdk_bam::text_parse::{ParseError, ValidationStringency};
 use rayon::prelude::*;
+
+use crate::base_class::reverse_complement;
 
 const READ_PAIRED: u16 = 0x1;
 const PROPER_PAIR: u16 = 0x2;

@@ -221,7 +221,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             let mut bases = record.read_bases.clone();
             if record.flags & READ_STRAND_FLAG != 0 {
-                htsjdk_bam::sequence::reverse_complement(&mut bases);
+                picard_analysis::base_class::reverse_complement(&mut bases);
             }
             let hash_of = |tag: &Option<String>| -> i32 {
                 tag.as_ref()

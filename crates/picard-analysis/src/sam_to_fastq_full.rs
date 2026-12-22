@@ -13,10 +13,10 @@
 //!
 //! An `Err` is a Java throwable, class and message, as the reference's uncaught one prints it.
 
+use crate::base_class::reverse_complement;
 use htsjdk_bam::fastq::{phred_to_fastq, write_record, FastqRecord};
 use htsjdk_bam::header::SamHeader;
 use htsjdk_bam::record::BamRecord;
-use htsjdk_bam::sequence::reverse_complement;
 use htsjdk_bam::tag::{Tag, TagValue};
 use htsjdk_bgzf::BgzfWriter;
 use std::fs::File;
