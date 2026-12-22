@@ -48,7 +48,7 @@ fn main() {
     // `COMPRESS_OUTPUTS` gzips each barcode file, one gzip member at `COMPRESSION_LEVEL`, and
     // names it `.gz`.
     let compress = args.bool("COMPRESS_OUTPUTS", false);
-    let level = args.int("COMPRESSION_LEVEL", 5) as u32;
+    let (level, _) = picard_analysis::output::current();
     let lengths: Vec<usize> = structure
         .iter()
         .filter(|s| s.kind == SegmentKind::Barcode)

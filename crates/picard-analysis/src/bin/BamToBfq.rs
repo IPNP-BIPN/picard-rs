@@ -200,9 +200,6 @@ fn assert_file_is_writable(path: &str) {
     }
 }
 
-/// `IOUtil.compressionLevel`, which `instanceMain` sets from `COMPRESSION_LEVEL`.
-static LEVEL: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-
 /// One `.bfq` being written: a gzip stream, which `BinaryCodec` writes little-endian into.
 struct Codec {
     writer: flate2::write::GzEncoder<std::io::BufWriter<File>>,
@@ -217,7 +214,10 @@ impl Codec {
             ))
         });
         Codec {
-            writer: gzip_writer(std::io::BufWriter::new(file), *LEVEL.get().unwrap_or(&5)),
+            writer: gzip_writer(
+                std::io::BufWriter::new(file),
+                picard_analysis::output::current().0,
+            ),
         }
     }
 
@@ -472,11 +472,6 @@ fn main() {
     picard_analysis::argument_check::check("BamToBfq");
     picard_analysis::output::install();
     let args = CommandLine::from_env();
-    let _ = LEVEL.set(
-        args.get("COMPRESSION_LEVEL")
-            .and_then(|level| level.parse().ok())
-            .unwrap_or(5),
-    );
     validate(&args);
 
     let input = args.get("INPUT").unwrap_or("null").to_string();
