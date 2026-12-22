@@ -84,7 +84,6 @@ fn variant(
 /// `createVCSetFromFingerprint`: one record per SNP (or per block's representative), in
 /// dictionary order, the first at a position kept.
 fn records(
-    map: &HaplotypeMap,
     fp: &crate::fingerprint::Fingerprint,
     reference: &mut Spots,
     dictionary: &[String],
@@ -95,27 +94,22 @@ fn records(
         if representative_only {
             vec![p.representative().clone()]
         } else {
-            map.blocks[p.block]
-                .snps
-                .iter()
-                .map(|s| (**s).clone())
-                .collect()
+            (p.block.snps.iter()).map(|s| (**s).clone()).collect()
         }
     };
-    let mut names: Vec<String> = Vec::new();
-    for p in fp.blocks.values() {
+    let mut names: foldhash::HashSet<String> = foldhash::HashSet::default();
+    for p in fp.values() {
         for snp in snps_of(p) {
             if snp.name.is_empty() {
                 continue;
             }
-            if names.contains(&snp.name) {
+            if !names.insert(snp.name.clone()) {
                 return Err(format!("java.lang.IllegalArgumentException: Found same SNP name twice ({}) in fingerprint. Cannot create a VCF.", snp.name));
             }
-            names.push(snp.name.clone());
         }
     }
     let mut out: Vec<VariantContext> = Vec::new();
-    for p in fp.blocks.values() {
+    for p in fp.values() {
         for snp in snps_of(p) {
             let vc = variant(reference, sample, p, &snp)?;
             let index = |c: &str| {
@@ -173,7 +167,7 @@ pub fn run(args: &Args, extract_contamination: bool, locus_max_reads: i64) {
                 m,
                 b,
                 Evidence::Contaminator {
-                    map: [[0.0; 3]; 3],
+                    map: Box::new([[0.0; 3]; 3]),
                     contamination: c,
                     obs1: 0,
                     obs2: 0,
@@ -259,14 +253,7 @@ pub fn run(args: &Args, extract_contamination: bool, locus_max_reads: i64) {
     set_sequence_dictionary(&mut header, &dictionary);
     let names: Vec<String> = dictionary.iter().map(|d| d.name.clone()).collect();
     let representative_only = !args.bool("EXTRACT_NON_REPRESENTATIVES_TOO", false);
-    let body = match records(
-        &map,
-        fp,
-        &mut fasta.spots(),
-        &names,
-        &sample,
-        representative_only,
-    ) {
+    let body = match records(fp, &mut fasta.spots(), &names, &sample, representative_only) {
         Ok(vcs) => vcs,
         Err(e) => {
             log_error("ExtractFingerprint", &e);

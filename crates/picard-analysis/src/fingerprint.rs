@@ -22,7 +22,6 @@
 
 #![allow(clippy::needless_range_loop)]
 
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use crate::java_hash_map::string_hash_code;
@@ -217,47 +216,24 @@ pub struct Block {
     pub chrom: Arc<str>,
     pub start: i32,
     pub end: i32,
-}
-
-/// The key a `TreeMap<HaplotypeBlock, _>` orders by: `HaplotypeBlock.compareTo`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BlockKey {
-    pub chrom: Arc<str>,
-    pub start: i32,
-    pub end: i32,
-}
-
-impl Ord for BlockKey {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        // Keys of one map mostly share the contig's `Arc`.
-        let chrom = if Arc::ptr_eq(&self.chrom, &other.chrom) {
-            std::cmp::Ordering::Equal
-        } else {
-            java_compare(&self.chrom, &other.chrom)
-        };
-        chrom
-            .then(self.start.cmp(&other.start))
-            .then(self.end.cmp(&other.end))
-    }
-}
-
-impl PartialOrd for BlockKey {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
+    /// Its place in a `TreeMap<HaplotypeBlock, _>` of the whole map.
+    pub rank: usize,
 }
 
 impl Block {
     fn new(maf: f64, snp: Snp) -> Block {
         let major = 1.0 - maf;
+        let first = Arc::new(snp);
+        let snp = &first;
         Block {
             maf,
             frequencies: [major * major, major * maf * 2.0, maf * maf],
             chrom: Arc::from(snp.chrom.as_str()),
             start: snp.pos,
             end: snp.pos,
-            first: Arc::new(snp.clone()),
-            snps: vec![Arc::new(snp)],
+            rank: 0,
+            first: first.clone(),
+            snps: vec![first],
         }
     }
 
@@ -269,26 +245,26 @@ impl Block {
                 snp.chrom, self.chrom
             ));
         }
+        let snp = Arc::new(snp);
         if snp.pos < self.start {
             self.start = snp.pos;
-            self.first = Arc::new(snp.clone());
+            self.first = snp.clone();
         }
         if snp.pos > self.end {
             self.end = snp.pos;
         }
         match self.snps.iter().position(|s| s.name == snp.name) {
-            Some(at) => self.snps[at] = Arc::new(snp),
-            None => self.snps.push(Arc::new(snp)),
+            Some(at) => self.snps[at] = snp,
+            None => self.snps.push(snp),
         }
         Ok(())
     }
 
-    pub fn key(&self) -> BlockKey {
-        BlockKey {
-            chrom: self.chrom.clone(),
-            start: self.start,
-            end: self.end,
-        }
+    /// `HaplotypeBlock.compareTo`.
+    fn compare(&self, other: &Block) -> std::cmp::Ordering {
+        java_compare(&self.chrom, &other.chrom)
+            .then(self.start.cmp(&other.start))
+            .then(self.end.cmp(&other.end))
     }
 
     /// `contains`: a SNP of this name at this locus.
@@ -317,9 +293,9 @@ pub struct Sequence {
 pub struct HaplotypeMap {
     pub dictionary: Vec<Sequence>,
     /// `getHaplotypes()`: the anchors' `HashMap` order.
-    pub blocks: Vec<Block>,
-    /// `haplotypesBySnpLocus` and `snpsByPosition`.
-    by_locus: std::collections::HashMap<(String, i32), (usize, Arc<Snp>)>,
+    pub blocks: Vec<Arc<Block>>,
+    /// `haplotypesBySnpLocus` and `snpsByPosition`, by contig and then position.
+    by_locus: foldhash::HashMap<String, foldhash::HashMap<i32, (usize, Arc<Snp>)>>,
 }
 
 /// The `@SQ` lines of a SAM-format header, in order.
@@ -430,7 +406,7 @@ impl HaplotypeMap {
             })?;
             anchors[at].1.add(snp)?;
         }
-        let blocks: Vec<Block> = java_hash_order(
+        let mut blocks: Vec<Block> = java_hash_order(
             anchors
                 .into_iter()
                 .map(|(name, mut block)| {
@@ -444,31 +420,34 @@ impl HaplotypeMap {
                 })
                 .collect(),
         );
-        let mut by_locus = std::collections::HashMap::new();
+        let mut order: Vec<usize> = (0..blocks.len()).collect();
+        order.sort_by(|&a, &b| blocks[a].compare(&blocks[b]));
+        for (rank, at) in order.into_iter().enumerate() {
+            blocks[at].rank = rank;
+        }
+        let mut by_locus: foldhash::HashMap<String, foldhash::HashMap<_, _>> = Default::default();
         for (index, block) in blocks.iter().enumerate() {
+            // A block is on one contig.
+            let on = by_locus.entry(block.chrom.to_string()).or_default();
             for snp in &block.snps {
-                let key = (snp.chrom.clone(), snp.pos);
-                if by_locus.contains_key(&key) {
+                if on.insert(snp.pos, (index, snp.clone())).is_some() {
                     return Err(format!(
                         "java.lang.IllegalStateException: Same snp name cannot be used twice{}:{}",
                         snp.chrom, snp.pos
                     ));
                 }
-                by_locus.insert(key, (index, snp.clone()));
             }
         }
         Ok(HaplotypeMap {
             dictionary,
-            blocks,
+            blocks: blocks.into_iter().map(Arc::new).collect(),
             by_locus,
         })
     }
 
     /// `getHaplotype(chrom, pos)` and `getSnp(chrom, pos)` together.
     pub fn at(&self, chrom: &str, pos: i32) -> Option<(usize, &Arc<Snp>)> {
-        self.by_locus
-            .get(&(chrom.to_string(), pos))
-            .map(|(b, s)| (*b, s))
+        self.by_locus.get(chrom)?.get(&pos).map(|(b, s)| (*b, s))
     }
 
     /// `getActiveDictionary`: the header's sequences up to the last one a SNP is on.
@@ -487,7 +466,9 @@ impl HaplotypeMap {
 
     /// Every SNP, by locus, as `uniqued()` leaves the interval list.
     pub fn loci(&self) -> Vec<(String, i32)> {
-        let mut loci: Vec<(String, i32)> = self.by_locus.keys().cloned().collect();
+        let mut loci: Vec<(String, i32)> = (self.by_locus.iter())
+            .flat_map(|(chrom, on)| on.keys().map(|&pos| (chrom.clone(), pos)))
+            .collect();
         let index = |c: &str| self.dictionary.iter().position(|d| d.name == c);
         loci.sort_by(|a, b| index(&a.0).cmp(&index(&b.0)).then(a.1.cmp(&b.1)));
         loci
@@ -517,7 +498,7 @@ pub enum Evidence {
     /// `HaplotypeProbabilitiesFromContaminatorSequence`: nine models, by the contaminant's
     /// genotype and then the main sample's, kept apart until the likelihoods are read.
     Contaminator {
-        map: [[f64; 3]; 3],
+        map: Box<[[f64; 3]; 3]>,
         contamination: f64,
         obs1: i32,
         obs2: i32,
@@ -525,12 +506,10 @@ pub enum Evidence {
     },
 }
 
-/// One block's evidence, with its block's priors and representative SNP to hand.
+/// One block's evidence, with its block to hand.
 #[derive(Debug, Clone)]
 pub struct Probs {
-    pub block: usize,
-    pub priors: [f64; 3],
-    pub first: Arc<Snp>,
+    pub block: Arc<Block>,
     pub evidence: Evidence,
 }
 
@@ -550,9 +529,7 @@ impl Probs {
 
     pub fn with(map: &HaplotypeMap, block: usize, evidence: Evidence) -> Probs {
         Probs {
-            block,
-            priors: map.blocks[block].frequencies,
-            first: map.blocks[block].first.clone(),
+            block: map.blocks[block].clone(),
             evidence,
         }
     }
@@ -567,9 +544,7 @@ impl Probs {
             (ll[2] - m).max(cap),
         ];
         Probs {
-            block: self.block,
-            priors: self.priors,
-            first: self.first.clone(),
+            block: self.block.clone(),
             evidence: Evidence::Capped {
                 ll: normalized_log_likelihoods(floored),
             },
@@ -599,8 +574,9 @@ impl Probs {
                 for c in 0..3 {
                     let mut terms = [0.0; 3];
                     for m in 0..3 {
-                        terms[m] =
-                            jmath::math::log(self.priors[m]) / jmath::math::log(10.0) + map[c][m];
+                        terms[m] = jmath::math::log(self.block.frequencies[m])
+                            / jmath::math::log(10.0)
+                            + map[c][m];
                     }
                     ll[c] = log10_math_sum(terms);
                 }
@@ -617,9 +593,9 @@ impl Probs {
     fn shifted_log_posterior(&self) -> [f64; 3] {
         let ll = self.log_likelihoods();
         [
-            ll[0] + jmath::math::log10(self.priors[0]),
-            ll[1] + jmath::math::log10(self.priors[1]),
-            ll[2] + jmath::math::log10(self.priors[2]),
+            ll[0] + jmath::math::log10(self.block.frequencies[0]),
+            ll[1] + jmath::math::log10(self.block.frequencies[1]),
+            ll[2] + jmath::math::log10(self.block.frequencies[2]),
         ]
     }
 
@@ -637,9 +613,9 @@ impl Probs {
     pub fn posterior_likelihoods(&self) -> [f64; 3] {
         let l = self.likelihoods();
         [
-            l[0] * self.priors[0],
-            l[1] * self.priors[1],
-            l[2] * self.priors[2],
+            l[0] * self.block.frequencies[0],
+            l[1] * self.block.frequencies[1],
+            l[2] * self.block.frequencies[2],
         ]
     }
 
@@ -647,7 +623,7 @@ impl Probs {
     pub fn representative(&self) -> &Snp {
         match &self.evidence {
             Evidence::Genotype { snp, .. } => snp,
-            _ => &self.first,
+            _ => &self.block.first,
         }
     }
 
@@ -870,7 +846,7 @@ impl Probs {
 
     /// `shiftedLogEvidenceProbability`.
     pub fn shifted_log_evidence(&self) -> f64 {
-        self.shifted_log_evidence_using(self.priors)
+        self.shifted_log_evidence_using(self.block.frequencies)
     }
 
     /// `shiftedLogEvidenceProbabilityGivenOtherEvidence`.
@@ -914,12 +890,12 @@ impl NormalGivenTumor<'_> {
 
     fn posterior_likelihoods(&self) -> [f64; 3] {
         let l = self.likelihoods();
-        let p = self.tumor.priors;
+        let p = self.tumor.block.frequencies;
         [l[0] * p[0], l[1] * p[1], l[2] * p[2]]
     }
 
     pub fn shifted_log_evidence(&self) -> f64 {
-        log_evidence(self.likelihoods(), self.tumor.priors)
+        log_evidence(self.likelihoods(), self.tumor.block.frequencies)
     }
 
     pub fn shifted_log_evidence_given(&self, other: &Probs) -> f64 {
@@ -938,7 +914,8 @@ pub struct Fingerprint {
     pub sample: Option<String>,
     pub source: Option<String>,
     pub info: Option<String>,
-    pub blocks: BTreeMap<BlockKey, Probs>,
+    /// Each block's evidence at its [`Block::rank`]; empty where no block has any.
+    blocks: Vec<Option<Probs>>,
 }
 
 impl Fingerprint {
@@ -947,22 +924,55 @@ impl Fingerprint {
             sample,
             source,
             info,
-            blocks: BTreeMap::new(),
+            blocks: Vec::new(),
         }
     }
 
+    /// `put`: the evidence replaces what its block had.
     pub fn add(&mut self, map: &HaplotypeMap, probs: Probs) {
-        self.blocks.insert(map.blocks[probs.block].key(), probs);
+        if self.blocks.is_empty() {
+            self.blocks = vec![None; map.blocks.len()];
+        }
+        let rank = probs.block.rank;
+        self.blocks[rank] = Some(probs);
+    }
+
+    /// The evidence there is, in the blocks' order.
+    pub fn values(&self) -> impl Iterator<Item = &Probs> {
+        self.blocks.iter().flatten()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.blocks.is_empty()
+    }
+
+    /// What `block` has.
+    pub fn get_mut(&mut self, block: &Block) -> Option<&mut Probs> {
+        self.blocks.get_mut(block.rank)?.as_mut()
+    }
+
+    /// The same blocks with other evidence.
+    pub fn with_evidence(&self, change: impl FnMut(&Probs) -> Probs) -> Fingerprint {
+        let mut change = change;
+        Fingerprint {
+            blocks: (self.blocks.iter())
+                .map(|probs| probs.as_ref().map(&mut change))
+                .collect(),
+            ..Fingerprint::new(self.sample.clone(), self.source.clone(), self.info.clone())
+        }
     }
 
     /// `merge`.
     pub fn merge(&mut self, other: &Fingerprint) {
-        for (key, theirs) in &other.blocks {
-            match self.blocks.get_mut(key) {
-                Some(mine) => mine.merge(theirs),
-                None => {
-                    self.blocks.insert(key.clone(), theirs.clone());
-                }
+        if self.blocks.is_empty() {
+            self.blocks = other.blocks.clone();
+            return;
+        }
+        for (mine, theirs) in self.blocks.iter_mut().zip(&other.blocks) {
+            match (mine, theirs) {
+                (Some(mine), Some(theirs)) => mine.merge(theirs),
+                (mine @ None, theirs) => *mine = theirs.clone(),
+                (Some(_), None) => {}
             }
         }
     }
@@ -1153,12 +1163,8 @@ pub fn calculate_match_results(
 ) -> MatchResults {
     let mut loci: Vec<LocusResult> = Vec::new();
     let (mut no_swap, mut swap, mut tn, mut nt) = (0.0, 0.0, 0.0, 0.0);
-    // Both maps are in key order, so the observed block for each expected key is found by
-    // walking them together, as `get` would find it.
-    let mut observed_blocks = observed.blocks.iter().peekable();
-    for (key, probs2) in &expected.blocks {
-        while observed_blocks.next_if(|(k, _)| *k < key).is_some() {}
-        let Some((_, probs1)) = observed_blocks.next_if(|(k, _)| *k == key) else {
+    for pair in observed.blocks.iter().zip(&expected.blocks) {
+        let (Some(probs1), Some(probs2)) = pair else {
             continue;
         };
         let tumor1 = NormalGivenTumor {
@@ -1223,8 +1229,8 @@ pub fn calculate_match_results(
 
 /// What [`calculate_match_results`] reads of one block's evidence when it has some, worked out
 /// once for a fingerprint that is compared many times.
-pub struct BlockTerms<'f> {
-    key: &'f BlockKey,
+pub struct BlockTerms {
+    rank: usize,
     likelihoods: [f64; 3],
     posterior_likelihoods: [f64; 3],
     shifted_log_evidence: f64,
@@ -1234,17 +1240,16 @@ pub struct BlockTerms<'f> {
 }
 
 /// [`BlockTerms`] of every block with evidence, in the fingerprint's block order.
-pub fn block_terms(fp: &Fingerprint, p_loh: f64) -> Vec<BlockTerms<'_>> {
-    fp.blocks
-        .iter()
-        .filter(|(_, probs)| probs.has_evidence())
-        .map(|(key, probs)| {
+pub fn block_terms(fp: &Fingerprint, p_loh: f64) -> Vec<BlockTerms> {
+    fp.values()
+        .filter(|probs| probs.has_evidence())
+        .map(|probs| {
             let tumor = NormalGivenTumor {
                 tumor: probs,
                 p_loh,
             };
             BlockTerms {
-                key,
+                rank: probs.block.rank,
                 likelihoods: probs.likelihoods(),
                 posterior_likelihoods: probs.posterior_likelihoods(),
                 shifted_log_evidence: probs.shifted_log_evidence(),
@@ -1266,10 +1271,10 @@ pub fn calculate_match_lods(
     let (mut no_swap, mut swap, mut tn, mut nt) = (0.0, 0.0, 0.0, 0.0);
     let mut at = 0;
     for two in expected {
-        while at < observed.len() && observed[at].key < two.key {
+        while at < observed.len() && observed[at].rank < two.rank {
             at += 1;
         }
-        let Some(one) = observed.get(at).filter(|one| one.key == two.key) else {
+        let Some(one) = observed.get(at).filter(|one| one.rank == two.rank) else {
             continue;
         };
         no_swap += log_evidence(one.likelihoods, two.posterior_likelihoods);
@@ -1401,7 +1406,7 @@ pub fn load_vcf_fingerprints(
             for (sample, from_likelihoods, probs) in
                 vc_probs(map, &fingerprints, &v, genotyping_error_rate)
             {
-                let held = &mut ranks[sample][probs.block];
+                let held = &mut ranks[sample][probs.block.rank];
                 let wins = match (*held, from_likelihoods) {
                     (None, _) | (Some((false, _)), true) => true,
                     (Some((true, rank)), true) => hi > rank,
@@ -1504,7 +1509,7 @@ fn add_from_vc(
 ) {
     for (at, from_likelihoods, probs) in vc_probs(map, fingerprints, ctx, error_rate) {
         let fp = &mut fingerprints[at].1;
-        if from_likelihoods || !fp.blocks.contains_key(&map.blocks[probs.block].key()) {
+        if from_likelihoods || fp.get_mut(&probs.block).is_none() {
             fp.add(map, probs);
         }
     }
@@ -1735,6 +1740,14 @@ pub fn fingerprint_sam_file(
     fingerprint_sam_input(input, path, map, options, random, make, add)
 }
 
+/// A read name as 128 bits, which no two names of a file share.
+type NameHash = [u64; 2];
+
+fn hash_name(name: &str) -> NameHash {
+    use std::hash::BuildHasher;
+    [1, 2].map(|seed| foldhash::quality::FixedState::with_seed(seed).hash_one(name))
+}
+
 /// [`fingerprint_sam_file`] on an input already opened from `path`.
 pub fn fingerprint_sam_input(
     input: crate::bam_stream::Input,
@@ -1745,7 +1758,6 @@ pub fn fingerprint_sam_input(
     make: &dyn Fn(&HaplotypeMap, usize) -> Probs,
     add: &dyn Fn(&mut Probs, &Snp, u8, u8),
 ) -> Result<Vec<(IdDetails, Fingerprint)>, String> {
-    use htsjdk_bam::tag::{Tag, TagValue};
     let (header, records) = input.into_parts();
     let dictionary: Vec<Sequence> = header
         .sequences
@@ -1808,24 +1820,26 @@ pub fn fingerprint_sam_input(
     // base-quality cutoff. Only the reads that show a base are kept: their name and read group.
     let mut piles: Vec<Vec<Observed>> = (0..loci.len()).map(|_| Vec::new()).collect();
     // shortcut: u32 read numbers, so at most 4G reads that show a base; widen if one ever has more.
-    let mut reads: Vec<(Box<str>, Option<usize>)> = Vec::new();
-    for r in records {
+    let mut reads: Vec<(NameHash, Option<u32>)> = Vec::new();
+    // The names of the reads with no group of the header's, which a refusal prints.
+    let mut ungrouped: foldhash::HashMap<u32, Box<str>> = foldhash::HashMap::default();
+    let mut look = |r: &htsjdk_bam::record::BamRecord| {
         let filtered = if options.allow_duplicates {
             r.flags & 0x100 != 0
         } else {
             r.flags & (0x100 | 0x800 | 0x400) != 0
         };
         if filtered || r.flags & 0x4 != 0 || r.mapping_quality < options.min_mapping_quality {
-            continue;
+            return;
         }
         let Some(&on) = usize::try_from(r.reference_index)
             .ok()
             .and_then(|i| by_reference.get(i))
         else {
-            continue;
+            return;
         };
         if on.is_empty() {
-            continue;
+            return;
         }
         let read = reads.len() as u32;
         let mut shown = false;
@@ -1863,14 +1877,38 @@ pub fn fingerprint_sam_input(
         }
         if shown {
             // The header's read group, by its place, which is its place among `groups` too.
-            let read_group = match r.tags.find(Tag::new(b"RG")).as_deref() {
-                Some(TagValue::Str(id)) => header.read_groups.iter().position(|g| g.id == *id),
-                _ => None,
-            };
-            reads.push((r.read_name.into_boxed_str(), read_group));
+            let read_group = r.tags.with_str(htsjdk_bam::tag::Tag::new(b"RG"), |id| {
+                header.read_groups.iter().position(|g| Some(&*g.id) == id)
+            });
+            if read_group.is_none() {
+                ungrouped.insert(read, r.read_name.as_str().into());
+            }
+            reads.push((hash_name(&r.read_name), read_group.map(|at| at as u32)));
+        }
+    };
+    // `SamLocusIterator` reads an indexed file by its regions; the filters above stand either way.
+    // It costs more a record than the whole file does, so only for a part of it.
+    let index = |c: &str| dictionary.iter().position(|d| d.name == c);
+    let regions: Vec<(i32, i32, i32)> = (loci.iter())
+        .filter_map(|(contig, pos)| Some((index(contig)? as i32, *pos, *pos)))
+        .collect();
+    let query = (matches!(records, crate::bam_stream::Records::Stream(..)))
+        .then(|| crate::bam_query::Query::open(path, &header, &regions))
+        .flatten()
+        .filter(|query| {
+            let whole = std::fs::metadata(path).map_or(0, |file| file.len());
+            query.compressed_bytes() < whole / 2
+        });
+    match query {
+        Some(query) => query.for_each(|record| look(&record)),
+        None => {
+            let mut records = records.lend();
+            while let Some(record) = records.next_record() {
+                look(record);
+            }
         }
     }
-    let mut used: foldhash::HashSet<&str> = foldhash::HashSet::default();
+    let mut used: foldhash::HashSet<NameHash> = foldhash::HashSet::default();
     let mut found = false;
     for ((contig, pos), pile) in loci.iter().zip(&piles) {
         let (block, snp) = map.at(contig, *pos).expect("a map locus");
@@ -1882,10 +1920,11 @@ pub fn fingerprint_sam_input(
         };
         for i in chosen {
             let rec = &pile[i];
-            let (name, rg) = &reads[rec.read as usize];
+            let (name, rg) = reads[rec.read as usize];
             if rg.is_none() && !groups.iter().any(|(g, _, _)| g.is_none()) {
                 if options.strict {
                     // `createUnknownFP` logs the exception before it throws it.
+                    let name = &ungrouped[&rec.read];
                     let message = format!("Found read with no readgroup: {name} in file: {path}");
                     crate::vcf_io::log_error("FingerprintChecker", &message);
                     return Err(format!("picard.PicardException: {message}"));
@@ -1899,14 +1938,16 @@ pub fn fingerprint_sam_input(
             found = true;
             if used.insert(name) {
                 let at = match rg {
-                    Some(at) => *at,
+                    Some(at) => at as usize,
                     None => groups
                         .iter()
                         .position(|(g, _, _)| g.is_none())
                         .expect("known"),
                 };
-                let key = map.blocks[block].key();
-                let probs = groups[at].2.blocks.get_mut(&key).expect("every block");
+                let probs = groups[at]
+                    .2
+                    .get_mut(&map.blocks[block])
+                    .expect("every block");
                 let base = rec.base.expect("a read base at every aligned offset");
                 add(probs, snp, base.to_ascii_uppercase(), rec.quality);
             }
@@ -2048,7 +2089,7 @@ mod tests {
             let fingerprints =
                 load_vcf_fingerprints(path.to_str().unwrap(), &map, None, 0.01).unwrap();
             assert_eq!(fingerprints.len(), 1);
-            format!("{:?}", fingerprints[0].1.blocks)
+            format!("{:?}", fingerprints[0].1.values().collect::<Vec<_>>())
         };
         let gvcf = blocks(
             "g.vcf",

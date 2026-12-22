@@ -409,14 +409,7 @@ fn fingerprint_files_inserted(
     let cap = -options.max_effect_of_each_haplotype_block;
     Ok(concurrent
         .into_iter()
-        .map(|(details, fp)| {
-            let mut capped =
-                Fingerprint::new(fp.sample.clone(), fp.source.clone(), fp.info.clone());
-            for (key, probs) in &fp.blocks {
-                capped.blocks.insert(key.clone(), probs.capped(cap));
-            }
-            (details, capped)
-        })
+        .map(|(details, fp)| (details, fp.with_evidence(|probs| probs.capped(cap))))
         .collect())
 }
 
@@ -700,7 +693,7 @@ pub fn run(options: &Options) -> Result<Outcome, String> {
         let mut lods = vec![vec![0.0; rhs.len()]; lhs.len()];
         // Every comparison is independent: computed on all cores, then taken in order, with each
         // side's per-block terms worked out once rather than once per pair.
-        fn terms(list: &[(IdDetails, Fingerprint)], p_loh: f64) -> Vec<Vec<BlockTerms<'_>>> {
+        fn terms(list: &[(IdDetails, Fingerprint)], p_loh: f64) -> Vec<Vec<BlockTerms>> {
             list.par_iter()
                 .map(|(_, fp)| block_terms(fp, p_loh))
                 .collect()
@@ -820,8 +813,8 @@ pub fn run(options: &Options) -> Result<Outcome, String> {
                     unexpected += 1;
                     continue;
                 };
-                if lfp.blocks.is_empty() || rfp.blocks.is_empty() {
-                    errors.push(format!("sample {sample} from {} group was not fingerprinted.  Probably there are no reads/variants at fingerprinting sites.", if lfp.blocks.is_empty() { "LEFT" } else { "RIGHT" }));
+                if lfp.is_empty() || rfp.is_empty() {
+                    errors.push(format!("sample {sample} from {} group was not fingerprinted.  Probably there are no reads/variants at fingerprinting sites.", if lfp.is_empty() { "LEFT" } else { "RIGHT" }));
                     unexpected += 1;
                 }
                 let results = calculate_match_results(

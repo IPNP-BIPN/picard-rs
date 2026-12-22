@@ -69,36 +69,26 @@ fn round(values: &[f64]) -> Vec<i64> {
 
 /// `randomizeFingerprint`: each block's log-likelihoods permuted, as genotype likelihoods.
 fn randomized(fp: &Fingerprint, rng: &mut MersenneTwister) -> Fingerprint {
-    let mut out = Fingerprint::new(None, None, None);
-    // In key order, so the map is built in one pass rather than by insertion.
-    out.blocks = fp
-        .blocks
-        .iter()
-        .map(|(key, hp)| {
-            let ll = hp.log_likelihoods();
-            let permutation = next_permutation(rng, 3);
-            let mut permuted = [0.0; 3];
-            for (i, source) in permutation.iter().enumerate() {
-                permuted[i] = ll[*source];
-            }
-            let probs = Probs {
-                block: hp.block,
-                priors: hp.priors,
-                first: hp.first.clone(),
-                evidence: Evidence::GenotypeLikelihoods {
-                    ll: normalized_log_likelihoods(permuted),
-                },
-            };
-            (key.clone(), probs)
-        })
-        .collect();
-    out
+    fp.with_evidence(|hp| {
+        let ll = hp.log_likelihoods();
+        let permutation = next_permutation(rng, 3);
+        let mut permuted = [0.0; 3];
+        for (i, source) in permutation.iter().enumerate() {
+            permuted[i] = ll[*source];
+        }
+        Probs {
+            block: hp.block.clone(),
+            evidence: Evidence::GenotypeLikelihoods {
+                ll: normalized_log_likelihoods(permuted),
+            },
+        }
+    })
 }
 
 /// `getFingerprintMetrics`.
 fn metrics(map: &HaplotypeMap, fp: &Fingerprint) -> Row {
     let mut rng = MersenneTwister::new(42);
-    let probs: Vec<&Probs> = fp.blocks.values().collect();
+    let probs: Vec<&Probs> = fp.values().collect();
     let sum3 = |f: &dyn Fn(&Probs) -> [f64; 3]| -> [f64; 3] {
         let mut total = [0.0; 3];
         for (i, p) in probs.iter().enumerate() {
@@ -114,7 +104,7 @@ fn metrics(map: &HaplotypeMap, fp: &Fingerprint) -> Row {
         total
     };
     let counts = sum3(&|p| p.posterior_probabilities());
-    let expected = sum3(&|p| p.priors);
+    let expected = sum3(&|p| p.block.frequencies);
     let hom_vs_het_expect = [expected[0] + expected[2], expected[1]];
     let hom_vs_het_counts = [counts[0] + counts[2], counts[1]];
     let hom_expect = [expected[0], expected[2]];

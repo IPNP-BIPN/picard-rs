@@ -103,6 +103,14 @@ impl Query {
         })
     }
 
+    /// How much of the file its chunks are.
+    pub fn compressed_bytes(&self) -> u64 {
+        let chunks = self.chunks.as_slice().iter();
+        chunks
+            .map(|chunk| (chunk.end >> 16) - (chunk.start >> 16))
+            .sum()
+    }
+
     fn next_record(&mut self) -> std::io::Result<Option<BamRecord>> {
         // A chunk also ends where the data does, should an index point past the last record.
         while u64::from(self.reader.virtual_position()) >= self.end
