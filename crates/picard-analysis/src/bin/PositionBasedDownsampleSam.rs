@@ -92,10 +92,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (header, records) = opened.into_parts();
     // The first of the tool's two passes, which keeps only each tile's extent. Every record is
     // still read, as before, so one past STOP_AFTER fails the run as it did.
+    let mut records = records.keeping_tags(&[]).lend();
+    let located = std::iter::from_fn(|| Some(locate(&records.next_record()?.read_name)));
     let tiles = tile_extents(
-        records
+        located
             .enumerate()
-            .filter_map(|(index, record)| (index < limit).then(|| locate(&record.read_name))),
+            .filter_map(|(index, location)| (index < limit).then_some(location)),
     );
 
     // `checkProgramRecords`, before either pass: a file this tool has already downsampled is
@@ -127,19 +129,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .1;
     let mut out = Output::create(&output, &header, false)?;
     let selector = CircleSelector::new(fraction);
-    for (index, mut record) in records.enumerate() {
-        if index >= limit {
+    let mut records = records.keeping_tags(&[]).lend_encoded(out.takes_encoded());
+    let mut index = 0;
+    while let Some(read) = records.next_encoded() {
+        index += 1;
+        if index > limit {
             continue;
         }
-        let location = locate(&record.read_name);
+        let location = locate(&read.record.read_name);
         let tile = tiles.get(&location.tile).copied().unwrap_or_default();
         if !selector.select(&location, &tile) {
             continue;
         }
         if remove_duplicate_information {
-            record.flags &= !DUPLICATE_READ;
+            read.record.flags &= !DUPLICATE_READ;
         }
-        out.write(&record)?;
+        out.write_as_read(&read)?;
     }
     // `cram_output::write`: a CRAM takes `CREATE_INDEX` from the command line, a BAM no index.
     out.finish_create_index()?;

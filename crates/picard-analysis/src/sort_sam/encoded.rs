@@ -939,6 +939,16 @@ impl<W: Write> EncodedBamWriter<W> {
         addresses.forget_before(self.pending.front().map_or(self.written, |p| p.from));
     }
 
+    /// [`Self::write`] of the bytes [`crate::bam_edit::Editor`] wrote for `record`.
+    pub fn write_edited(&mut self, bytes: &[u8], record: &BamRecord) -> io::Result<()> {
+        self.write(Encoded {
+            bytes,
+            hit: None,
+            // Only an index asks for it.
+            end: self.indexer.as_ref().map_or(0, |_| record.alignment_end()),
+        })
+    }
+
     /// `BamWriter::write`, from the record: its bytes, its index entry and its error.
     pub fn write_record(&mut self, record: &BamRecord) -> Result<(), WriteError> {
         let mut bytes = std::mem::take(&mut self.scratch);
@@ -1070,7 +1080,12 @@ pub fn bin_zero(reference_lengths: &[i32], reference_index: i32) -> bool {
     usize::try_from(reference_index)
         .ok()
         .and_then(|i| reference_lengths.get(i))
-        .is_some_and(|&length| length > bin::BIN_GENOMIC_SPAN)
+        .is_some_and(|&length| too_long_for_a_bin(length))
+}
+
+/// Whether the records of a reference of that length are written with a bin of 0.
+pub fn too_long_for_a_bin(length: i32) -> bool {
+    length > bin::BIN_GENOMIC_SPAN
 }
 
 #[cfg(test)]

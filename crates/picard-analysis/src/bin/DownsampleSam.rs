@@ -70,7 +70,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (keep, records) = if strategy == Strategy::ConstantMemory {
         (None, records)
     } else {
-        let names: Vec<String> = records.map(|r| r.read_name).collect();
+        let (mut records, mut names) = (records.keeping_tags(&[]).lend(), Vec::new());
+        while let Some(record) = records.next_record() {
+            names.push(record.read_name.clone());
+        }
         let keep = match keep_flags(&names, strategy, probability, accuracy, seed) {
             Ok(keep) => keep,
             Err(thrown) => {
@@ -90,15 +93,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut collector = metrics_file
         .as_ref()
         .map(|_| QualityYieldMetricsCollector::new(Options::default()));
-    for (index, record) in records.enumerate() {
+    let mut index = 0;
+    let mut records = records.keeping_tags(&[]).lend_encoded(out.takes_encoded());
+    while let Some(read) = records.next_encoded() {
+        let record = &*read.record;
         let kept = match &keep {
             Some(keep) => keep[index],
             None => keeps(&record.read_name),
         };
+        index += 1;
         if kept {
-            out.write(&record)?;
+            out.write_as_read(&read)?;
             if let Some(collector) = &mut collector {
-                collector.accept(&record);
+                collector.accept(record);
             }
         }
     }

@@ -89,7 +89,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if !cram_input && options.total_reads_in_input >= 0 {
         // Picard counts the records in a pass of its own, unless it is told how many there are.
         let (counted, records) = if options.total_reads_in_input == 0 {
-            let counted = records.count() as i64;
+            let (mut records, mut counted) = (records.keeping_tags(&[]).lend(), 0);
+            while records.next_record().is_some() {
+                counted += 1;
+            }
             let again = picard_analysis::bam_stream::Input::reopen(&input, streamed)?;
             (counted, again.into_parts().1)
         } else {
@@ -99,13 +102,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let dir = OutputDir::create(&output)?;
         let mut out = Output::create(&shard_path(0), &header, false)?;
         let mut written = 1;
-        for record in records {
-            if shards.starts_new(&record) {
+        let to_bam = out.takes_encoded();
+        let mut records = records.keeping_tags(&[]).lend_encoded(to_bam);
+        while let Some(read) = records.next_encoded() {
+            if shards.starts_new(read.record) {
                 out.finish(false, create_index)?;
                 out = Output::create(&shard_path(written), &header, false)?;
                 written += 1;
             }
-            out.write(&record)?;
+            out.write_as_read(&read)?;
         }
         out.finish(false, create_index)?;
         dir.keep();

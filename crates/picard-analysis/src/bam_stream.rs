@@ -200,9 +200,7 @@ impl Input {
     /// cannot vouch for is decoded whole, as before. For a tool that writes no record: see
     /// [`decode_over`].
     pub fn keeping_tags(mut self, keep: &'static [&'static [u8; 2]]) -> Input {
-        if let Records::Stream(streaming, _) = &mut self.records {
-            streaming.keep = Some(keep);
-        }
+        self.records = self.records.keeping_tags(keep);
         self
     }
 
@@ -241,11 +239,22 @@ pub enum Records {
 /// The inflated stream of a BAM file, as every pass over one reads it.
 type FileStream = RecordStream<MultithreadedInflater<Blocks<BufReader<File>>>>;
 
-/// Records, each with whether it passes validation in silence.
-type Batch = Vec<(BamRecord, bool)>;
+/// Records, and the bytes they were read from where the tool writes those: [`Records::lend_encoded`].
+#[derive(Default)]
+struct Batch {
+    records: Vec<Decoded>,
+    raw: Vec<u8>,
+}
 
-/// A batch's records, and whether the batch decoded whole.
-type Decoded = (Batch, bool);
+/// A record of a [`Batch`].
+#[derive(Default)]
+struct Decoded {
+    record: BamRecord,
+    /// Whether it passes validation in silence.
+    passes: bool,
+    /// Where its bytes are in [`Batch::raw`], if a writer would write them for it.
+    raw: Option<(usize, usize)>,
+}
 
 /// The batches a [`Streaming`]'s tool is done with, which its decoding threads fill again.
 type Used = Arc<Mutex<Vec<Batch>>>;
@@ -253,7 +262,8 @@ type Used = Arc<Mutex<Vec<Batch>>>;
 /// What the cutting thread hands a [`Streaming`], in the stream's order.
 enum Piece {
     /// A batch a decoding thread is working on, or has finished.
-    Batch(mpsc::Receiver<Decoded>),
+    /// It answers the batch's records, and whether the batch decoded whole.
+    Batch(mpsc::Receiver<(Batch, bool)>),
     Records(Batch),
     /// The stream ended there, as the whole-file read would have (`true`) or otherwise.
     End(bool),
@@ -315,6 +325,8 @@ pub struct Streaming {
     keep: Option<&'static [&'static [u8; 2]]>,
     /// Whether the records are lent and not given: [`Records::lend`].
     lending: bool,
+    /// Whether they are lent with their bytes: [`Records::lend_encoded`].
+    encoded: bool,
 }
 
 impl Streaming {
@@ -322,7 +334,7 @@ impl Streaming {
         Streaming {
             unstarted: Some((stream, validator)),
             pieces: None,
-            current: Vec::new(),
+            current: Batch::default(),
             at: 0,
             used: Used::default(),
             whole: true,
@@ -330,6 +342,7 @@ impl Streaming {
             handed: 0,
             keep: None,
             lending: false,
+            encoded: false,
         }
     }
 
@@ -344,13 +357,14 @@ impl Streaming {
                 validator,
                 keep: self.keep,
                 over: self.lending || self.keep.is_some(),
+                encoded: self.encoded,
                 used: self.used.clone(),
             };
             std::thread::spawn(move || decode_ahead(stream, how, send));
             self.pieces = Some(pieces);
         }
         loop {
-            if self.at < self.current.len() {
+            if self.at < self.current.records.len() {
                 self.at += 1;
                 self.handed += 1;
                 return Ok(true);
@@ -370,7 +384,7 @@ impl Streaming {
                     }
                     Err(_) => {
                         self.whole = false;
-                        Vec::new()
+                        Batch::default()
                     }
                 },
                 Ok(Piece::Records(records)) => records,
@@ -385,7 +399,7 @@ impl Streaming {
             };
             self.at = 0;
             let done = std::mem::replace(&mut self.current, next);
-            if let (true, Ok(mut used)) = (done.capacity() > 0, self.used.lock()) {
+            if let (true, Ok(mut used)) = (done.records.capacity() > 0, self.used.lock()) {
                 used.push(done);
             }
         }
@@ -399,11 +413,13 @@ struct Decoding {
     keep: Option<&'static [&'static [u8; 2]]>,
     /// Whether [`decode_over`] may read the records.
     over: bool,
+    /// Whether the records go with their bytes.
+    encoded: bool,
     used: Used,
 }
 
 /// A batch for a decoding thread: its bytes, how to decode them, and where to answer.
-type DecodeJob = (Vec<u8>, Arc<Decoding>, mpsc::SyncSender<Decoded>);
+type DecodeJob = (Vec<u8>, Arc<Decoding>, mpsc::SyncSender<(Batch, bool)>);
 
 /// Where to send a batch to be decoded. The threads are the process's and not an input's: a tool
 /// that reads several inputs otherwise holds more threads than cores, and pays in context switches.
@@ -421,30 +437,33 @@ fn decoders() -> &'static mpsc::Sender<DecodeJob> {
                     return;
                 };
                 let batch = how.used.lock().ok().and_then(|mut used| used.pop());
-                let decoded = decode_batch(&raw, &how, batch.unwrap_or_default());
-                CUT.give(raw);
-                let _ = answer.send(decoded);
+                let _ = answer.send(decode_batch(raw, &how, batch.unwrap_or_default()));
             });
         }
         jobs
     })
 }
 
-/// The records of `raw`, decoded over those `records` holds.
-fn decode_batch(raw: &[u8], how: &Decoding, mut records: Batch) -> Decoded {
+/// The records of `raw`, decoded over those `batch` holds, and whether all of it decoded.
+fn decode_batch(mut raw: Vec<u8>, how: &Decoding, mut batch: Batch) -> (Batch, bool) {
     // The batch is cut at the lengths its records declare, so it can say how many it holds.
-    records.reserve_exact(records_in(raw).saturating_sub(records.len()));
+    let records = &mut batch.records;
+    records.reserve_exact(records_in(&raw).saturating_sub(records.len()));
     let (mut at, mut count) = (0, 0);
     let mut scratch = Vec::new();
     while at < raw.len() {
         if records.len() == count {
             records.push(Default::default());
         }
-        let (record, passes) = &mut records[count];
+        let decoded = &mut records[count];
+        let record = &mut decoded.record;
         let light = how
             .over
             .then(|| decode_over(&raw[at..], how, &mut scratch, record))
-            .flatten();
+            .flatten()
+            // One that goes without its bytes is written from the record, which takes all of it.
+            .filter(|used| !how.encoded || settle_bytes(&mut raw[at..at + used], record));
+        decoded.raw = light.filter(|_| how.encoded).map(|used| (at, at + used));
         let Some(used) = light.or_else(|| {
             let (whole, used) = BamRecord::decode(&raw[at..]).ok()??;
             *record = whole;
@@ -452,13 +471,46 @@ fn decode_batch(raw: &[u8], how: &Decoding, mut records: Batch) -> Decoded {
         }) else {
             break;
         };
-        *passes = how.validator.passes(record);
+        decoded.passes = how.validator.passes(record);
         count += 1;
         at += used;
     }
     records.truncate(count);
     // A batch holds whole records only, so anything left did not decode.
-    (records, at == raw.len())
+    let whole = at == raw.len();
+    CUT.give(if how.encoded {
+        std::mem::replace(&mut batch.raw, raw)
+    } else {
+        raw
+    });
+    (batch, whole)
+}
+
+/// Whether `bytes`, which [`decode_over`] read `record` from, are what encoding the record read
+/// whole would write, once they have the bin it would compute: all else is written back as it was
+/// read, unless the name has no NUL or a read of an odd length has something after its last base.
+fn settle_bytes(bytes: &mut [u8], record: &BamRecord) -> bool {
+    let name = FIXED + usize::from(bytes[12]);
+    let read_len = record.read_bases.len();
+    let last_base = name + 4 * record.cigar.elements.len() + read_len / 2;
+    let Some(bin) = indexing_bin(record) else {
+        return false;
+    };
+    bytes[14..16].copy_from_slice(&bin.to_le_bytes());
+    bytes[12] != 0
+        && bytes[name - 1] == 0
+        && (read_len.is_multiple_of(2) || bytes[last_base] & 0x0F == 0)
+}
+
+/// The bin `BAMRecordCodec.encode` computes for a record, if there is one for it.
+pub fn indexing_bin(record: &BamRecord) -> Option<u16> {
+    use htsjdk_bam::bin;
+    if record.alignment_start == bin::NO_ALIGNMENT_START {
+        return Some(0);
+    }
+    let end = record.alignment_end();
+    let bin = bin::compute_indexing_bin(record.alignment_start, end).ok()?;
+    Some(bin as u16)
 }
 
 /// Cuts `stream` for a [`Streaming`] into batches of whole records, and sends each in order as the
@@ -498,7 +550,16 @@ fn decode_ahead(mut stream: FileStream, how: Decoding, send: mpsc::SyncSender<Pi
         match stream.record() {
             Ok(Some(record)) => {
                 let passes = how.validator.passes(&record);
-                if send.send(Piece::Records(vec![(record, passes)])).is_err() {
+                let decoded = Decoded {
+                    record,
+                    passes,
+                    raw: None,
+                };
+                let batch = Batch {
+                    records: vec![decoded],
+                    raw: Vec::new(),
+                };
+                if send.send(Piece::Records(batch)).is_err() {
                     return;
                 }
             }
@@ -689,8 +750,8 @@ impl Records {
             Records::Cram(records) => return Ok(records.next()),
             Records::Stream(streaming, validator) => match streaming.advance() {
                 Ok(true) => {
-                    let (record, passed) = &mut streaming.current[streaming.at - 1];
-                    (Some(std::mem::take(record)), *passed)
+                    let taken = &mut streaming.current.records[streaming.at - 1];
+                    (Some(std::mem::take(&mut taken.record)), taken.passes)
                 }
                 Ok(false) => (None, false),
                 // The whole-file read answers: its error, or its records after the ones already
@@ -724,6 +785,14 @@ impl Records {
 }
 
 impl Records {
+    /// [`Input::keeping_tags`].
+    pub fn keeping_tags(mut self, keep: &'static [&'static [u8; 2]]) -> Records {
+        if let Records::Stream(streaming, _) = &mut self {
+            streaming.keep = Some(keep);
+        }
+        self
+    }
+
     /// The records lent one at a time, for a tool that looks at each and keeps none, nor writes one
     /// to a BAM ([`decode_over`] says why). The decoding threads read the next ones into those it is
     /// done with, so a run allocates the records of the batches in flight and no others.
@@ -733,35 +802,94 @@ impl Records {
         }
         Lent {
             records: self,
-            taken: BamRecord::default(),
+            taken: None,
         }
     }
+
+    /// The records lent with their bytes, for a tool that writes them to a BAM as they are, or with
+    /// other tags or fixed fields. `to_bam` is [`crate::stream_output::Output::takes_encoded`]:
+    /// where it is false the records are whole, whatever tags the tool keeps, to be written as any.
+    pub fn lend_encoded(mut self, to_bam: bool) -> Lent {
+        if let Records::Stream(streaming, _) = &mut self {
+            streaming.lending = to_bam;
+            streaming.encoded = to_bam;
+            streaming.keep = streaming.keep.filter(|_| to_bam);
+        }
+        Lent {
+            records: self,
+            taken: None,
+        }
+    }
+}
+
+/// A record of [`Records::lend_encoded`].
+pub struct AsRead<'a> {
+    /// Its fixed fields may be changed, and nothing else: [`crate::stream_output::Output`] says
+    /// what is written then.
+    pub record: &'a mut BamRecord,
+    /// What a BAM writer would write for it as it was read. Without them, `record` is whole.
+    pub(crate) bytes: Option<&'a [u8]>,
 }
 
 /// [`Records::lend`].
 pub struct Lent {
     records: Records,
     /// The record lent, where the input is one that gives them.
-    taken: BamRecord,
+    taken: Option<BamRecord>,
 }
 
 impl Lent {
     /// The next record, as [`Iterator::next`] on [`Records`] gives it.
     pub fn next_record(&mut self) -> Option<&BamRecord> {
-        let lent = match &mut self.records {
-            Records::Stream(streaming, _) => streaming.advance() == Ok(true),
-            _ => false,
-        };
-        if lent {
-            let Records::Stream(streaming, validator) = &mut self.records else {
-                unreachable!("only a stream lends");
-            };
-            let (record, passed) = &streaming.current[streaming.at - 1];
-            validate(validator.as_mut(), record, *passed);
-            return Some(record);
+        self.next_encoded().map(|lent| &*lent.record)
+    }
+
+    /// The next record with its bytes, if it is lent with them.
+    pub fn next_encoded(&mut self) -> Option<AsRead<'_>> {
+        self.advance().then(|| self.current())
+    }
+
+    /// Moves to the next record, if there is one.
+    pub fn advance(&mut self) -> bool {
+        if let Records::Stream(streaming, validator) = &mut self.records {
+            if streaming.advance() == Ok(true) {
+                let lent = &streaming.current.records[streaming.at - 1];
+                validate(validator.as_mut(), &lent.record, lent.passes);
+                return true;
+            }
         }
-        self.taken = self.records.next()?;
-        Some(&self.taken)
+        self.taken = self.records.next();
+        self.taken.is_some()
+    }
+
+    /// The record the last [`Self::advance`] moved to.
+    pub fn head(&self) -> &BamRecord {
+        match (&self.taken, &self.records) {
+            (Some(taken), _) => taken,
+            (None, Records::Stream(streaming, _)) => {
+                &streaming.current.records[streaming.at - 1].record
+            }
+            _ => unreachable!("advanced to a record"),
+        }
+    }
+
+    /// [`Self::head`], with its bytes if it is lent with them.
+    pub fn current(&mut self) -> AsRead<'_> {
+        match (&mut self.taken, &mut self.records) {
+            (Some(taken), _) => AsRead {
+                record: taken,
+                bytes: None,
+            },
+            (None, Records::Stream(streaming, _)) => {
+                let Batch { records, raw } = &mut streaming.current;
+                let lent = &mut records[streaming.at - 1];
+                AsRead {
+                    record: &mut lent.record,
+                    bytes: lent.raw.map(|(from, to)| &raw[from..to]),
+                }
+            }
+            _ => unreachable!("advanced to a record"),
+        }
     }
 }
 
@@ -1573,6 +1701,65 @@ mod tests {
         raw
     }
 
+    /// The bytes a record goes with are those a writer writes for it, whatever its bin was.
+    #[test]
+    fn the_bytes_lent_are_the_ones_the_record_is_encoded_to() {
+        let header = SamHeader::new();
+        let how = Decoding {
+            validator: Validator::new(&header, &[]),
+            keep: Some(&[]),
+            over: true,
+            encoded: true,
+            used: Used::default(),
+        };
+        let edited = |at: usize, value: u8| {
+            let mut raw = record_with(b"XBc\x01NMi\x01\0\0\0AZZa\0");
+            raw[at] = value;
+            raw
+        };
+        // As it is; another bin; unmapped but placed; no place.
+        let mut raws = vec![edited(14, 0), edited(14, 9), edited(18, 4), edited(8, 0)];
+        raws[3][8..12].fill(0xFF);
+        let name = 36 + usize::from(raws[0][12]);
+        let bases = name + 4 * usize::from(raws[0][16]);
+        let read_len = usize::from(raws[0][20]);
+        let quals = bases + read_len.div_ceil(2);
+        // No qualities; none at the first base only.
+        for end in [quals + read_len, quals + 1] {
+            let mut raw = edited(14, 0);
+            raw[quals..end].fill(0xFF);
+            raws.push(raw);
+        }
+        let batch = raws.concat();
+        let ends = |batch: &Batch| batch.records.iter().map(|r| r.raw).collect::<Vec<_>>();
+        let (lent, whole) = decode_batch(batch, &how, Batch::default());
+        assert!(whole);
+        for (raw, place) in raws.iter().zip(ends(&lent)) {
+            let (from, to) = place.expect("vouched for");
+            let record = BamRecord::decode(raw).unwrap().unwrap().0;
+            assert_eq!(lent.raw[from..to], record.encode().unwrap());
+        }
+
+        // Something after the last of an odd number of bases is not written back.
+        let mut odd = BamRecord::decode(&raws[0]).unwrap().unwrap().0;
+        odd.read_bases.pop();
+        odd.base_qualities.pop();
+        let mut raw = odd.encode().unwrap();
+        for (after, whole) in [(0, false), (5, true)] {
+            raw[bases + 1] |= after;
+            let (lent, _) = decode_batch(raw.clone(), &how, Batch::default());
+            assert_eq!(lent.records[0].raw.is_none(), whole);
+        }
+
+        // Nor is a name with no NUL: the record goes whole.
+        let (lent, _) = decode_batch(edited(name - 1, b'x'), &how, Batch::default());
+        assert_eq!(ends(&lent), [None]);
+        assert!(lent.records[0]
+            .record
+            .tags
+            .contains(htsjdk_bam::tag::Tag::new(b"AZ")));
+    }
+
     /// Only the kept tags decode, as the whole decode gives them, over whatever the record held; a
     /// block holding what only the whole decode answers for is left to it.
     #[test]
@@ -1585,6 +1772,7 @@ mod tests {
             validator: Validator::new(&header, &[]),
             keep: Some(&[b"OQ"]),
             over: true,
+            encoded: false,
             used: Used::default(),
         };
         let mut block = Vec::new();

@@ -9,12 +9,14 @@ use std::fs::File;
 use std::io::{self, BufWriter, Write};
 use std::sync::Mutex;
 
+use crate::bam_edit::{self, Editor, TagEdit};
+use crate::bam_stream::AsRead;
 use crate::build_bam_index::build_bam_index_from;
 use htsjdk_bam::header::SamHeader;
 use htsjdk_bam::record::BamRecord;
 use htsjdk_bam::writer::WriteError;
 
-use crate::sort_sam::encoded::{Encoded, EncodedBamWriter};
+use crate::sort_sam::encoded::{too_long_for_a_bin, Encoded, EncodedBamWriter};
 
 use crate::java_writer;
 
@@ -145,6 +147,10 @@ pub struct Output {
     path: String,
     sink: Option<Sink>,
     checker: Option<Checker>,
+    takes_encoded: bool,
+    editor: Editor,
+    /// The bytes of the record [`Self::write_edited`] writes, reused.
+    edited: Vec<u8>,
     /// Whether the header says coordinate, the only order htsjdk's writer indexes a BAM in.
     coordinate: bool,
 }
@@ -242,17 +248,79 @@ impl Output {
         OPEN.lock()
             .expect("not poisoned")
             .push((path.to_string(), opened_first));
+        let mut lengths = header.sequences.iter().map(|s| s.length);
         Ok(Output {
             path: path.to_string(),
+            takes_encoded: matches!(sink, Sink::Bam(_)) && !lengths.any(too_long_for_a_bin),
             sink: Some(sink),
             checker: Checker::for_header(header),
+            editor: Editor::default(),
+            edited: Vec::new(),
             coordinate,
         })
     }
 
-    /// Writes `record`; a record the format cannot carry ends the output as a failure leaves it,
-    /// with the message the whole-file writer returned.
-    pub fn write(&mut self, record: &BamRecord) -> Result<(), Box<dyn std::error::Error>> {
+    /// Whether records can be given with the bytes they were read from: a BAM, whose indexing bins
+    /// are all computed.
+    pub fn takes_encoded(&self) -> bool {
+        self.takes_encoded
+    }
+
+    /// [`Self::write`] of a record as it was read, but for its fixed fields.
+    pub fn write_as_read(&mut self, read: &AsRead) -> Result<(), Box<dyn std::error::Error>> {
+        self.write_edited(read, &[])
+    }
+
+    /// [`Self::write`] of a record with the fixed fields `read.record` has and `edits` made on its
+    /// tags in turn.
+    pub fn write_edited(
+        &mut self,
+        read: &AsRead,
+        edits: &[TagEdit],
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let record = &*read.record;
+        let mut whole;
+        if let (Some(bytes), true) = (read.bytes, self.takes_encoded) {
+            let mut edited = std::mem::take(&mut self.edited);
+            edited.clear();
+            let written = self.editor.write(bytes, record, edits, &mut edited);
+            if written {
+                self.check_order(record)?;
+                let Some(Sink::Bam(writer)) = &mut self.sink else {
+                    unreachable!("it takes encoded records");
+                };
+                let encoded = writer.write_edited(&edited, record);
+                self.edited = edited;
+                if let Err(e) = encoded {
+                    self.abandon();
+                    return Err(format!("{:?}", WriteError::Io(e)).into());
+                }
+                return Ok(());
+            }
+            self.edited = edited;
+            whole = BamRecord::decode(bytes)
+                .ok()
+                .flatten()
+                .expect("it was read from them")
+                .0;
+            whole.reference_index = record.reference_index;
+            whole.alignment_start = record.alignment_start;
+            whole.mapping_quality = record.mapping_quality;
+            whole.flags = record.flags;
+            whole.mate_reference_index = record.mate_reference_index;
+            whole.mate_alignment_start = record.mate_alignment_start;
+            whole.inferred_insert_size = record.inferred_insert_size;
+        } else if edits.is_empty() {
+            return self.write(record);
+        } else {
+            whole = record.clone();
+        }
+        bam_edit::edit(&mut whole, edits);
+        self.write(&whole)
+    }
+
+    /// Ends the run as a writer opened presorted does at a record that is not in its header's order.
+    fn check_order(&mut self, record: &BamRecord) -> io::Result<()> {
         if let Some(mut checker) = self.checker.take() {
             let key = checker.key(record);
             if let Some(previous) = &checker.previous {
@@ -280,6 +348,13 @@ impl Output {
             checker.previous = Some(key);
             self.checker = Some(checker);
         }
+        Ok(())
+    }
+
+    /// Writes `record`; a record the format cannot carry ends the output as a failure leaves it,
+    /// with the message the whole-file writer returned.
+    pub fn write(&mut self, record: &BamRecord) -> Result<(), Box<dyn std::error::Error>> {
+        self.check_order(record)?;
         let failed = match self.sink.as_mut().expect("open until finished") {
             Sink::Sam(out, header, _) => match crate::bam_stream::sam_line(header, record) {
                 Some(line) => {

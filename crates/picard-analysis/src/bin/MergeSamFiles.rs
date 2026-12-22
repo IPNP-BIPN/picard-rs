@@ -42,7 +42,11 @@ use htsjdk_bam::header::SamHeader;
 use htsjdk_bam::record::BamRecord;
 use htsjdk_bam::text_parse::ValidationStringency;
 use picard_analysis::args::{arg, every, flag};
-use picard_analysis::merge_sam_files::{merge_headers, merge_parsed, PriorityMerge};
+use picard_analysis::bam_edit::TagEdit;
+use picard_analysis::bam_stream::{Input, Lent};
+use picard_analysis::merge_sam_files::{
+    merge_headers, merge_parsed, MergeInput, PriorityMerge, Remap,
+};
 use picard_analysis::sort_sam::{mate_cigar_check, reference_span};
 use picard_analysis::sort_sam::{
     mate_cigar_refusal_in_order, MateCigarCheck, RequestedOrder, SortOrder,
@@ -60,6 +64,37 @@ fn open_one(
     let streams = input.streams();
     let (header, records) = input.into_parts();
     Ok((streams, header, records))
+}
+
+/// An input being merged as it is read: its records, those outside `INTERVALS` passed over, in the
+/// merged header's terms.
+struct Merging<'a> {
+    header: &'a SamHeader,
+    records: Lent,
+    intervals: Option<&'a [Interval]>,
+    remap: &'a Remap,
+    /// What the merge changes of the tags of the record it is at.
+    edits: Vec<TagEdit>,
+}
+
+impl MergeInput for Merging<'_> {
+    fn advance(&mut self) -> bool {
+        while self.records.advance() {
+            let within = self
+                .intervals
+                .is_none_or(|intervals| overlaps(self.header, self.records.head(), intervals));
+            if within {
+                let record = self.records.current().record;
+                self.remap.apply_lent(record, &mut self.edits);
+                return true;
+            }
+        }
+        false
+    }
+
+    fn head(&self) -> &BamRecord {
+        self.records.head()
+    }
 }
 
 /// `queryOverlapping`: whether a record is one of the mapped records that overlap a uniqued
@@ -243,30 +278,37 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "queryname" => Some(htsjdk_bam::query_name::compare),
                 _ => None,
             };
+        // An input again. The queryname order reads `HI`.
+        let to_bam = out.takes_encoded();
+        let merging = |(index, remap): (usize, _)| -> Result<Merging, String> {
+            let (streams, header) = &opened[index];
+            let again = Input::reopen(&inputs[index], *streams).map_err(|e| e.message())?;
+            let records = again.keeping_tags(&[b"RG", b"PG", b"HI"]).into_parts().1;
+            Ok(Merging {
+                header,
+                records: records.lend_encoded(to_bam),
+                intervals: intervals.as_deref(),
+                remap,
+                edits: Vec::new(),
+            })
+        };
+        let merging = remaps.iter().enumerate().map(merging);
         match compare {
             Some(compare) => {
                 // shortcut: records are compared after their reference indices are remapped to the
                 // merged dictionary, where htsjdk's merged-dictionary comparator also places an
                 // unmapped read by its mate's contig; compare through the mapping if that matters.
-                let streams = remaps
-                    .iter()
-                    .enumerate()
-                    .map(|(index, remap)| {
-                        Ok(records_of(index)?.map(move |mut record| {
-                            remap.apply(&mut record);
-                            record
-                        }))
-                    })
-                    .collect::<Result<Vec<_>, String>>()?;
-                for record in PriorityMerge::new(streams, compare) {
-                    out.write(&record)?;
+                let streams = merging.collect::<Result<Vec<_>, _>>()?;
+                let mut merge = PriorityMerge::new(streams, compare);
+                while let Some(input) = merge.next_input() {
+                    out.write_edited(&input.records.current(), &input.edits)?;
                 }
             }
             None => {
-                for (index, remap) in remaps.iter().enumerate() {
-                    for mut record in records_of(index)? {
-                        remap.apply(&mut record);
-                        out.write(&record)?;
+                for input in merging {
+                    let mut input = input?;
+                    while input.advance() {
+                        out.write_edited(&input.records.current(), &input.edits)?;
                     }
                 }
             }

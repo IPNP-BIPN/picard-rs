@@ -44,6 +44,7 @@ pub mod annotation;
 pub mod args;
 pub mod argument_check;
 pub mod bait_designer;
+pub mod bam_edit;
 pub mod bam_index_stats;
 pub mod bam_query;
 pub mod bam_stream;

@@ -19,6 +19,7 @@ use htsjdk_bam::header::SamHeader;
 use htsjdk_bam::record::BamRecord;
 use htsjdk_bam::tag::{Tag, TagValue};
 use picard_analysis::args::arg;
+use picard_analysis::bam_edit::TagEdit;
 use picard_analysis::bam_stream::{Input, Records};
 use picard_analysis::mark_duplicates::{
     barcode_key, base_quality_score, Flags, Options, ReadEndsBuilder, Record, ScoringStrategy,
@@ -461,8 +462,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut flags = Flags::new(decisions, header_order == "queryname");
     let mut tally = Tally::default();
     let (_, records, _) = open(Some(streamed))?;
-    for record in records {
-        summarize(&record, false, &mut marked);
+    // What the pass reads of a record, but for a barcode's tags: `DT` where it is left as it is.
+    let records = match options.uses_barcodes() {
+        true => records,
+        false => records.keeping_tags(&[b"RG", b"PG", b"DT"]),
+    };
+    let mut records = records.lend_encoded(writer.takes_encoded());
+    let mut edits: Vec<TagEdit> = Vec::new();
+    while let Some(read) = records.next_encoded() {
+        let record = &mut *read.record;
+        summarize(record, false, &mut marked);
         let (duplicate, optical, duplicate_set) = flags.next(
             &marked.name,
             marked.secondary_or_supplementary() || marked.unmapped(),
@@ -471,7 +480,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // `UmiUtil.setMolecularIdentifier`, reached for every record before the ones that are
         // removed are skipped, so a record that cannot be given one stops the run wherever it is.
         let molecular_identifier = match &molecular_identifier_tag {
-            Some(_) => match molecular_identifier(&header, &record, &marked, duplex) {
+            Some(_) => match molecular_identifier(&header, record, &marked, duplex) {
                 Ok(value) => Some(value),
                 Err(thrown) => picard_analysis::metrics_cli::thrown(&thrown),
             },
@@ -526,47 +535,38 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
 
         let flags = record.flags;
-        let mut written = record;
-        written.flags &= !DUPLICATE_READ;
+        record.flags &= !DUPLICATE_READ;
         if duplicate {
-            written.flags |= DUPLICATE_READ;
+            record.flags |= DUPLICATE_READ;
         }
-        written.tags.remove(Tag::new(b"DT"));
-        if let Some(code) = duplicate_type {
-            written.tags.insert(Tag::new(b"DT"), TagValue::Str(code));
-        }
+        edits.clear();
+        edits.push((Tag::new(b"DT"), duplicate_type.map(TagValue::Str)));
         if tag_duplicate_set_members && flags & (0x4 | 0x100 | 0x800) == 0 {
             if let Some((representative, size)) = duplicate_set {
-                written
-                    .tags
-                    .insert(Tag::new(b"DI"), TagValue::Int(representative as i64));
-                written
-                    .tags
-                    .insert(Tag::new(b"DS"), TagValue::Int(size as i64));
+                let representative = TagValue::Int(representative as i64);
+                edits.push((Tag::new(b"DI"), Some(representative)));
+                edits.push((Tag::new(b"DS"), Some(TagValue::Int(size as i64))));
             }
         }
         if let (Some(tag), Some(value)) = (&molecular_identifier_tag, molecular_identifier) {
             if let Ok(key) = <[u8; 2]>::try_from(tag.as_bytes()) {
-                written.tags.insert(Tag::new(&key), TagValue::Str(value));
+                edits.push((Tag::new(&key), Some(TagValue::Str(value))));
             }
         }
         // `rec.setAttribute(PG, chainedPgIds.get(rec.getStringAttribute(PG)))`.
         if let (true, Some(chained)) = (add_pg_tag, &chained) {
-            let id = written.tags.with_str(Tag::new(b"PG"), |old| {
-                picard_analysis::command_line::chained_id(chained, old)
-            });
-            match id {
-                Some(id) => {
-                    written
-                        .tags
-                        .insert(Tag::new(b"PG"), TagValue::Str(id.to_string()));
-                }
-                None => {
-                    written.tags.remove(Tag::new(b"PG"));
-                }
-            }
+            let pg = Tag::new(b"PG");
+            let id = |old: Option<&str>| {
+                picard_analysis::command_line::chained_id(chained, old).map(str::to_string)
+            };
+            let id = match edits.last() {
+                // `MOLECULAR_IDENTIFIER_TAG=PG`.
+                Some((tag, Some(TagValue::Str(set)))) if *tag == pg => id(Some(set)),
+                _ => record.tags.with_str(pg, id),
+            };
+            edits.push((pg, id.map(TagValue::Str)));
         }
-        writer.write(&written)?;
+        writer.write_edited(&read, &edits)?;
     }
     writer.finish_create_index()?;
 
