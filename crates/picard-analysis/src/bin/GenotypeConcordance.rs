@@ -93,18 +93,32 @@ fn die_on_read_failure() {
     }
 }
 
-/// One input's records as the walk takes them. Under INTERVALS only the records some interval
+/// One input's records as the walk takes them, with no genotype but `sample`'s where the line need
+/// not be decoded whole. Under INTERVALS only the records some interval
 /// overlaps are held, which [`within_intervals`] then orders as the reference does.
 ///
 /// shortcut: under INTERVALS every overlapping record is held, since the reference walks the
 /// records once per interval; stream them per interval if a targeted run that size turns up.
 fn records(
     mut vcf: VcfReader,
+    sample: &str,
     merged: &[Interval],
 ) -> std::iter::Peekable<Box<dyn Iterator<Item = VariantContext>>> {
+    vcf.raw_calls();
+    let version = vcf.file.codec_version;
+    let header = &vcf.file.header;
+    let column = header.samples.iter().position(|name| name == sample);
+    let own = VcfHeader {
+        lines: header.lines.clone(),
+        samples: vec![sample.to_string()],
+    };
     let streamed = std::iter::from_fn(move || {
-        vcf.try_next()
-            .map(|record| record.unwrap_or_else(|e| fail(&e)).variant)
+        let mut record = vcf.try_next()?.unwrap_or_else(|e| fail(&e));
+        let call = (record.calls()).and_then(|calls| calls.samples().nth(column?));
+        if let Some(genotypes) = call.map(|call| call.decode(&record.variant, &own, version)) {
+            record.variant.genotypes = genotypes.into();
+        }
+        Some(record.variant)
     });
     let records: Box<dyn Iterator<Item = VariantContext>> = if merged.is_empty() {
         Box::new(streamed)
@@ -784,8 +798,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // be combined with the first.
         read_intervals(&after_reading(std::fs::read_to_string(&intervals[0]))?)
     };
-    let mut truth_records = records(truth_reader, &merged);
-    let mut call_records = records(call_reader, &merged);
+    let mut truth_records = records(truth_reader, &truth_sample, &merged);
+    let mut call_records = records(call_reader, &call_sample, &merged);
 
     // `VariantContextComparator`: the sequence dictionary's order, then the start.
     let contig_order: HashMap<String, usize> = if contigs.is_empty() {
