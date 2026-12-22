@@ -212,6 +212,11 @@ pub fn open_input(path: &str) -> crate::bam_stream::Input {
     crate::bam_stream::Input::open(path).unwrap_or_else(|e| fail(&e.message()))
 }
 
+/// [`open_input`] for [`crate::single_pass_driver::tally`].
+pub fn open_input_to_fold(path: &str) -> crate::bam_stream::Input {
+    crate::bam_stream::Input::open_to_fold(path).unwrap_or_else(|e| fail(&e.message()))
+}
+
 /// `SAMFileHeader.getSortOrder().name()`: an absent or unrecognised `SO` reads as unsorted.
 pub fn sort_order(header: &SamHeader) -> &str {
     match header.attributes.get("SO") {

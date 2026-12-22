@@ -270,6 +270,7 @@ mod tests {
                     record: &mut whole,
                     bytes: Some(&raw),
                     group: None,
+                    number: 0,
                 },
             ));
             assert_eq!(ours[6..], *line.as_bytes(), "{raw:?}");

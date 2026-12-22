@@ -43,13 +43,11 @@ use htsjdk_bam::record::BamRecord;
 use htsjdk_bam::text_parse::ValidationStringency;
 use picard_analysis::args::{arg, every, flag};
 use picard_analysis::bam_edit::TagEdit;
-use picard_analysis::bam_stream::{Input, Lent};
-use picard_analysis::merge_sam_files::{
-    merge_headers, merge_parsed, MergeInput, PriorityMerge, Remap,
-};
+use picard_analysis::bam_stream::{Input, Lent, Records};
+use picard_analysis::merge_sam_files::{merge_headers, MergeInput, PriorityMerge, Remap};
 use picard_analysis::sort_sam::{mate_cigar_check, reference_span};
 use picard_analysis::sort_sam::{
-    mate_cigar_refusal_in_order, MateCigarCheck, RequestedOrder, SortOrder,
+    mate_cigar_refusal_in_order, sorting_args, MateCigarCheck, RequestedOrder, Sorting,
 };
 use picard_analysis::stream_output::Output;
 
@@ -231,17 +229,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let (streams, header, _) = open_one(path, stringency)?;
         opened.push((streams, header));
     }
-    // An input again, its records in file order, those outside INTERVALS dropped.
-    let records_of = |index: usize| -> Result<Box<dyn Iterator<Item = BamRecord> + '_>, String> {
-        let (streams, header) = &opened[index];
-        let again = picard_analysis::bam_stream::Input::reopen(&inputs[index], *streams);
-        let records = again.map_err(|e| e.message())?.into_parts().1;
-        Ok(match &intervals {
-            Some(intervals) => {
-                Box::new(records.filter(move |record| overlaps(header, record, intervals)))
-            }
-            None => Box::new(records),
-        })
+    let reopen = |index: usize| -> Result<Input, String> {
+        Input::reopen(&inputs[index], opened[index].0).map_err(|e| e.message())
     };
 
     // `matchedSortOrders`: every input already claims the order that was asked for.
@@ -250,43 +239,72 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .all(|(_, header)| header.attributes.get("SO").unwrap_or("unsorted") == sort_order);
     let presorted = matched || sort_order == "unsorted" || assume_sorted || intervals.is_some();
 
-    // A presorted writer keeps the merge order; only the other branch sorts, and then it sorts by
-    // the order the writer was given.
     // The duplicate order refuses before anything is written, and it refuses whether or not the
     // writer was presorted: `SamFileHeaderMerger` is given SORT_ORDER on the presorted branch, so
     // it is `MergingSamRecordIterator`'s own comparator that asks for the mate cigar, and the
     // writer's `SortingCollection` that asks for it on the other branch. Either way the message is
     // the same and no output exists.
-    let comments: Vec<String> = args
+    if sort_order == "duplicate" {
+        let (mut checks, mut streams): (Vec<MateCigarCheck>, usize) = (Vec::new(), 0);
+        for (index, (_, header)) in opened.iter().enumerate() {
+            let before = checks.len();
+            let records = reopen(index)?.into_parts().1;
+            let within = records.filter(|record| {
+                (intervals.as_ref()).is_none_or(|intervals| overlaps(header, record, intervals))
+            });
+            checks.extend(within.map(|record| mate_cigar_check(&record, header)));
+            streams += usize::from(checks.len() > before);
+        }
+        // File order, not the SortingCollection's: the merging iterator asks each stream's
+        // records in turn, so the first record that needs a mate cigar is the one named. One
+        // stream is never compared by the merge: a presorted writer's order check compares each
+        // record with the one before (the first named), the SortingCollection of the other
+        // branch the second with the first, as SortSam's does.
+        let order: Vec<usize> = if streams == 1 && !presorted {
+            picard_analysis::sort_sam::touch_order(checks.len())
+        } else {
+            (0..checks.len()).collect()
+        };
+        if let Some(message) = mate_cigar_refusal_in_order(&checks, &order) {
+            eprintln!("Exception in thread \"main\" htsjdk.samtools.SAMException: {message}");
+            std::process::exit(1);
+        }
+        eprintln!("sorting by duplicate order is a separate surface");
+        std::process::exit(1);
+    }
+
+    let headers: Vec<SamHeader> = opened.iter().map(|(_, h)| h.clone()).collect();
+    let (mut header, remaps) =
+        merge_headers(&headers, &sort_order, merge_dictionaries).map_err(|e| format!("{e:?}"))?;
+    // `header.addComment(comment)` for every COMMENT, after the inputs' own comments.
+    let comments = args
         .iter()
         .filter_map(|a| a.strip_prefix("COMMENT=").or_else(|| a.strip_prefix("CO=")))
-        .map(|comment| format!("@CO\t{comment}"))
-        .collect();
+        .map(|comment| format!("@CO\t{comment}"));
+    header.comments.extend(comments);
+    // The queryname order reads `HI`.
+    let records_of = |index: usize| -> Result<Records, String> {
+        let again = reopen(index)?.keeping_tags(&[b"RG", b"PG", b"HI"]);
+        Ok(again.into_parts().1.without_sequences())
+    };
     // A presorted writer keeps the merge order: `MergingSamRecordIterator` interleaves the inputs
     // by the order's comparator, and for `unsorted` by object identity, which no run reproduces,
-    // so those are written each input in turn.
-    if presorted && sort_order != "duplicate" {
-        let headers: Vec<SamHeader> = opened.iter().map(|(_, h)| h.clone()).collect();
-        let (mut header, remaps) = merge_headers(&headers, &sort_order, merge_dictionaries)
-            .map_err(|e| format!("{e:?}"))?;
-        // `header.addComment(comment)` for every COMMENT, after the inputs' own comments.
-        header.comments.extend(comments);
-        let mut out = Output::create(&output, &header, false)?;
+    // so those are written each input in turn. Only the other branch sorts, and then it sorts by
+    // the order the writer was given, records equal in it staying in the inputs' order.
+    let mut out;
+    if presorted {
+        out = Output::create(&output, &header, false)?;
         let compare: Option<fn(&BamRecord, &BamRecord) -> std::cmp::Ordering> =
             match sort_order.as_str() {
                 "coordinate" => Some(htsjdk_bam::coordinate::compare),
                 "queryname" => Some(htsjdk_bam::query_name::compare),
                 _ => None,
             };
-        // An input again. The queryname order reads `HI`.
         let to_bam = out.takes_encoded();
         let merging = |(index, remap): (usize, _)| -> Result<Merging, String> {
-            let (streams, header) = &opened[index];
-            let again = Input::reopen(&inputs[index], *streams).map_err(|e| e.message())?;
-            let records = again.keeping_tags(&[b"RG", b"PG", b"HI"]).into_parts().1;
             Ok(Merging {
-                header,
-                records: records.without_sequences().lend_encoded(to_bam),
+                header: &opened[index].1,
+                records: records_of(index)?.lend_encoded(to_bam),
                 intervals: intervals.as_deref(),
                 remap,
                 edits: Vec::new(),
@@ -313,74 +331,34 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
         }
-        let coordinate = header.attributes.get("SO") == Some("coordinate");
-        out.finish(create_index, create_index && coordinate)?;
-        return Ok(());
-    }
-    let parsed: Vec<(SamHeader, Vec<BamRecord>)> = (0..inputs.len())
-        .map(|index| Ok((opened[index].1.clone(), records_of(index)?.collect())))
-        .collect::<Result<_, String>>()?;
-
-    if sort_order == "duplicate" {
-        let checks: Vec<MateCigarCheck> = parsed
-            .iter()
-            .flat_map(|(header, records)| {
-                records
-                    .iter()
-                    .map(move |record| mate_cigar_check(record, header))
-            })
-            .collect();
-        // File order, not the SortingCollection's: the merging iterator asks each stream's
-        // records in turn, so the first record that needs a mate cigar is the one named. One
-        // stream is never compared by the merge: a presorted writer's order check compares each
-        // record with the one before (the first named), the SortingCollection of the other
-        // branch the second with the first, as SortSam's does.
-        let streams = parsed
-            .iter()
-            .filter(|(_, records)| !records.is_empty())
-            .count();
-        let order: Vec<usize> = if streams == 1 && !presorted {
-            picard_analysis::sort_sam::touch_order(checks.len())
-        } else {
-            (0..checks.len()).collect()
-        };
-        if let Some(message) = mate_cigar_refusal_in_order(&checks, &order) {
-            eprintln!("Exception in thread \"main\" htsjdk.samtools.SAMException: {message}");
-            std::process::exit(1);
-        }
-        eprintln!("sorting by duplicate order is a separate surface");
-        std::process::exit(1);
-    }
-
-    let sort_with = if presorted {
-        None
     } else {
-        match RequestedOrder::parse(&sort_order) {
-            Some(RequestedOrder::Coordinate) => Some(SortOrder::Coordinate),
-            Some(RequestedOrder::Queryname) => Some(SortOrder::Queryname),
-            // The duplicate order never reaches here: it is refused above, before the writer.
-            Some(RequestedOrder::Duplicate) => unreachable!("duplicate is refused before the sort"),
-            None => {
-                // `unknown`: `getComparatorInstance()` is null and `SortingCollection` falls back
-                // to natural ordering, which casts a record to `Comparable`.
-                eprintln!(
-                    "Exception in thread \"main\" java.lang.ClassCastException: class \
-                     htsjdk.samtools.BAMRecord cannot be cast to class java.lang.Comparable \
-                     (htsjdk.samtools.BAMRecord is in unnamed module of loader 'app'; \
-                     java.lang.Comparable is in module java.base of loader 'bootstrap')"
-                );
-                std::process::exit(1);
+        let requested = RequestedOrder::parse(&sort_order);
+        let Some(order) = requested.and_then(|requested| requested.sort_order()) else {
+            for index in 0..inputs.len() {
+                records_of(index)?.for_each(drop);
             }
-        }
-    };
-
-    let (mut header, records) = merge_parsed(parsed, &sort_order, merge_dictionaries, sort_with)
-        .map_err(|e| format!("{e:?}"))?;
-    // `header.addComment(comment)` for every COMMENT, after the inputs' own comments.
-    header.comments.extend(comments);
-    let mut out = Output::create(&output, &header, false)?;
-    for record in &records {
-        out.write(record)?;
+            // `unknown`: `getComparatorInstance()` is null and `SortingCollection` falls back
+            // to natural ordering, which casts a record to `Comparable`.
+            eprintln!(
+                "Exception in thread \"main\" java.lang.ClassCastException: class \
+                 htsjdk.samtools.BAMRecord cannot be cast to class java.lang.Comparable \
+                 (htsjdk.samtools.BAMRecord is in unnamed module of loader 'app'; \
+                 java.lang.Comparable is in module java.base of loader 'bootstrap')"
+            );
+            std::process::exit(1);
+        };
+        let sorting = Sorting::new(order, &output, &header, sorting_args(&args)?);
+        let sorted = sorting.pour_all(
+            inputs.len(),
+            |index| Ok(records_of(index)?),
+            Vec::new(),
+            |index, edits, read, sorting| {
+                remaps[index].apply_lent(read.record, edits);
+                sorting.put_edited(read, edits)
+            },
+        )?;
+        out = Output::create(&output, &header, false)?;
+        sorted.write_to(&mut out)?;
     }
     let coordinate = header.attributes.get("SO") == Some("coordinate");
     out.finish(create_index, create_index && coordinate)?;

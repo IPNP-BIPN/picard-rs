@@ -10,7 +10,7 @@
 //! rather than beside it: `x.bai` for `x.bam`, `<name>.bai` otherwise.
 
 use picard_analysis::args::arg;
-use picard_analysis::build_bam_index::build_bam_index;
+use picard_analysis::build_bam_index::{build_bam_index, build_bam_index_shared};
 
 use std::io::Read;
 
@@ -46,8 +46,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     // A coordinate-sorted BAM is indexed as it is read, in the one pass that inflates it. Anything
     // else, and any BAM that pass could not finish, is read whole, as before, so that it is refused
-    // where and as it was: the whole read runs the same index build over the same reader, so it
-    // can only answer differently by refusing first.
+    // where and as it was.
     let whole = || -> Result<Vec<u8>, Box<dyn std::error::Error>> {
         let raw = std::fs::read(&input)?;
         let plain = picard_analysis::bgzf::decompress_all(&raw).map_err(|e| format!("{e:?}"))?;
@@ -60,11 +59,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let streamed = picard_analysis::bam_stream::header_only(&input)
         .filter(|header| header.attributes.get("SO") == Some("coordinate"))
-        .and_then(|header| {
-            let file =
-                std::io::BufReader::with_capacity(1 << 20, std::fs::File::open(&input).ok()?);
-            picard_analysis::build_bam_index::build_bam_index_libdeflate(file, &header).ok()
-        });
+        .and_then(|_| build_bam_index_shared(&input));
     let bai = match streamed {
         Some(bai) => bai,
         None => whole()?,

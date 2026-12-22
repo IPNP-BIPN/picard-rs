@@ -38,7 +38,10 @@ use htsjdk_bam::writer::WriteError;
 use htsjdk_bam::{coordinate, query_name};
 
 use crate::bam_edit::TagEdit;
-use crate::bam_stream::{AsRead, Kept};
+use crate::bam_pieces::numbered;
+use crate::bam_stream::{AsRead, Kept, Records};
+use crate::rewrite::Put;
+use crate::stream_output::Output;
 
 /// The `SORT_ORDER` values this port handles.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -261,7 +264,10 @@ pub fn sort_sam_to_bam(input_sam: &str, order: SortOrder) -> Result<Vec<u8>, Par
         .expect("in-memory BAM writer never fails to finish"))
 }
 
+use encoded::Encoded;
+
 pub mod encoded;
+pub mod runs;
 
 /// `SortingCollection`'s default `maxRecordsInRam`, which is `MAX_RECORDS_IN_RAM`'s.
 pub const DEFAULT_MAX_RECORDS_IN_RAM: usize = 500_000;
@@ -578,7 +584,7 @@ impl Iterator for Sorted {
 /// that groups its records by name before it writes them.
 pub enum Sorting {
     /// For a BAM, the records as it holds them, and its references' lengths.
-    Encoded(encoded::SortingCollection, Vec<i32>),
+    Encoded(runs::SortingCollection, Vec<i32>),
     /// For SAM text or a CRAM: BAM does not hold every record they do.
     Decoded(SortingCollection),
 }
@@ -596,7 +602,7 @@ impl Sorting {
             return Sorting::Decoded(SortingCollection::new(compare, max_records_in_ram, tmp_dir));
         }
         Sorting::Encoded(
-            encoded::SortingCollection::new(order, max_records_in_ram, tmp_dir),
+            runs::SortingCollection::new(order, max_records_in_ram, tmp_dir),
             header.sequences.iter().map(|s| s.length).collect(),
         )
     }
@@ -609,12 +615,7 @@ impl Sorting {
     pub fn add_giving_back(&mut self, record: BamRecord) -> io::Result<Option<BamRecord>> {
         match self {
             Sorting::Encoded(sorting, lengths) => {
-                let bin_zero = encoded::bin_zero(lengths, record.reference_index);
-                let added = sorting.add(&record, bin_zero);
-                added.map(|()| Some(record)).map_err(|e| match e {
-                    WriteError::Io(e) => e,
-                    e => io::Error::other(format!("{e:?}")),
-                })
+                add_encoded(sorting, lengths, &record).map(|()| Some(record))
             }
             Sorting::Decoded(sorting) => sorting.add(record).map(|()| None),
         }
@@ -646,6 +647,88 @@ impl Sorting {
         self.add(whole)
     }
 
+    /// Hands every one of `records` to `edit`, which adds it in some form, or does not, and what
+    /// else there is to know of it into a state that was `new`; it adds one record for each at most.
+    /// The records in order are the same whether they are all handed to one state in turn, or shared
+    /// out among threads, each with a state of its own, where they are all plain. Nothing is to be
+    /// added before.
+    pub fn pour<S: Clone + Send + Sync>(
+        mut self,
+        records: Records,
+        new: S,
+        edit: impl Fn(&mut S, &mut AsRead, &mut dyn Put) -> Result<(), Box<dyn std::error::Error>>
+            + Sync,
+    ) -> Result<(SortedRecords, Vec<S>), Box<dyn std::error::Error>> {
+        let mut state = new.clone();
+        let records = match self.pour_shared(records, new, &edit) {
+            Ok(poured) => return Ok(poured?),
+            Err(records) => records,
+        };
+        let mut records = records.lend_encoded(self.takes_encoded());
+        while let Some(mut read) = records.next_encoded() {
+            edit(&mut state, &mut read, &mut self)?;
+        }
+        Ok((self.into_sorted()?, vec![state]))
+    }
+
+    /// [`Self::pour`] where the records can be shared out, or all of them back.
+    pub fn pour_shared<S: Clone + Send + Sync>(
+        &self,
+        records: Records,
+        new: S,
+        edit: impl Fn(&mut S, &mut AsRead, &mut dyn Put) -> Result<(), Box<dyn std::error::Error>>
+            + Sync,
+    ) -> Result<io::Result<(SortedRecords, Vec<S>)>, Records> {
+        let Sorting::Encoded(sorting, lengths) = self else {
+            return Err(records);
+        };
+        let poured = sorting.pour(records, lengths, new, edit)?;
+        Ok(poured.map(|(sorted, states)| (SortedRecords::Encoded(sorted), states)))
+    }
+
+    /// [`Self::pour`] of several inputs, the records of each after those of the ones before it:
+    /// `open` gives those of an input, more than once maybe, and `edit` is told which it is.
+    pub fn pour_all<S: Clone + Send + Sync>(
+        mut self,
+        inputs: usize,
+        open: impl Fn(usize) -> Result<Records, Box<dyn std::error::Error>>,
+        new: S,
+        edit: impl Fn(usize, &mut S, &mut AsRead, &mut dyn Put) -> Result<(), Box<dyn std::error::Error>>
+            + Sync,
+    ) -> Result<SortedRecords, Box<dyn std::error::Error>> {
+        if let Sorting::Encoded(sorting, lengths) = &self {
+            if let Some(sorted) = sorting.pour_all(inputs, &open, lengths, new.clone(), &edit)? {
+                return Ok(SortedRecords::Encoded(sorted));
+            }
+        }
+        let mut state = new;
+        for input in 0..inputs {
+            let mut records = open(input)?.lend_encoded(self.takes_encoded());
+            while let Some(mut read) = records.next_encoded() {
+                edit(input, &mut state, &mut read, &mut self)?;
+            }
+        }
+        Ok(self.into_sorted()?)
+    }
+
+    /// The records that `put` adds for each of the pieces that `next` gives with their numbers, from
+    /// zero on, until it has no more, on several threads; equal ones are in the order of the pieces.
+    /// `None` where any of that fails, or this takes no encoded record.
+    pub fn fill<P: Default>(
+        &self,
+        next: impl Fn(&mut P) -> Option<Option<u64>> + Sync,
+        put: impl Fn(&mut P, u64, &mut dyn Put) -> Option<()> + Sync,
+    ) -> Option<io::Result<SortedRecords>> {
+        let Sorting::Encoded(sorting, lengths) = self else {
+            return None;
+        };
+        if !self.takes_encoded() {
+            return None;
+        }
+        let filled = runs::fill(sorting, lengths, next, put)?;
+        Some(filled.map(SortedRecords::Encoded))
+    }
+
     pub fn into_sorted(self) -> io::Result<SortedRecords> {
         Ok(match self {
             Sorting::Encoded(sorting, _) => SortedRecords::Encoded(sorting.into_sorted()?),
@@ -654,28 +737,111 @@ impl Sorting {
     }
 }
 
+fn add_encoded(
+    sorting: &mut runs::SortingCollection,
+    lengths: &[i32],
+    record: &BamRecord,
+) -> io::Result<()> {
+    let bin_zero = encoded::bin_zero(lengths, record.reference_index);
+    sorting.add(record, bin_zero).map_err(|e| match e {
+        WriteError::Io(e) => e,
+        e => io::Error::other(format!("{e:?}")),
+    })
+}
+
+impl Put for Sorting {
+    fn put(&mut self, record: &BamRecord) -> Result<(), Box<dyn std::error::Error>> {
+        match self {
+            Sorting::Encoded(sorting, lengths) => add_encoded(sorting, lengths, record)?,
+            Sorting::Decoded(sorting) => sorting.add(record.clone())?,
+        }
+        Ok(())
+    }
+
+    fn put_edited(
+        &mut self,
+        read: &mut AsRead,
+        edits: &[TagEdit],
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        Ok(self.add_edited(read, edits)?)
+    }
+}
+
 /// The records of a [`Sorting`], in order.
 pub enum SortedRecords {
-    Encoded(encoded::Sorted),
+    Encoded(runs::Sorted),
     Decoded(Sorted),
+}
+
+/// Changes made to records on their way: the next one is read over the one it is given.
+pub trait EditSorted:
+    Fn(&mut dyn FnMut(&mut Kept) -> io::Result<bool>, &mut dyn Put) -> Edited<()> + Sync
+{
+}
+
+impl<F> EditSorted for F where
+    F: Fn(&mut dyn FnMut(&mut Kept) -> io::Result<bool>, &mut dyn Put) -> Edited<()> + Sync
+{
+}
+
+type Edited<T> = Result<T, Box<dyn std::error::Error>>;
+
+/// `record` over `kept`, as [`SortedRecords::next_over`] has it, and whether there is one.
+fn over(record: Option<Encoded>, kept: &mut Kept) -> io::Result<bool> {
+    let Some(record) = record else {
+        return Ok(false);
+    };
+    if !kept.read_outline(record.bytes) {
+        *kept = record.decoded()?.into();
+    }
+    Ok(true)
 }
 
 impl SortedRecords {
     /// The next record, over `kept`: with its bytes, and its fixed fields, name and CIGAR alone, or
     /// whole. `false` at the end.
     pub fn next_over(&mut self, kept: &mut Kept) -> io::Result<bool> {
-        let record = match self {
-            SortedRecords::Encoded(sorted) => match sorted.next_encoded()? {
-                Some(encoded) if kept.read_outline(encoded.bytes) => return Ok(true),
-                encoded => encoded.map(|encoded| decoded(encoded.bytes)),
-            },
-            SortedRecords::Decoded(sorted) => sorted.next(),
-        };
-        let Some(record) = record.transpose()? else {
-            return Ok(false);
-        };
-        *kept = record.into();
-        Ok(true)
+        match self {
+            SortedRecords::Encoded(sorted) => over(sorted.next_encoded()?, kept),
+            SortedRecords::Decoded(sorted) => {
+                let record = sorted.next().transpose()?;
+                Ok(record.map(|record| *kept = record.into()).is_some())
+            }
+        }
+    }
+
+    /// Hands `edit` the records to be put in `out` after the changes it makes; it is given the next
+    /// one over the last with each call of its first argument, `false` at the end. It may be given a
+    /// part of them, where they are sorted by name one that no name is only partly in, on one of
+    /// several threads, and once more, all of them in turn, where one of those answers with an error.
+    pub fn edit_into(mut self, out: &mut Output, edit: impl EditSorted) -> Edited<()> {
+        if let (SortedRecords::Encoded(sorted), true) = (&self, out.takes_encoded()) {
+            let parts = sorted.parts(sorted.order == SortOrder::Queryname)?;
+            let edited = out.fill(numbered(parts.len()), |_, at, out| {
+                let mut part = parts.part(at as usize).ok()?;
+                edit(&mut |kept| over(part.next_encoded()?, kept), out).ok()
+            });
+            if edited? {
+                return Ok(());
+            }
+        }
+        edit(&mut |kept| self.next_over(kept), out)
+    }
+
+    /// [`Self::edit_into`] another order.
+    pub fn edit_into_order(mut self, mut to: Sorting, edit: impl EditSorted) -> Edited<Self> {
+        if let SortedRecords::Encoded(sorted) = &self {
+            let parts = sorted.parts(sorted.order == SortOrder::Queryname)?;
+            let edited = to.fill(numbered(parts.len()), |_, at, to| {
+                let mut part = parts.part(at as usize).ok()?;
+                edit(&mut |kept| over(part.next_encoded()?, kept), to).ok()
+            });
+            if let Some(sorted) = edited {
+                return Ok(sorted?);
+            }
+        }
+        edit(&mut |kept| self.next_over(kept), &mut to)?;
+        Ok(to.into_sorted()?)
     }
 
     /// Writes the records to the output they were sorted for.
@@ -684,11 +850,7 @@ impl SortedRecords {
         out: &mut crate::stream_output::Output,
     ) -> Result<(), Box<dyn std::error::Error>> {
         match self {
-            SortedRecords::Encoded(mut sorted) => {
-                while let Some(record) = sorted.next_encoded()? {
-                    out.write_encoded(record)?;
-                }
-            }
+            SortedRecords::Encoded(sorted) => out.write_sorted(sorted)?,
             SortedRecords::Decoded(sorted) => {
                 for record in sorted {
                     out.write(&record?)?;

@@ -31,7 +31,9 @@
 //! NullPointerException, which [`SamComparisonMetric::thrown`] carries out after the report.
 
 use std::collections::BTreeMap;
+use std::hash::BuildHasher;
 
+use hashbrown::hash_table::{Entry, HashTable};
 use htsjdk_bam::header::SamHeader;
 use htsjdk_bam::record::BamRecord;
 use htsjdk_bam::sam_file::read_sam_with;
@@ -112,6 +114,8 @@ pub struct SamComparisonMetric {
     /// [`write_report`] can emit it. Keyed in a `BTreeMap` so the bins come out in the same natural
     /// `String` order htsjdk's `TreeSet` comparator produces.
     pub mq_histogram: BTreeMap<String, i64>,
+    /// The same while the records are compared, a pair of qualities being a number of two bytes.
+    mapping_qualities: Vec<i64>,
     /// Under `LENIENT_DUP`, the pairs whose duplicate marks differ, left record then right, kept
     /// for the duplicate-set pass instead of being counted. Not a metric column.
     differing_duplicates: Vec<(BamRecord, BamRecord)>,
@@ -172,13 +176,16 @@ impl MetricBean for SamComparisonMetric {
 }
 
 /// `PrimaryAlignmentKey`: a read's name plus its pairing status, ordered `UNPAIRED < FIRST < SECOND`.
-type Key = (Box<str>, u8);
-
-/// A record's key, and what of the record is compared.
-pub type Keyed = (Key, Compared);
+struct Key<'a> {
+    name: &'a [u8],
+    pair_status: u8,
+    /// Of both.
+    hash: u64,
+}
 
 /// What of a record is compared.
-pub struct Compared {
+#[derive(Default)]
+struct Compared {
     flags: u16,
     mapping_quality: u8,
     reference_index: i32,
@@ -187,11 +194,26 @@ pub struct Compared {
     record: Option<Box<BamRecord>>,
 }
 
-impl Compared {
-    /// `None` for a secondary or supplementary record, which is not compared.
-    pub fn of(rec: &BamRecord, opts: &CompareOptions) -> Option<Keyed> {
+/// Records of a file, one after the other: their keys, and what of them is compared.
+#[derive(Default)]
+pub struct Reads {
+    names: Vec<u8>,
+    reads: Vec<Read>,
+}
+
+struct Read {
+    hash: u64,
+    /// Where its name ends, that of the one before it being where it begins.
+    name_end: usize,
+    pair_status: u8,
+    compared: Compared,
+}
+
+impl Reads {
+    /// Adds a record, unless it is a secondary or supplementary one, which is not compared.
+    pub fn add(&mut self, rec: &BamRecord, opts: &CompareOptions) {
         if rec.flags & (SECONDARY | SUPPLEMENTARY) != 0 {
-            return None;
+            return;
         }
         let pair_status = if rec.flags & READ_PAIRED == 0 {
             0
@@ -200,14 +222,149 @@ impl Compared {
         } else {
             2
         };
-        let compared = Compared {
-            flags: rec.flags,
-            mapping_quality: rec.mapping_quality,
-            reference_index: rec.reference_index,
-            alignment_start: rec.alignment_start,
-            record: opts.lenient_dup.then(|| Box::new(rec.clone())),
+        let name = rec.read_name.as_bytes();
+        self.names.extend_from_slice(name);
+        self.reads.push(Read {
+            hash: foldhash::fast::FixedState::default().hash_one((name, pair_status)),
+            name_end: self.names.len(),
+            pair_status,
+            compared: Compared {
+                flags: rec.flags,
+                mapping_quality: rec.mapping_quality,
+                reference_index: rec.reference_index,
+                alignment_start: rec.alignment_start,
+                record: opts.lenient_dup.then(|| Box::new(rec.clone())),
+            },
+        });
+    }
+
+    fn of<'r>(records: impl IntoIterator<Item = &'r BamRecord>, opts: &CompareOptions) -> Reads {
+        let mut reads = Reads::default();
+        records.into_iter().for_each(|rec| reads.add(rec, opts));
+        reads
+    }
+}
+
+/// The reads of a file one at a time, out of the handfuls they come in.
+struct InTurn<I> {
+    rest: I,
+    here: Reads,
+    /// The next one's place in `here`, and where its name begins.
+    at: usize,
+    name: usize,
+}
+
+impl<I: Iterator<Item = Reads>> InTurn<I> {
+    fn new(rest: I) -> Self {
+        InTurn {
+            rest,
+            here: Reads::default(),
+            at: 0,
+            name: 0,
+        }
+    }
+
+    /// Whether there is a next one, which is in `here` then.
+    fn more(&mut self) -> bool {
+        while self.at == self.here.reads.len() {
+            let Some(next) = self.rest.next() else {
+                return false;
+            };
+            (self.here, self.at, self.name) = (next, 0, 0);
+        }
+        true
+    }
+
+    fn peek(&mut self) -> Option<(Key<'_>, &Compared)> {
+        if !self.more() {
+            return None;
+        }
+        let read = &self.here.reads[self.at];
+        let key = Key {
+            name: &self.here.names[self.name..read.name_end],
+            pair_status: read.pair_status,
+            hash: read.hash,
         };
-        Some(((rec.read_name.as_str().into(), pair_status), compared))
+        Some((key, &read.compared))
+    }
+
+    fn next_if(&mut self, wanted: impl FnOnce(&Compared) -> bool) -> Option<(Key<'_>, Compared)> {
+        self.peek().filter(|(_, read)| wanted(read))?;
+        let read = &mut self.here.reads[self.at];
+        let key = Key {
+            name: &self.here.names[self.name..read.name_end],
+            pair_status: read.pair_status,
+            hash: read.hash,
+        };
+        (self.at, self.name) = (self.at + 1, read.name_end);
+        Some((key, std::mem::take(&mut read.compared)))
+    }
+
+    fn next(&mut self) -> Option<(Key<'_>, Compared)> {
+        self.next_if(|_| true)
+    }
+}
+
+/// Reads by their keys, as a `Map<PrimaryAlignmentKey, SAMRecord>` has them.
+#[derive(Default)]
+struct ByKey {
+    names: Vec<u8>,
+    reads: HashTable<Held>,
+}
+
+struct Held {
+    hash: u64,
+    name: std::ops::Range<usize>,
+    pair_status: u8,
+    compared: Compared,
+}
+
+impl ByKey {
+    fn put(&mut self, key: Key, compared: Compared) {
+        let names = &self.names;
+        match (self.reads).entry(key.hash, held(names, &key), |read| read.hash) {
+            Entry::Occupied(mut read) => read.get_mut().compared = compared,
+            Entry::Vacant(place) => {
+                let from = self.names.len();
+                self.names.extend_from_slice(key.name);
+                place.insert(Held {
+                    hash: key.hash,
+                    name: from..self.names.len(),
+                    pair_status: key.pair_status,
+                    compared,
+                });
+            }
+        }
+    }
+
+    fn remove(&mut self, key: &Key) -> Option<Compared> {
+        let read = self.reads.find_entry(key.hash, held(&self.names, key));
+        read.ok().map(|read| read.remove().0.compared)
+    }
+
+    /// Takes them all out, in no order.
+    fn drain(&mut self, mut each: impl FnMut(Key, Compared)) {
+        // Mostly none is left at a place, and a table that was once large takes long to clear.
+        if self.reads.is_empty() {
+            return self.names.clear();
+        }
+        for read in self.reads.drain() {
+            let key = Key {
+                name: &self.names[read.name],
+                pair_status: read.pair_status,
+                hash: read.hash,
+            };
+            each(key, read.compared);
+        }
+        self.names.clear();
+    }
+}
+
+/// Whether a read is the one of `key`.
+fn held<'a>(names: &'a [u8], key: &'a Key<'a>) -> impl Fn(&Held) -> bool + 'a {
+    move |read| {
+        (read.hash, read.pair_status) == (key.hash, key.pair_status)
+            && names[read.name.clone()] == *key.name
     }
 }
 
@@ -272,9 +429,9 @@ fn tally(
         m.mappings_differ += 1;
     }
     if opts.compare_mq {
-        // `String.format("%d,%d", s1.getMappingQuality(), s2.getMappingQuality())`.
-        let key = format!("{},{}", s1.mapping_quality, s2.mapping_quality);
-        *m.mq_histogram.entry(key).or_insert(0) += 1;
+        m.mapping_qualities.resize(1 << 16, 0);
+        let pair = u16::from_be_bytes([s1.mapping_quality, s2.mapping_quality]);
+        m.mapping_qualities[usize::from(pair)] += 1;
     }
 }
 
@@ -306,23 +463,29 @@ pub fn compare_sams_with_options(
     let (h1, recs1) = read_sam_with(left_sam, ValidationStringency::Silent)?;
     let (h2, recs2) = read_sam_with(right_sam, ValidationStringency::Silent)?;
     Ok(compare_records(
-        &h1,
-        recs1.iter().filter_map(|rec| Compared::of(rec, opts)),
-        &h2,
-        recs2.iter().filter_map(|rec| Compared::of(rec, opts)),
-        left_name,
-        right_name,
+        [(&h1, &recs1), (&h2, &recs2)],
+        [left_name, right_name],
         opts,
     ))
 }
 
-/// [`compare_sams_with_options`] over records read as they are compared: a BAM's as they decode,
-/// with no round trip through SAM text, and neither file held.
+/// [`compare_sams_with_options`] over records already read.
 pub fn compare_records(
+    [(h1, left), (h2, right)]: [(&SamHeader, &[BamRecord]); 2],
+    [left_name, right_name]: [&str; 2],
+    opts: &CompareOptions,
+) -> SamComparisonMetric {
+    let [left, right] = [left, right].map(|records| std::iter::once(Reads::of(records, opts)));
+    compare_reads(h1, left, h2, right, left_name, right_name, opts)
+}
+
+/// [`compare_sams_with_options`] over records read as they are compared, in handfuls: a BAM's as
+/// they decode, with no round trip through SAM text, and neither file held.
+pub fn compare_reads(
     h1: &SamHeader,
-    left: impl Iterator<Item = Keyed>,
+    left: impl Iterator<Item = Reads>,
     h2: &SamHeader,
-    right: impl Iterator<Item = Keyed>,
+    right: impl Iterator<Item = Reads>,
     left_name: &str,
     right_name: &str,
     opts: &CompareOptions,
@@ -331,6 +494,7 @@ pub fn compare_records(
     // or (any other value) the unsorted path. Mismatched sort orders are deferred.
     let so1 = sort_order(h1);
     let so2 = sort_order(h2);
+    let (left, right) = (InTurn::new(left), InTurn::new(right));
 
     let mut m = SamComparisonMetric {
         left_file: left_name.to_string(),
@@ -368,6 +532,13 @@ pub fn compare_records(
             m.all_visited_equal()
         }
     };
+    for (pair, &count) in m.mapping_qualities.iter().enumerate() {
+        if count > 0 {
+            // `String.format("%d,%d", s1.getMappingQuality(), s2.getMappingQuality())`.
+            let key = format!("{},{}", pair >> 8, pair & 0xFF);
+            m.mq_histogram.insert(key, count);
+        }
+    }
     if opts.lenient_dup {
         let pairs = std::mem::take(&mut m.differing_duplicates);
         m.duplicate_markings_differ += lenient_duplicate_differences(h1, h2, &pairs);
@@ -637,20 +808,21 @@ fn lenient_duplicate_differences(
 
 /// `compareQueryNameSortedAlignments`: a merge of the two name-ordered streams by `PrimaryAlignmentKey`.
 fn compare_queryname(
-    mut left: impl Iterator<Item = Keyed>,
-    right: impl Iterator<Item = Keyed>,
+    mut left: InTurn<impl Iterator<Item = Reads>>,
+    mut right: InTurn<impl Iterator<Item = Reads>>,
     h1: &SamHeader,
     h2: &SamHeader,
     opts: &CompareOptions,
     m: &mut SamComparisonMetric,
 ) {
-    let mut right = right.peekable();
-    let mut next_left = left.next();
-    while let Some(l) = &next_left {
-        let Some(r) = right.peek() else {
+    use std::cmp::Ordering::{Equal, Greater, Less};
+    while let Some((l, compared)) = left.peek() {
+        let Some((r, other)) = right.peek() else {
             // `countRemaining(it1)` empties the left, and the loop goes on to read its current
             // record, which is null.
-            m.missing_right += 1 + left.count() as i64;
+            while left.next().is_some() {
+                m.missing_right += 1;
+            }
             m.thrown = Some(
                 "java.lang.NullPointerException: Cannot invoke \"htsjdk.samtools.SAMRecord.\
                  isSecondaryOrSupplementary()\" because \"rec\" is null"
@@ -658,23 +830,22 @@ fn compare_queryname(
             );
             return;
         };
-        match l.0.cmp(&r.0) {
-            std::cmp::Ordering::Less => {
-                m.missing_right += 1;
-                next_left = left.next();
-            }
-            std::cmp::Ordering::Greater => {
-                m.missing_left += 1;
-                right.next();
-            }
-            std::cmp::Ordering::Equal => {
-                tally(h1, &l.1, h2, &r.1, opts, m);
-                next_left = left.next();
-                right.next();
-            }
+        let order = (l.name, l.pair_status).cmp(&(r.name, r.pair_status));
+        match order {
+            Less => m.missing_right += 1,
+            Greater => m.missing_left += 1,
+            Equal => tally(h1, compared, h2, other, opts, m),
+        }
+        if order != Greater {
+            left.next();
+        }
+        if order != Less {
+            right.next();
         }
     }
-    m.missing_left += right.count() as i64;
+    while right.next().is_some() {
+        m.missing_left += 1;
+    }
 }
 
 /// `compareAlignmentCoordinates`: unmapped reads (no reference) sort last and equal to each other,
@@ -698,25 +869,22 @@ fn compare_alignment_coordinates(left: (i32, i32), right: &Compared) -> std::cmp
 /// per-type counts are commutative, so the port matches htsjdk's totals without reproducing its
 /// exact `LinkedHashMap` iteration order.
 fn compare_coordinate(
-    left: impl Iterator<Item = Keyed>,
-    right: impl Iterator<Item = Keyed>,
+    mut left: InTurn<impl Iterator<Item = Reads>>,
+    mut right: InTurn<impl Iterator<Item = Reads>>,
     h1: &SamHeader,
     h2: &SamHeader,
     opts: &CompareOptions,
     m: &mut SamComparisonMetric,
 ) {
-    use foldhash::HashMap;
     use std::cmp::Ordering::{Equal, Greater};
 
-    let (mut left, mut right) = (left.peekable(), right.peekable());
-    let mut left_unmatched: HashMap<Key, Compared> = HashMap::default();
-    let mut right_unmatched: HashMap<Key, Compared> = HashMap::default();
-
-    let mut left_here: HashMap<Key, Compared> = HashMap::default();
-    while let Some((key, anchor)) = left.next() {
-        if right.peek().is_none() {
+    let (mut left_unmatched, mut right_unmatched) = (ByKey::default(), ByKey::default());
+    let mut left_here = ByKey::default();
+    while let Some((_, first)) = left.peek() {
+        let here = (first.reference_index, first.alignment_start);
+        if !right.more() {
             // Right exhausted: match remaining lefts against saved rights, else MISSING_RIGHT.
-            for (key, l) in std::iter::once((key, anchor)).chain(left.by_ref()) {
+            while let Some((key, l)) = left.next() {
                 match right_unmatched.remove(&key) {
                     Some(r) => tally(h1, &l, h2, &r, opts, m),
                     None => m.missing_right += 1,
@@ -725,73 +893,66 @@ fn compare_coordinate(
             break;
         }
         // Grab all lefts sharing this coordinate.
-        let here = (anchor.reference_index, anchor.alignment_start);
-        left_here.insert(key, anchor);
-        while let Some((key, l)) =
-            left.next_if(|l| compare_alignment_coordinates(here, &l.1) == Equal)
+        while let Some((key, l)) = left.next_if(|l| compare_alignment_coordinates(here, l) == Equal)
         {
-            left_here.insert(key, l);
+            left_here.put(key, l);
         }
         // Advance right past everything ordered before this coordinate, saving those rights.
         while let Some((key, r)) =
-            right.next_if(|r| compare_alignment_coordinates(here, &r.1) == Greater)
+            right.next_if(|r| compare_alignment_coordinates(here, r) == Greater)
         {
-            right_unmatched.insert(key, r);
+            right_unmatched.put(key, r);
         }
         // Rights at this coordinate: match against left_here by key, else save.
         while let Some((key, r)) =
-            right.next_if(|r| compare_alignment_coordinates(here, &r.1) == Equal)
+            right.next_if(|r| compare_alignment_coordinates(here, r) == Equal)
         {
             match left_here.remove(&key) {
                 Some(l) => tally(h1, &l, h2, &r, opts, m),
-                None => {
-                    right_unmatched.insert(key, r);
-                }
+                None => right_unmatched.put(key, r),
             }
         }
         // Unmatched lefts at this coordinate carry over.
-        left_unmatched.extend(left_here.drain());
+        left_here.drain(|key, l| left_unmatched.put(key, l));
     }
 
     // Remaining rights: match against saved lefts, else MISSING_LEFT.
-    for (key, r) in right {
+    while let Some((key, r)) = right.next() {
         match left_unmatched.remove(&key) {
             Some(l) => tally(h1, &l, h2, &r, opts, m),
             None => m.missing_left += 1,
         }
     }
     // Saved lefts: match against saved rights, else MISSING_RIGHT.
-    for (k, l) in &left_unmatched {
-        match right_unmatched.remove(k) {
-            Some(r) => tally(h1, l, h2, &r, opts, m),
-            None => m.missing_right += 1,
-        }
-    }
-    m.missing_left += right_unmatched.len() as i64;
+    left_unmatched.drain(|key, l| match right_unmatched.remove(&key) {
+        Some(r) => tally(h1, &l, h2, &r, opts, m),
+        None => m.missing_right += 1,
+    });
+    m.missing_left += right_unmatched.reads.len() as i64;
 }
 
 /// `compareUnsortedAlignments`: with no order assumed, index every left by `PrimaryAlignmentKey`,
 /// match each right against it, and treat whatever is left over as missing. As above, the counts are
 /// commutative, so a plain map matches htsjdk's totals.
 fn compare_unsorted(
-    left: impl Iterator<Item = Keyed>,
-    right: impl Iterator<Item = Keyed>,
+    mut left: InTurn<impl Iterator<Item = Reads>>,
+    mut right: InTurn<impl Iterator<Item = Reads>>,
     h1: &SamHeader,
     h2: &SamHeader,
     opts: &CompareOptions,
     m: &mut SamComparisonMetric,
 ) {
-    use foldhash::HashMap;
-
-    let mut left_unmatched: HashMap<Key, Compared> = HashMap::default();
-    left_unmatched.extend(left);
-    for (key, r) in right {
+    let mut left_unmatched = ByKey::default();
+    while let Some((key, l)) = left.next() {
+        left_unmatched.put(key, l);
+    }
+    while let Some((key, r)) = right.next() {
         match left_unmatched.remove(&key) {
             Some(l) => tally(h1, &l, h2, &r, opts, m),
             None => m.missing_left += 1,
         }
     }
-    m.missing_right += left_unmatched.len() as i64;
+    m.missing_right += left_unmatched.reads.len() as i64;
 }
 
 /// The stdout line `CompareSAMs.doWork` prints.

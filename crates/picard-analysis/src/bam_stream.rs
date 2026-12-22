@@ -16,6 +16,7 @@
 //! read gives the answer: its error, raised there, or its records, taken up after the ones
 //! already handed over.
 
+use crate::bam_pieces::{Lending, Pieces, Relay, Whole, Work};
 use crate::record_validation::Validator;
 use htsjdk_bam::bases::NIBBLE_TO_BASE;
 use htsjdk_bam::cigar::{CigarElement, Op};
@@ -27,6 +28,7 @@ use htsjdk_bam::tag::Tag;
 use htsjdk_bam::text_parse::{ParseError, ValidationStringency};
 use htsjdk_bgzf::BgzfError;
 use std::cell::RefCell;
+use std::convert::Infallible;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read};
 use std::num::NonZeroUsize;
@@ -34,9 +36,9 @@ use std::os::unix::fs::FileExt;
 use std::rc::Rc;
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 
-const HEADER: usize = 18;
+pub(crate) const HEADER: usize = 18;
 const FOOTER: usize = 8;
-const MAX_BLOCK: usize = 64 * 1024;
+pub(crate) const MAX_BLOCK: usize = 64 * 1024;
 /// The most the inflated stream gives at once, [`JOB_BLOCKS`] blocks.
 const CHUNK: usize = 256 * 1024;
 /// How many inflated bytes of whole records the first pass hands a thread at a time.
@@ -140,9 +142,24 @@ impl Input {
         Input::open_with(path, ValidationStringency::default())
     }
 
+    /// [`Self::open`] for a tool that hands its records to [`Records::fold`], which checks the
+    /// blocks as it reads them: they are checked before only where it cannot.
+    pub fn open_to_fold(path: &str) -> Result<Input, InputError> {
+        Input::open_as(path, ValidationStringency::default(), false)
+    }
+
     /// [`Self::open`], a SAM input parsed at `stringency`, as the tools that pass their
     /// `VALIDATION_STRINGENCY` to `SamReaderFactory` read one.
     pub fn open_with(path: &str, stringency: ValidationStringency) -> Result<Input, InputError> {
+        Input::open_as(path, stringency, true)
+    }
+
+    /// Opens a BAM with its blocks' checks made now, or left to be made when it is read.
+    fn open_as(
+        path: &str,
+        stringency: ValidationStringency,
+        checked: bool,
+    ) -> Result<Input, InputError> {
         let mut head = Vec::new();
         File::open(path)
             .and_then(|f| f.take(4).read_to_end(&mut head))
@@ -173,11 +190,14 @@ impl Input {
                 records: Records::Decoded(records.into_iter(), None),
             });
         }
-        if structure_clean(path) == Some(true) {
-            stream(path)
-        } else {
-            whole(path)
+        if checked && structure_clean(path) != Some(true) {
+            return whole(path);
         }
+        let mut input = stream(path)?;
+        if let Records::Stream(streaming, _) = &mut input.records {
+            streaming.unchecked = !checked;
+        }
+        Ok(input)
     }
 
     /// Whether the records are decoded from the file as they are taken, rather than held.
@@ -324,6 +344,8 @@ pub struct Streaming {
     /// Whether the batch `current` holds decoded whole; if not, the stream ends after it.
     whole: bool,
     path: String,
+    /// Whether its blocks are still to be checked: [`Input::open_to_fold`].
+    unchecked: bool,
     handed: usize,
     /// The tags to decode, when not all of them: [`Input::keeping_tags`].
     keep: Option<&'static [&'static [u8; 2]]>,
@@ -333,6 +355,8 @@ pub struct Streaming {
     encoded: bool,
     /// Whether they are decoded with their bases and qualities: [`Records::without_sequences`].
     sequences: bool,
+    /// What of them no two threads share: [`Records::by_name`].
+    together: Whole,
 }
 
 impl Streaming {
@@ -345,11 +369,13 @@ impl Streaming {
             used: Used::default(),
             whole: true,
             path: path.to_string(),
+            unchecked: false,
             handed: 0,
             keep: None,
             lending: false,
             encoded: false,
             sequences: true,
+            together: Whole::default(),
         }
     }
 
@@ -359,6 +385,10 @@ impl Streaming {
         // Started at the first record: a tool that opens an input for its header and opens it again
         // to read it would otherwise inflate and decode the first batches for nothing.
         if let Some((stream, validator)) = self.unstarted.take() {
+            if self.unchecked && structure_clean(&self.path) != Some(true) {
+                self.whole = false;
+                return Err(());
+            }
             let (send, pieces) = mpsc::sync_channel(BATCHES_AHEAD);
             let how = Decoding {
                 validator,
@@ -415,7 +445,7 @@ impl Streaming {
 }
 
 /// How an input's batches are decoded.
-struct Decoding {
+pub(crate) struct Decoding {
     /// The checks to ask of each record.
     validator: Validator,
     keep: Option<&'static [&'static [u8; 2]]>,
@@ -487,19 +517,19 @@ fn decode_batch(mut raw: Vec<u8>, how: &Decoding, mut batch: Batch) -> (Batch, b
 }
 
 /// What [`decode_next`] answers of a record.
-struct Next {
+pub(crate) struct Next {
     /// How long it is.
-    used: usize,
+    pub used: usize,
     /// Whether it can go with its bytes.
-    with_bytes: bool,
+    pub with_bytes: bool,
     /// [`AsRead::group`].
-    group: Option<u32>,
+    pub group: Option<u32>,
     /// [`Validator::passes`].
-    passes: bool,
+    pub passes: bool,
 }
 
 /// The record of `raw` at `at`, decoded over `record`. `None` for one that does not decode.
-fn decode_next(
+pub(crate) fn decode_next(
     raw: &mut [u8],
     at: usize,
     how: &Decoding,
@@ -538,77 +568,6 @@ fn decode_next(
         group: None,
         passes: how.validator.passes(record),
     })
-}
-
-/// Reads the records of [`Batches`], on any thread, as [`Records::lend_encoded`] lends them.
-pub struct BatchReader(Decoding);
-
-impl BatchReader {
-    pub fn new(
-        validator: Validator,
-        keep: &'static [&'static [u8; 2]],
-        to_bam: bool,
-    ) -> BatchReader {
-        BatchReader(Decoding {
-            validator,
-            keep: Some(keep),
-            over: to_bam,
-            encoded: to_bam,
-            sequences: true,
-            used: Used::default(),
-        })
-    }
-
-    /// Gives `each` the records of a batch in turn, until it answers `None`. `None` also where one
-    /// does not decode, or does not pass validation in silence.
-    pub fn read(
-        &self,
-        raw: &mut [u8],
-        mut each: impl FnMut(&mut AsRead) -> Option<()>,
-    ) -> Option<()> {
-        let (mut at, mut scratch, mut record) = (0, Vec::new(), BamRecord::default());
-        while at < raw.len() {
-            let next = decode_next(raw, at, &self.0, &mut scratch, &mut record)?;
-            if !next.passes {
-                return None;
-            }
-            each(&mut AsRead {
-                record: &mut record,
-                bytes: next.with_bytes.then(|| &raw[at..at + next.used]),
-                group: next.group,
-            })?;
-            at += next.used;
-        }
-        Some(())
-    }
-}
-
-/// Reads the fields of records, without their tags, bases and qualities.
-pub struct Outlines {
-    how: Decoding,
-    scratch: Vec<u8>,
-}
-
-impl Outlines {
-    pub fn new(header: &SamHeader) -> Outlines {
-        Outlines {
-            how: Decoding {
-                validator: Validator::new(header, &[]),
-                keep: Some(&[]),
-                over: true,
-                encoded: false,
-                sequences: false,
-                used: Used::default(),
-            },
-            scratch: Vec::new(),
-        }
-    }
-
-    /// Reads those of the record of `bytes` over `record`: `false` where only the whole decode can
-    /// answer.
-    pub fn read(&mut self, bytes: &[u8], record: &mut BamRecord) -> bool {
-        decode_over(bytes, &self.how, &mut self.scratch, record).is_some()
-    }
 }
 
 /// Whether `bytes`, which [`decode_over`] read `record` from, are what encoding the record read
@@ -782,7 +741,7 @@ pub(crate) fn nul_at(bytes: &[u8]) -> Option<usize> {
 }
 
 /// The fixed fields' size, with the length before them.
-const FIXED: usize = 36;
+pub(crate) const FIXED: usize = 36;
 
 /// The rest of [`decode_over`]: the tags after the [`FIXED`] zeros of `scratch`, and the fields.
 fn decode_fields(
@@ -936,6 +895,150 @@ impl Records {
 }
 
 impl Records {
+    /// Hands every record to one of several accumulators, each `new` and on a thread of its own, for
+    /// a tool to which their order is nothing; with `in_order` they are held to go through the
+    /// references in turn. `Err` has the records back, none of them handed over, where only a read
+    /// from first to last can answer: that of a SAM, or of a BAM with something to say about one of
+    /// its records, or whose `accept` answered `false`.
+    pub fn fold<A: Send>(
+        self,
+        in_order: bool,
+        new: impl Fn() -> A + Sync,
+        accept: impl Fn(&mut A, &mut AsRead) -> bool + Sync,
+    ) -> Result<Vec<A>, Records> {
+        struct Fold<N, F>(N, F);
+
+        impl<A: Send, N: Fn() -> A + Sync, F: Fn(&mut A, &mut AsRead) -> bool + Sync> Work for Fold<N, F> {
+            type Part = A;
+
+            fn begin(&self) -> A {
+                (self.0)()
+            }
+
+            fn accept(&self, part: &mut A, read: &mut AsRead) -> bool {
+                (self.1)(part, read)
+            }
+        }
+
+        self.share(false, in_order, &Fold(new, accept))
+    }
+
+    /// [`Self::fold`] for a tool whose records do matter in their order. An accumulator has a stretch
+    /// of the records at a time. After each it has a `turn`, in the order of the stretches and with no
+    /// other accumulator in its own, with what one leaves to the next, which is `first` at first; then,
+    /// beside the others, `close` puts away what is settled. The last answer is what the last one left.
+    pub fn fold_in_turn<A: Send, T: Send>(
+        self,
+        new: impl Fn() -> A + Sync,
+        accept: impl Fn(&mut A, &mut AsRead) -> bool + Sync,
+        first: T,
+        turn: impl Fn(&mut A, &mut T) -> bool + Sync,
+        close: impl Fn(&mut A) -> bool + Sync,
+    ) -> Result<(Vec<A>, T), Records> {
+        struct InTurn<N, F, T, U, C> {
+            new: N,
+            accept: F,
+            relay: Relay<T>,
+            turn: U,
+            close: C,
+        }
+
+        impl<A, T, N, F, U, C> Work for InTurn<N, F, T, U, C>
+        where
+            A: Send,
+            T: Send,
+            N: Fn() -> A + Sync,
+            F: Fn(&mut A, &mut AsRead) -> bool + Sync,
+            U: Fn(&mut A, &mut T) -> bool + Sync,
+            C: Fn(&mut A) -> bool + Sync,
+        {
+            type Part = A;
+
+            fn begin(&self) -> A {
+                (self.new)()
+            }
+
+            fn accept(&self, part: &mut A, read: &mut AsRead) -> bool {
+                (self.accept)(part, read)
+            }
+
+            fn end(&self, part: &mut A, number: u64) -> bool {
+                let turn = |left: &mut T| (self.turn)(part, left);
+                self.relay.pass(number, turn) == Some(true) && (self.close)(part)
+            }
+
+            fn stop(&self) {
+                self.relay.stop();
+            }
+        }
+
+        let work = InTurn {
+            new,
+            accept,
+            relay: Relay::new(cores(), first),
+            turn,
+            close,
+        };
+        let parts = self.share(false, false, &work)?;
+        let (_, left) = work.relay.into_inner().expect("no thread panicked");
+        Ok((parts, left))
+    }
+
+    /// [`Self::fold`] of any work, its records `encoded` as [`Self::lend_encoded`] lends them.
+    pub(crate) fn share<W: Work>(
+        self,
+        encoded: bool,
+        in_order: bool,
+        work: &W,
+    ) -> Result<Vec<W::Part>, Records> {
+        let share = |pieces| Ok::<_, Infallible>(crate::bam_pieces::share(&pieces, work));
+        let Ok(parts) = self.in_pieces(encoded, in_order, share);
+        parts
+    }
+
+    /// What `with` makes of the records by the piece, `encoded` as [`Self::lend_encoded`] lends them
+    /// and held to go through the references in turn with `in_order`: or the records back where they
+    /// cannot be had like that, or it makes nothing of them.
+    pub fn in_pieces<T, E>(
+        self,
+        encoded: bool,
+        in_order: bool,
+        with: impl FnOnce(Pieces) -> Result<Option<T>, E>,
+    ) -> Result<Result<T, Records>, E> {
+        let (mut streaming, validator) = match self {
+            Records::Stream(streaming, validator) => (streaming, validator),
+            other => return Ok(Err(other)),
+        };
+        let Some((unread, ahead)) = streaming.unstarted.take() else {
+            return Ok(Err(Records::Stream(streaming, validator)));
+        };
+        let how = Decoding {
+            validator: ahead,
+            keep: streaming.keep,
+            over: true,
+            encoded,
+            sequences: streaming.sequences,
+            used: Used::default(),
+        };
+        // Nothing but the header has been read from it.
+        let header = unread.start;
+        drop(unread);
+        let (path, validated) = (&streaming.path, validator.is_some());
+        let pieces = Pieces::new(path, header, how, validated, in_order, streaming.together);
+        if let Some(made) = pieces.map(with).transpose()?.flatten() {
+            return Ok(Ok(made));
+        }
+        let mut again = stream(path).unwrap_or_else(|e| report(e)).records;
+        if let Records::Stream(again, checks) = &mut again {
+            again.keep = streaming.keep;
+            again.sequences = streaming.sequences;
+            again.unchecked = streaming.unchecked;
+            again.together = streaming.together;
+            *checks = checks.take().filter(|_| validated);
+        }
+        Ok(Err(again))
+    }
+
     /// [`Input::keeping_tags`].
     pub fn keeping_tags(mut self, keep: &'static [&'static [u8; 2]]) -> Records {
         if let Records::Stream(streaming, _) = &mut self {
@@ -953,6 +1056,23 @@ impl Records {
         self
     }
 
+    /// For a tool that looks at the records of a template together: records one after the other that
+    /// have the same name are never shared out to more than one thread.
+    pub fn by_name(mut self) -> Records {
+        if let Records::Stream(streaming, _) = &mut self {
+            streaming.together = Whole::Names;
+        }
+        self
+    }
+
+    /// [`Self::by_name`], for a tool that looks at the records that begin at one place together.
+    pub fn by_place(mut self) -> Records {
+        if let Records::Stream(streaming, _) = &mut self {
+            streaming.together = Whole::Places;
+        }
+        self
+    }
+
     /// The records lent one at a time, for a tool that looks at each and keeps none, nor writes one
     /// to a BAM ([`decode_over`] says why). The decoding threads read the next ones into those it is
     /// done with, so a run allocates the records of the batches in flight and no others.
@@ -962,6 +1082,7 @@ impl Records {
         }
         Lent {
             records: self,
+            lent: 0,
             taken: None,
         }
     }
@@ -978,6 +1099,7 @@ impl Records {
         }
         Lent {
             records: self,
+            lent: 0,
             taken: None,
         }
     }
@@ -993,6 +1115,8 @@ pub struct AsRead<'a> {
     /// The place of its read group in the header of its file, or `None` where the tags of `record`
     /// say whether it has one.
     pub(crate) group: Option<u32>,
+    /// Its place among the records of the file, from zero on, where the file's reader lends it.
+    pub number: u64,
 }
 
 impl AsRead<'_> {
@@ -1064,12 +1188,13 @@ impl AsRead<'_> {
             record: self.record,
             bytes: Some(buffer),
             group: self.group,
+            number: self.number,
         })
     }
 }
 
 /// A record lent, held past the next one.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Kept {
     /// As [`AsRead::record`], but for what [`AsRead::keep`] leaves out.
     pub record: BamRecord,
@@ -1092,15 +1217,10 @@ impl Kept {
     /// Reads the record `bytes` hold over this one, with its fixed fields, its name and its CIGAR
     /// alone: `false` where the name is not ASCII, for the whole decode to read.
     pub(crate) fn read_outline(&mut self, bytes: &[u8]) -> bool {
-        let (fixed, rest) = bytes.split_first_chunk().expect("a whole record");
-        let (name, rest) = rest.split_at(usize::from(fixed[12]));
-        let cigar = &rest[..4 * usize::from(u16::from_le_bytes([fixed[16], fixed[17]]))];
-        let record = &mut self.record;
-        let read = decode_fields(&mut [0; FIXED], record, fixed, name, cigar, &[], &[]);
         self.group = None;
         self.bytes.clear();
         self.bytes.extend_from_slice(bytes);
-        read.is_some()
+        read_outline(&mut self.record, bytes).is_some()
     }
 
     /// Reads the bases and the qualities [`Self::read_outline`] left.
@@ -1115,6 +1235,7 @@ impl Kept {
             record: &mut self.record,
             bytes: (!self.bytes.is_empty()).then_some(&self.bytes),
             group: self.group,
+            number: 0,
         }
     }
 
@@ -1125,6 +1246,15 @@ impl Kept {
             bytes => whole_of(bytes, &self.record),
         }
     }
+}
+
+/// Reads the record `bytes` hold over `record`, with its fixed fields, its name and its CIGAR alone.
+/// `None` where the name is not ASCII.
+pub(crate) fn read_outline(record: &mut BamRecord, bytes: &[u8]) -> Option<()> {
+    let (fixed, rest) = bytes.split_first_chunk().expect("a whole record");
+    let (name, rest) = rest.split_at(usize::from(fixed[12]));
+    let cigar = &rest[..4 * usize::from(u16::from_le_bytes([fixed[16], fixed[17]]))];
+    decode_fields(&mut [0; FIXED], record, fixed, name, cigar, &[], &[])
 }
 
 /// The record `bytes` hold, with the fixed fields of `record`, which was read from them.
@@ -1159,11 +1289,24 @@ impl Spares {
             spares.push(record);
         }
     }
+
+    /// What [`Self::give`] gave and [`Self::take`] did not take.
+    pub fn take_all(&self) -> Vec<BamRecord> {
+        self.0.take()
+    }
+}
+
+impl From<Vec<BamRecord>> for Spares {
+    fn from(spares: Vec<BamRecord>) -> Self {
+        Spares(Rc::new(RefCell::new(spares)))
+    }
 }
 
 /// [`Records::lend`].
 pub struct Lent {
     records: Records,
+    /// How many records have been lent.
+    lent: u64,
     /// The record lent, where the input is one that gives them.
     taken: Option<BamRecord>,
 }
@@ -1192,6 +1335,7 @@ impl Lent {
 
     /// Moves to the next record, if there is one.
     pub fn advance(&mut self) -> bool {
+        self.lent += 1;
         if let Records::Stream(streaming, validator) = &mut self.records {
             if streaming.advance() == Ok(true) {
                 let lent = &streaming.current.records[streaming.at - 1];
@@ -1221,6 +1365,7 @@ impl Lent {
                 record: taken,
                 bytes: None,
                 group: None,
+                number: self.lent - 1,
             },
             (None, Records::Stream(streaming, _)) => {
                 let Batch { records, raw } = &mut streaming.current;
@@ -1229,10 +1374,17 @@ impl Lent {
                     record: &mut lent.record,
                     bytes: lent.raw.map(|(from, to)| &raw[from..to]),
                     group: lent.group,
+                    number: self.lent - 1,
                 }
             }
             _ => unreachable!("advanced to a record"),
         }
+    }
+}
+
+impl Lending for Lent {
+    fn next_encoded(&mut self) -> Option<AsRead<'_>> {
+        self.advance().then(|| self.current())
     }
 }
 
@@ -1270,59 +1422,6 @@ fn stream(path: &str) -> Result<Input, InputError> {
     })
 }
 
-/// A clean BAM's records as batches of their bytes, cut at the lengths they declare, for a tool
-/// that decodes them on every core: the single pass [`Input::open`] streams, without decoding.
-pub struct Batches {
-    stream: Option<FileStream>,
-    tail: bool,
-    /// Whether every block passes htsjdk's checks, found on a thread of its own while the stream
-    /// is read: nothing is answered from the batches before the end, so it need not come first.
-    structure: Option<std::thread::JoinHandle<Option<bool>>>,
-}
-
-/// The header, the checks [`Records`] would run on each record, and the record batches of the BAM
-/// at `path`; or `None` where its blocks or its header are what [`Input::open`] answers for.
-pub fn batches(path: &str) -> Option<(SamHeader, Validator, Batches)> {
-    let file = File::open(path).ok()?;
-    let checked = path.to_string();
-    let structure = Some(std::thread::spawn(move || structure_clean(&checked)));
-    // The batches go to every core, so the stream they are cut from is what limits the read.
-    let mut stream = RecordStream::new(inflater_of(
-        inflate_workers(),
-        Blocks::new(BufReader::new(file)),
-    ));
-    let header = stream.header().ok()?;
-    let validator = Validator::new(&header, &stream.binary_sequences);
-    let batches = Batches {
-        stream: Some(stream),
-        tail: false,
-        structure,
-    };
-    Some((header, validator, batches))
-}
-
-impl Batches {
-    /// The next batches, `count` at most, and none once the stream has ended as the whole-file
-    /// read would have. `None` where it ends otherwise, which [`Input::open`] answers for.
-    pub fn next_round(&mut self, count: usize) -> Option<Vec<Vec<u8>>> {
-        if self.tail {
-            let clean = self.structure.take().and_then(|s| s.join().ok().flatten());
-            let mut stream = self.stream.take()?;
-            return match stream.record() {
-                Ok(None) if clean == Some(true) && ended_clean(stream) => Some(Vec::new()),
-                _ => None,
-            };
-        }
-        let stream = self.stream.as_mut()?;
-        let (batches, tail) = stream.cut(count.max(1), BATCH).ok()?;
-        self.tail = tail;
-        if batches.is_empty() {
-            return self.next_round(count);
-        }
-        Some(batches)
-    }
-}
-
 /// Whether every block of the BAM at `path` passes the checks htsjdk's reader makes, read without
 /// inflating anything; `None` when the file cannot be read. `Some(false)` is a file that
 /// [`Input::open`] refuses.
@@ -1358,7 +1457,7 @@ pub fn structure_clean(path: &str) -> Option<bool> {
 
 /// The length a BGZF block's header declares, when it passes the checks
 /// `BgzfReader::next_block` makes, and no others.
-fn block_length(h: &[u8]) -> Option<usize> {
+pub(crate) fn block_length(h: &[u8]) -> Option<usize> {
     let block_length = u16::from_le_bytes([h[16], h[17]]) as usize + 1;
     (h[0] == 0x1f
         && h[1] == 0x8b
@@ -1488,80 +1587,6 @@ pub fn header_only(path: &str) -> Option<SamHeader> {
     .ok()
 }
 
-/// A BAM decoded in one pass, for a tool that can throw away what it made of the records: the
-/// header to `on_header`, then each record, validated, to `on_record`. `true` when the whole-file
-/// read would have handed over the same records and raised nothing; `false` at the first sign
-/// otherwise, for the caller to read the file whole for the answer it gave. The records have the
-/// tags of `keep` alone, or all of them, and each is read over the last.
-pub fn one_pass(
-    path: &str,
-    keep: Option<&'static [&'static [u8; 2]]>,
-    on_header: impl FnOnce(&SamHeader),
-    mut on_record: impl FnMut(&BamRecord),
-) -> bool {
-    let Ok(file) = File::open(path) else {
-        return false;
-    };
-    let mut stream = RecordStream::new(inflater(Blocks::new(BufReader::new(file))));
-    let Ok(header) = stream.header() else {
-        return false;
-    };
-    let mut validator = Validator::new(&header, &stream.binary_sequences);
-    let how = Decoding {
-        validator: Validator::new(&header, &stream.binary_sequences),
-        keep,
-        over: true,
-        encoded: false,
-        sequences: true,
-        used: Used::default(),
-    };
-    on_header(&header);
-    let mut read = |record: &BamRecord, passes: bool| {
-        if passes {
-            validator.skip();
-        } else if validator.check(record).is_err() {
-            return false;
-        }
-        on_record(record);
-        true
-    };
-    let (mut scratch, mut record) = (Vec::new(), BamRecord::default());
-    loop {
-        let Ok((batches, tail)) = stream.cut(1, BATCH) else {
-            return false;
-        };
-        for mut raw in batches {
-            let mut at = 0;
-            while at < raw.len() {
-                match decode_next(&mut raw, at, &how, &mut scratch, &mut record) {
-                    Some(next) if read(&record, next.passes) => at += next.used,
-                    _ => return false,
-                }
-            }
-            CUT.give(raw);
-        }
-        if tail {
-            break;
-        }
-    }
-    loop {
-        match stream.record() {
-            Ok(Some(record)) if read(&record, how.validator.passes(&record)) => {}
-            Ok(None) => break,
-            _ => return false,
-        }
-    }
-    let mut inflater = stream.into_inner();
-    if io::copy(&mut inflater, &mut io::sink()).is_err() {
-        return false;
-    }
-    let inflated = inflater.count;
-    let Ok(mut blocks) = inflater.inner.finish() else {
-        return false;
-    };
-    io::copy(&mut blocks, &mut io::sink()).is_ok() && !blocks.damaged && blocks.declared == inflated
-}
-
 /// A BGZF stream inflated a few blocks ahead on several threads, counting what it inflates.
 pub struct MultithreadedInflater<R> {
     inner: BlockInflater<R>,
@@ -1571,7 +1596,7 @@ pub struct MultithreadedInflater<R> {
 /// The cores a run may keep busy at once: `RAYON_NUM_THREADS` when set, as rayon reads it (0 or
 /// unparsable is the default), else every core. Read from the environment, not from rayon, so
 /// [`budget_threads`] can still size the global pool.
-pub(crate) fn cores() -> usize {
+pub fn cores() -> usize {
     std::env::var("RAYON_NUM_THREADS")
         .ok()
         .and_then(|n| n.parse::<usize>().ok())
@@ -1691,7 +1716,7 @@ fn inflate_blocks(decompressor: &mut libdeflater::Decompressor, blocks: &[Vec<u8
 }
 
 /// One block into the head of `out`, which holds at least its declared size.
-fn inflate_block(
+pub(crate) fn inflate_block(
     decompressor: &mut libdeflater::Decompressor,
     block: &[u8],
     out: &mut [u8],
@@ -2281,6 +2306,89 @@ mod tests {
         }
     }
 
+    /// The records of a file with one contig in the order of their places, and whether they were
+    /// shared out among threads.
+    fn folded(path: &str) -> (Result<Vec<BamRecord>, String>, bool) {
+        let input = match Input::open_to_fold(path) {
+            Ok(input) => input,
+            Err(e) => return (Err(e.message()), false),
+        };
+        let keep = |part: &mut Vec<BamRecord>, read: &mut AsRead| {
+            part.push(read.record.clone());
+            true
+        };
+        match input.records.fold(true, Vec::new, keep) {
+            Ok(parts) => {
+                let mut all = parts.concat();
+                all.sort_by_key(|record| (record.alignment_start == 0, record.alignment_start));
+                (Ok(all), true)
+            }
+            Err(mut records) => {
+                let all: Result<Vec<_>, InputError> =
+                    std::iter::from_fn(|| records.try_next().transpose()).collect();
+                (all.map_err(|e| e.message()), false)
+            }
+        }
+    }
+
+    /// BGZF blocks of `size` bytes each, not compressed.
+    fn stored(plain: &[u8], size: usize) -> Vec<u8> {
+        let mut out = Vec::new();
+        for data in plain.chunks(size).chain([&[][..]]) {
+            let length = data.len() as u16;
+            out.extend_from_slice(&[31, 139, 8, 4, 0, 0, 0, 0, 0, 255, 6, 0, 66, 67, 2, 0]);
+            out.extend_from_slice(&(length + 30).to_le_bytes());
+            out.push(1);
+            out.extend_from_slice(&length.to_le_bytes());
+            out.extend_from_slice(&(!length).to_le_bytes());
+            out.extend_from_slice(data);
+            let mut crc = libdeflater::Crc::new();
+            crc.update(data);
+            out.extend_from_slice(&crc.sum().to_le_bytes());
+            out.extend_from_slice(&u32::from(length).to_le_bytes());
+        }
+        out
+    }
+
+    /// Whatever its blocks and its records are, a file shared out among threads has the records it
+    /// has when it is read through.
+    #[test]
+    fn a_file_shared_out_has_the_same_records() {
+        let (plain, start) = plain_bam(20_000);
+        let last = record_at(&plain, start, 19_999);
+        let unplaced = sam_text(19_999) + "u\t4\t*\t0\t0\t*\t*\t0\t0\tACGT\tIIII\n";
+        let (unplaced, _) = plain_of(&unplaced);
+        let mut back = plain.clone();
+        back[record_at(&plain, start, 9_000) + 4] = 1;
+        let mut damaged = stored(&plain, 60_000);
+        let end = damaged.len();
+        damaged[end / 2] ^= 0xff;
+        let truncated = stored(&plain, 60_000)[..end / 2].to_vec();
+        let cases = [
+            (stored(&plain, 60_000), true),
+            (stored(&plain, 777), true),
+            (stored(&plain[..start], 60_000), true),
+            (stored(&unplaced, 60_000), true),
+            (stored(&back, 60_000), false),
+            (stored(&plain[..last + 50], 60_000), false),
+            (damaged, false),
+            (truncated, false),
+        ];
+        let dir = std::env::temp_dir().join(format!("bam-shared-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (i, (bytes, shared)) in cases.iter().enumerate() {
+            let path = dir.join(format!("{i}.bam"));
+            std::fs::write(&path, bytes).unwrap();
+            let path = path.to_str().unwrap();
+            let (ours, threads) = folded(path);
+            let (through, _) = streamed(path);
+            let through = through.map(|(_, records)| records);
+            assert!(ours == through, "case {i}");
+            assert_eq!(threads, *shared, "case {i}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// Opens and reads to the end, as a tool does, with the error a mid-stream fallback raises
     /// returned rather than reported.
     fn streamed(path: &str) -> (Result<(SamHeader, Vec<BamRecord>), String>, bool) {
@@ -2303,7 +2411,8 @@ mod tests {
     }
 
     fn sam_text(n: usize) -> String {
-        let mut text = String::from("@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:chr1\tLN:100000\n");
+        let mut text = String::from("@HD\tVN:1.6\tSO:coordinate\n");
+        text += "@SQ\tSN:chr1\tLN:100000\n@SQ\tSN:chr2\tLN:100000\n";
         for i in 0..n {
             let seq: String = (0..50).map(|j| b"ACGT"[(i + j) % 4] as char).collect();
             text.push_str(&format!(
@@ -2332,7 +2441,11 @@ mod tests {
 
     /// The plain BAM stream of `n` records, and where its records begin.
     fn plain_bam(n: usize) -> (Vec<u8>, usize) {
-        let (header, records) = htsjdk_bam::sam_file::read_sam(&sam_text(n)).unwrap();
+        plain_of(&sam_text(n))
+    }
+
+    fn plain_of(sam: &str) -> (Vec<u8>, usize) {
+        let (header, records) = htsjdk_bam::sam_file::read_sam(sam).unwrap();
         let mut writer = htsjdk_bam::writer::BamWriter::new(Vec::new(), &header).unwrap();
         for record in &records {
             writer.write(record).unwrap();
