@@ -13,10 +13,12 @@
 
 use picard_analysis::add_or_replace_read_groups::iso8601;
 use picard_analysis::args::arg;
+use picard_analysis::fastq_pieces::{Piece, Shared};
 use picard_analysis::fastq_to_sam::{
     determine_quality_format, fastq_records, full_header, read_fastq, FastqSource, FullOptions,
     ReadAhead, MAX_RECORDS_TO_ITERATE,
 };
+use picard_analysis::rewrite::Put;
 use picard_analysis::sort_sam::{sorting_args, SortOrder, Sorting};
 use picard_analysis::stream_output::Output;
 
@@ -183,23 +185,40 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         quality_format: format,
         allow_and_ignore_empty_lines: skip_blank_lines,
     };
+    // A queryname output is sorted through a SortingCollection, and any other is written in the
+    // FASTQ's order; either way a refused record leaves no output. The files are read on every core
+    // if there is nothing in them to refuse.
+    let header = full_header(&options);
     let records = fastq_records(&first_source, second_source.as_ref(), &options)
         .unwrap_or_else(|thrown| refuse(thrown));
-    // A queryname output is sorted through a SortingCollection, and any other is written in the
-    // FASTQ's order; either way a refused record leaves no output.
-    let header = full_header(&options);
+    let shared = Shared::open(&first_source, second_source.as_ref(), &options);
     if options.sort_order == "queryname" {
         let mut sorting =
             Sorting::new(SortOrder::Queryname, &output, &header, sorting_args(&args)?);
-        for record in records {
-            sorting.add(record.unwrap_or_else(|thrown| refuse(thrown)))?;
-        }
-        let sorted = sorting.into_sorted()?;
+        let sorted = shared.and_then(|files| {
+            let put = |piece: &mut Piece, _: u64, out: &mut dyn Put| files.put(piece, out);
+            sorting.fill(|piece| files.take(piece), put)
+        });
+        let sorted = match sorted {
+            Some(sorted) => sorted?,
+            None => {
+                for record in records {
+                    sorting.add(record.unwrap_or_else(|thrown| refuse(thrown)))?;
+                }
+                sorting.into_sorted()?
+            }
+        };
         let mut out = Output::create(&output, &header, false)?;
         sorted.write_to(&mut out)?;
         return out.finish_create_index();
     }
     let mut out = Output::create(&output, &header, false)?;
+    if let Some(files) = shared {
+        let put = |piece: &mut Piece, _: u64, out: &mut dyn Put| files.put(piece, out);
+        if out.fill(|piece| files.take(piece), put)? {
+            return out.finish_create_index();
+        }
+    }
     for record in records {
         match record {
             Ok(record) => out.write(&record)?,

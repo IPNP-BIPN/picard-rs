@@ -25,7 +25,7 @@ use htsjdk_bam::header::{ReadGroup, SamHeader};
 use htsjdk_bam::query_name;
 use htsjdk_bam::record::BamRecord;
 use htsjdk_bam::sam_file::write_sam;
-use htsjdk_bam::tag::{Tag, TagValue};
+use htsjdk_bam::tag::{Tag, TagValue, Tags};
 
 /// The options that gate the unpaired path.
 #[derive(Debug, Clone)]
@@ -174,30 +174,102 @@ pub fn full_header(opts: &FullOptions) -> SamHeader {
     header
 }
 
-/// `convertQuality`: the quality characters as Phred values, in the encoding they were read in.
-fn convert_quality(text: String, format: &str) -> Vec<u8> {
-    let mut qualities = text.into_bytes();
-    let less = |qualities: &mut [u8], addend: u8| {
-        (qualities.iter_mut()).for_each(|q| *q = q.wrapping_sub(addend));
-    };
+/// `convertQuality`: the quality characters as Phred values, in the encoding they were read in, over
+/// `qualities`.
+fn convert_quality(text: &[u8], format: &str, qualities: &mut Vec<u8>) {
+    qualities.clear();
     match format {
-        "Illumina" => less(&mut qualities, 64),
-        "Solexa" => {
-            for q in &mut qualities {
-                // `SolexaQualityConverter`: below the addend a quality is zero, above it the
-                // log-odds conversion, rounded.
-                *q = if *q < 64 {
-                    0
-                } else {
-                    let solexa = (*q as f64 - 64.0) / 10.0;
-                    (10.0 * jmath::math::log10(1.0 + jmath::strict_math::pow(10.0, solexa))).round()
-                        as u8
-                }
+        "Illumina" => qualities.extend(text.iter().map(|q| q.wrapping_sub(64))),
+        "Solexa" => qualities.extend(text.iter().map(|&q| {
+            // `SolexaQualityConverter`: below the addend a quality is zero, above it the log-odds
+            // conversion, rounded.
+            if q < 64 {
+                return 0;
             }
-        }
-        _ => less(&mut qualities, 33),
+            let solexa = (q as f64 - 64.0) / 10.0;
+            (10.0 * jmath::math::log10(1.0 + jmath::strict_math::pow(10.0, solexa))).round() as u8
+        })),
+        _ => qualities.extend(text.iter().map(|q| q.wrapping_sub(33))),
     }
-    qualities
+}
+
+/// `createSamRecord`, for the records of one run.
+pub(crate) struct Maker<'a> {
+    opts: &'a FullOptions,
+    /// Every record's tags, as they are read back: a copy of those is a copy of their bytes.
+    tags: Tags,
+}
+
+impl<'a> Maker<'a> {
+    pub fn new(opts: &'a FullOptions) -> Maker<'a> {
+        let mut group = BamRecord::default();
+        let id = TagValue::Str(opts.read_group_name.clone());
+        group.tags.insert(Tag::new(b"RG"), id);
+        let read_back = (group.encode().ok()).and_then(|bytes| BamRecord::decode(&bytes).ok()?);
+        Maker {
+            opts,
+            tags: read_back.map_or(group.tags, |(record, _)| record.tags),
+        }
+    }
+
+    /// A record for [`Self::make`] to go over.
+    pub fn blank(&self) -> BamRecord {
+        BamRecord {
+            tags: self.tags.clone(),
+            ..Default::default()
+        }
+    }
+
+    /// Makes `record`, which was [`Self::blank`] once, that of a read; or gives the first quality
+    /// that is out of range.
+    pub fn make(
+        &self,
+        (bases, qualities): (&str, &str),
+        name: &str,
+        flags: u16,
+        record: &mut BamRecord,
+    ) -> Result<(), u8> {
+        let made = &mut record.base_qualities;
+        convert_quality(qualities.as_bytes(), &self.opts.quality_format, made);
+        let refused = |q: u8| i32::from(q) < self.opts.min_q || i32::from(q) > self.opts.max_q;
+        if crate::base_class::any(made, refused) {
+            let first = made.iter().find(|&&q| refused(q));
+            return Err(first.copied().unwrap_or_default());
+        }
+        record.read_name.clear();
+        record.read_name.push_str(name);
+        record.flags = flags;
+        // `SAMRecord.setReadString` keeps them as `SAMUtils.normalizeBases` makes them.
+        record.read_bases.clear();
+        let normal = bases.bytes().map(|base| match base.to_ascii_uppercase() {
+            b'.' => b'N',
+            upper => upper,
+        });
+        record.read_bases.extend(normal);
+        Ok(())
+    }
+}
+
+/// `doPaired`'s checks of the names of a pair: the one both go by, or the throwable.
+pub(crate) fn pair_name<'n>(name1: &'n str, name2: &str) -> Result<&'n str, String> {
+    if name1.is_empty() || name2.is_empty() {
+        return Err("picard.PicardException: Pair read name cannot be empty".to_string());
+    }
+    let ((base1, num1), (base2, num2)) = (read_name_tokens(name1), read_name_tokens(name2));
+    if base1 != base2 {
+        return Err(format!(
+            "picard.PicardException: In paired mode, read name 1 ({base1}) does not match read name 2 ({base2})"
+        ));
+    }
+    if num1.is_some() != num2.is_some()
+        || num1.is_some_and(|n| n != "1")
+        || num2.is_some_and(|n| n != "2")
+    {
+        return Err(format!(
+            "picard.PicardException: the pair numbers of {name1} and {name2} do not read 1 and 2"
+        ));
+    }
+    Ok(base1)
 }
 
 /// `getReadNameTokens`: the name and, when it ends in `/1` or `/2`, that number.
@@ -389,7 +461,7 @@ pub fn read_fastq(path: &str) -> std::io::Result<String> {
 }
 
 /// The opened FASTQ, gunzipped when its name says so, as [`read_fastq`] reads it.
-fn open_fastq(path: &str) -> std::io::Result<Box<dyn std::io::BufRead>> {
+pub(crate) fn open_fastq(path: &str) -> std::io::Result<Box<dyn std::io::BufRead + Send>> {
     let file = std::fs::File::open(path)?;
     Ok(
         if [".gz", ".gzip", ".bfq"].iter().any(|e| path.ends_with(e)) {
@@ -433,33 +505,46 @@ impl FourLines {
             reader.read_line(text)?;
             *end = text.len();
         }
-        Ok(Self::record(text, ends).map_or_else(
-            || FastqReader::new(text, false).next_record(),
-            |r| Ok(Some(r)),
-        ))
-    }
-
-    /// The record of four lines with nothing to refuse, which end at `ends`.
-    fn record(text: &str, ends: [usize; 4]) -> Option<FastqRecord> {
-        let line = |from: usize, to: usize| {
-            let line = text[from..to].strip_suffix('\n')?;
-            Some(line.strip_suffix('\r').unwrap_or(line))
+        let Some(plain) = plain(text, 0, ends) else {
+            return Ok(FastqReader::new(text, false).next_record());
         };
-        let name = line(0, ends[0])?.strip_prefix('@')?;
-        let bases = line(ends[0], ends[1])?;
-        let quality_header = line(ends[1], ends[2])?.strip_prefix('+')?;
-        let qualities = line(ends[2], ends[3])?;
-        // A line that begins so is not blank.
-        let begins = |line: &str| line.bytes().next().is_some_and(|b| b.is_ascii_graphic());
-        (begins(bases) && begins(qualities) && bases.len() == qualities.len()).then(|| {
-            FastqRecord {
-                read_name: Some(name.to_string()),
-                read_string: Some(bases.to_string()),
-                quality_header: Some(quality_header.to_string()),
-                quality_string: Some(qualities.to_string()),
-            }
-        })
+        Ok(Ok(Some(FastqRecord {
+            read_name: Some(plain.name.to_string()),
+            read_string: Some(plain.bases.to_string()),
+            quality_header: Some(plain.quality_header.to_string()),
+            quality_string: Some(plain.qualities.to_string()),
+        })))
     }
+}
+
+/// The four lines of a record, less what begins two of them.
+pub(crate) struct Plain<'t> {
+    pub name: &'t str,
+    pub bases: &'t str,
+    quality_header: &'t str,
+    pub qualities: &'t str,
+}
+
+/// The record of the four lines of `text` that begin at `from` and end at `ends`, where there is
+/// nothing to refuse in them.
+pub(crate) fn plain(text: &str, from: usize, ends: [usize; 4]) -> Option<Plain<'_>> {
+    let line = |from: usize, to: usize| {
+        let line = text[from..to].strip_suffix('\n')?;
+        Some(line.strip_suffix('\r').unwrap_or(line))
+    };
+    let name = line(from, ends[0])?.strip_prefix('@')?;
+    let bases = line(ends[0], ends[1])?;
+    let quality_header = line(ends[1], ends[2])?.strip_prefix('+')?;
+    let qualities = line(ends[2], ends[3])?;
+    // A line that begins so is not blank.
+    let begins = |line: &str| line.bytes().next().is_some_and(|b| b.is_ascii_graphic());
+    let whole = begins(bases) && begins(qualities) && bases.len() == qualities.len();
+    whole.then_some(Plain {
+        name,
+        bases,
+        quality_header,
+        qualities,
+    })
 }
 
 /// `htsjdk.samtools.fastq.FastqReader` as Picard drives it, over a [`FastqSource`]: every `next()`
@@ -564,59 +649,36 @@ pub fn fastq_records<'a>(
     let mut reader2 = fastq2
         .map(|fastq2| Reader::open(fastq2, skip))
         .transpose()?;
-    // Every record's tags, as they are read back: a copy of those is a copy of their bytes.
-    let mut group = BamRecord::default();
-    let id = TagValue::Str(opts.read_group_name.clone());
-    group.tags.insert(Tag::new(b"RG"), id);
-    let read_back = (group.encode().ok()).and_then(|bytes| BamRecord::decode(&bytes).ok()?);
-    let tags = read_back.map_or(group.tags, |(record, _)| record.tags);
-
-    let make = move |read: FastqRecord, name: String, flags: u16| -> Result<BamRecord, String> {
-        let qualities = convert_quality(
-            read.quality_string.unwrap_or_default(),
-            &opts.quality_format,
-        );
-        let refused = |q: u8| i32::from(q) < opts.min_q || i32::from(q) > opts.max_q;
-        if crate::base_class::any(&qualities, refused) {
-            let q = qualities.into_iter().find(|&q| refused(q));
-            return Err(format!(
-                "picard.PicardException: Base quality {} is not in the range {}..{} for read {}",
-                q.unwrap_or_default(),
+    let maker = Maker::new(opts);
+    let make = move |read: FastqRecord, name: &str, flags: u16| -> Result<BamRecord, String> {
+        let text = |line: &Option<String>| line.clone().unwrap_or_default();
+        let (bases, qualities) = (text(&read.read_string), text(&read.quality_string));
+        let mut record = maker.blank();
+        let made = maker.make((&bases, &qualities), name, flags, &mut record);
+        made.map(|()| record).map_err(|q| {
+            format!(
+                "picard.PicardException: Base quality {q} is not in the range {}..{} for read {}",
                 opts.min_q,
                 opts.max_q,
                 read.read_name.unwrap_or_default()
-            ));
-        }
-        // `SAMRecord.setReadString` keeps them as `SAMUtils.normalizeBases` makes them.
-        let mut read_bases = read.read_string.unwrap_or_default().into_bytes();
-        for base in &mut read_bases {
-            let upper = base.to_ascii_uppercase();
-            *base = if upper == b'.' { b'N' } else { upper };
-        }
-        Ok(BamRecord {
-            read_name: name,
-            flags,
-            read_bases,
-            base_qualities: qualities,
-            tags: tags.clone(),
-            ..Default::default()
+            )
         })
     };
     let name_of = |read: &FastqRecord| {
         get_sam_read_name_from_fastq_header(read.read_name.as_deref().unwrap_or(""))
     };
     // The second of a pair, for after the first.
-    let mut second = None;
+    let mut second: Option<(FastqRecord, String)> = None;
     let mut next = move || -> Result<Option<BamRecord>, String> {
         if let Some((read, name)) = second.take() {
-            return make(read, name, 0x1 | 0x4 | 0x8 | 0x80).map(Some);
+            return make(read, &name, 0x1 | 0x4 | 0x8 | 0x80).map(Some);
         }
         let Some(reader2) = &mut reader2 else {
             let Some(read) = reader1.next()? else {
                 return Ok(None);
             };
             let name = name_of(&read);
-            return make(read, name, 0x4).map(Some);
+            return make(read, &name, 0x4).map(Some);
         };
         if !reader1.has_next() || !reader2.has_next() {
             if reader1.has_next() || reader2.has_next() {
@@ -630,43 +692,20 @@ pub fn fastq_records<'a>(
         let (Some(read1), Some(read2)) = (reader1.next()?, reader2.next()?) else {
             unreachable!("both have a next");
         };
-        let (mut name1, mut name2) = (name_of(&read1), name_of(&read2));
-        if name1.is_empty() || name2.is_empty() {
-            return Err("picard.PicardException: Pair read name cannot be empty".to_string());
-        }
-        let ((base1, num1), (base2, num2)) = (read_name_tokens(&name1), read_name_tokens(&name2));
-        if base1 != base2 {
-            return Err(format!(
-                "picard.PicardException: In paired mode, read name 1 ({base1}) does not match read name 2 ({base2})"
-            ));
-        }
-        if num1.is_some() != num2.is_some()
-            || num1.is_some_and(|n| n != "1")
-            || num2.is_some_and(|n| n != "2")
-        {
-            return Err(format!(
-                "picard.PicardException: the pair numbers of {name1} and {name2} do not read 1 and 2"
-            ));
-        }
-        let length = base1.len();
-        name1.truncate(length);
-        name2.truncate(length);
-        second = Some((read2, name2));
-        make(read1, name1, 0x1 | 0x4 | 0x8 | 0x40).map(Some)
+        let (name1, name2) = (name_of(&read1), name_of(&read2));
+        let name = pair_name(&name1, &name2)?;
+        second = Some((read2, name.to_string()));
+        make(read1, name, 0x1 | 0x4 | 0x8 | 0x40).map(Some)
     };
     Ok(std::iter::from_fn(move || next().transpose()))
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    /// Picard 3.5.0 writes the read of `@a/1\nacgtnRYK.\n+\nIIIIIIIII\n` as `ACGTNRYKN`.
-    #[test]
-    fn the_bases_are_those_picard_keeps() {
-        let text = "@a/1\nacgtnRYK.\n+\nIIIIIIIII\n";
-        let fastq = FastqSource::Text(text.to_string());
-        let options = FullOptions {
+    pub fn options() -> FullOptions {
+        FullOptions {
             read_group_name: "A".into(),
             sample_name: "s".into(),
             sort_order: "queryname".into(),
@@ -684,7 +723,15 @@ mod tests {
             max_q: 93,
             quality_format: "Standard".into(),
             allow_and_ignore_empty_lines: false,
-        };
+        }
+    }
+
+    /// Picard 3.5.0 writes the read of `@a/1\nacgtnRYK.\n+\nIIIIIIIII\n` as `ACGTNRYKN`.
+    #[test]
+    fn the_bases_are_those_picard_keeps() {
+        let text = "@a/1\nacgtnRYK.\n+\nIIIIIIIII\n";
+        let fastq = FastqSource::Text(text.to_string());
+        let options = options();
         let mut records = fastq_records(&fastq, None, &options).unwrap();
         let record = records.next().unwrap().unwrap();
         assert_eq!(record.read_bases, b"ACGTNRYKN");
