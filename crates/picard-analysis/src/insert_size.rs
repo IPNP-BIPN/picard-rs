@@ -408,27 +408,26 @@ impl InsertSizeMetricsCollector {
 fn widths(histogram: &Histogram, total: f64, m: &mut InsertSizeMetrics) {
     const THRESHOLDS: [f64; 11] = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 0.95, 0.99];
     let mut widths = [0i32; 11];
-    let median = histogram.median();
-    let (min, max) = (
-        histogram.min().unwrap_or(0.0),
-        histogram.max().unwrap_or(0.0),
-    );
+    // `histogram.get((int) low)` truncates, so a median of 300.5 probes 300 first. Only a distance at
+    // which there is a bin can reach a threshold, so the loop goes from one bin to the next: a bin is
+    // an insert size, 1 at least, and the largest is often as far as the contig is long.
+    let middle = histogram.median() as i64;
+    let bins: Vec<(i64, f64)> = histogram.bins().map(|(k, v)| (k as i64, v)).collect();
+    let (below, above) = bins.split_at(bins.partition_point(|&(bin, _)| bin < middle));
+    let (mut below, mut above) = (below.iter().rev().peekable(), above.iter().peekable());
     let mut covered = 0.0;
-    let mut low = median;
-    let mut high = median;
-
-    while low >= min - 1.0 || high <= max + 1.0 {
-        // `histogram.get((int) low)` truncates toward zero, so a median of 300.5 probes 300.
-        if let Some(v) = histogram.get(low as i64 as f64) {
-            covered += v;
-        }
-        if low != high {
-            if let Some(v) = histogram.get(high as i64 as f64) {
-                covered += v;
-            }
-        }
+    loop {
+        let low = below.peek().map(|(bin, _)| middle - bin);
+        let high = above.peek().map(|(bin, _)| bin - middle);
+        let Some(away) = low.into_iter().chain(high).min() else {
+            break;
+        };
+        let low = below.next_if(|_| low == Some(away));
+        let high = above.next_if(|_| high == Some(away));
+        covered += low.map_or(0.0, |&(_, count)| count);
+        covered += high.map_or(0.0, |&(_, count)| count);
         let percent_covered = covered / total;
-        let distance = (high - low) as i32 + 1;
+        let distance = (2 * away) as i32 + 1;
 
         // The eleven near-identical Java lines, kept as a table so the thresholds stay
         // readable side by side. Each field is set once, at the first distance that reaches
@@ -438,9 +437,6 @@ fn widths(histogram: &Histogram, total: f64, m: &mut InsertSizeMetrics) {
                 *slot = distance;
             }
         }
-
-        low -= 1.0;
-        high += 1.0;
     }
 
     let [w10, w20, w30, w40, w50, w60, w70, w80, w90, w95, w99] = widths;
@@ -822,6 +818,49 @@ mod tests {
     }
 
     /// The width scan starts at the median with low == high, so the narrowest width is 1.
+    /// The Java's loop, one base at a time.
+    #[test]
+    fn the_widths_are_those_of_every_distance_walked() {
+        let mut state = 5u32;
+        let mut any = |n: u32| {
+            state = state.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            (state >> 16) % n
+        };
+        for _ in 0..300 {
+            let mut histogram = Histogram::new("insert_size", "count");
+            for _ in 0..1 + any(9) {
+                histogram.increment_by(f64::from(1 + any(40)), f64::from(1 + any(9)));
+            }
+            let total = histogram.count();
+            let mut m = InsertSizeMetrics::default();
+            widths(&histogram, total, &mut m);
+
+            let (median, mut covered) = (histogram.median(), 0.0);
+            let mut first = [0; 3];
+            for away in 0..60 {
+                let (low, high) = (median - f64::from(away), median + f64::from(away));
+                covered += histogram.get(low as i64 as f64).unwrap_or(0.0);
+                if away > 0 {
+                    covered += histogram.get(high as i64 as f64).unwrap_or(0.0);
+                }
+                for (slot, threshold) in first.iter_mut().zip([0.1, 0.5, 0.99]) {
+                    if *slot == 0 && covered / total >= threshold {
+                        *slot = (high - low) as i32 + 1;
+                    }
+                }
+            }
+            assert_eq!(
+                [
+                    m.width_of_10_percent,
+                    m.width_of_50_percent,
+                    m.width_of_99_percent
+                ],
+                first,
+                "{histogram:?}"
+            );
+        }
+    }
+
     #[test]
     fn the_narrowest_width_is_one_bin_not_zero() {
         let mut records = Vec::new();
