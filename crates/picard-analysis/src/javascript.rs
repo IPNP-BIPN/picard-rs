@@ -154,7 +154,7 @@ impl JavascriptFilter {
                     }),
                     Answer::Cigar(_) => NativeFunction::from_copy_closure_with_captures(
                         |_, _, (cigar, text): &(JsObject, JsValue), context| {
-                            cigar.call(&JsValue::undefined(), &[text.clone()], context)
+                            cigar.call(&JsValue::undefined(), std::slice::from_ref(text), context)
                         },
                         (self.cigar.clone(), value),
                     ),
