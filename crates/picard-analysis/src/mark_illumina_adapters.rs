@@ -102,7 +102,7 @@ pub fn find_index_of_clip_sequence(
     while end > 0 {
         let from = end.saturating_sub(16);
         let near = &mismatches[from..end];
-        if near.iter().fold(false, |any, &count| any | (count <= most)) {
+        if crate::base_class::any(near, |count| count <= most) {
             let close = (from..end).rev().filter(|&start| mismatches[start] <= most);
             if let Some(start) = close.into_iter().find(|&start| matches(start)) {
                 return start as i32;

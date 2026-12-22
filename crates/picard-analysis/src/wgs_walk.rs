@@ -27,6 +27,7 @@
 //! `SamRecordIntervalIteratorFactory`, and Picard 3.4.0 `CollectWgsMetrics.WgsMetricsCollector`,
 //! `FastWgsMetricsCollector`, `CounterManager`, `WgsMetricsProcessorImpl` and the `Counting*Filter`s.
 
+use crate::bam_stream::Spares;
 use crate::fasta_records::{Reference, Spots};
 use std::cell::Cell;
 use std::collections::VecDeque;
@@ -93,6 +94,18 @@ pub struct WalkResult {
     pub excluded_by_pairing: i64,
 }
 
+impl WalkResult {
+    /// Counts a locus of the slow collector's, by its depth with and without the last tests.
+    fn add_depth(&mut self, pileup: i32, unfiltered: i32, cap: i32) {
+        let high_quality = pileup.min(cap);
+        if high_quality < pileup {
+            self.excluded_by_capping += (pileup - cap) as i64;
+        }
+        self.high_quality_depth[high_quality as usize] += 1;
+        self.unfiltered_depth[unfiltered as usize] += 1;
+    }
+}
+
 /// `SequenceUtil.isNoCall`.
 pub fn is_no_call(base: u8) -> bool {
     base == b'N' || base == b'n' || base == b'.'
@@ -157,6 +170,8 @@ struct Window {
     records: VecDeque<Slot>,
     /// The last record accumulated of each name in the window, by the name's hash.
     names: foldhash::HashMap<u64, usize>,
+    /// Where the records go that are done with.
+    spares: Spares,
 }
 
 struct Slot {
@@ -239,6 +254,7 @@ impl Window {
             if slot.end.is_some() && self.names.get(&slot.name) == Some(&self.start) {
                 self.names.remove(&slot.name);
             }
+            self.spares.give(slot.record);
             self.start += 1;
         }
     }
@@ -254,10 +270,17 @@ struct SamStream<'a> {
 }
 
 impl<'a> SamStream<'a> {
-    fn new(base: Box<dyn Iterator<Item = BamRecord> + 'a>, filters: Filters) -> Self {
+    fn new(
+        base: Box<dyn Iterator<Item = BamRecord> + 'a>,
+        filters: Filters,
+        spares: Spares,
+    ) -> Self {
         let mut stream = SamStream {
             base,
-            window: Window::default(),
+            window: Window {
+                spares,
+                ..Window::default()
+            },
             filtering_next: None,
             outer: None,
             filters,
@@ -273,6 +296,7 @@ impl<'a> SamStream<'a> {
             if !self.filters.filter_out(&record) {
                 return Some(self.window.push(record));
             }
+            self.window.spares.give(record);
         }
         None
     }
@@ -659,18 +683,17 @@ impl BaseCounter<'_> {
             if from > to {
                 continue;
             }
+            let first = depths.head;
             let loci = |from: i32, to: i32| {
-                let at = depths.head + (from - head) as usize;
+                let at = first + (from - head) as usize;
                 at..at + (to - from + 1) as usize
             };
             let whole = loci(from, to);
-            let runs: Vec<_> = (mask.within(record.reference_index, from, to))
-                .map(|(from, to)| (from, loci(from, to)))
-                .collect();
             for all in &mut depths.all[whole] {
                 *all += 1;
             }
-            for (from, loci) in runs {
+            for (from, to) in mask.within(record.reference_index, from, to) {
+                let loci = loci(from, to);
                 // The locus itself refuses a place that the reference does not have.
                 let at = from as usize - 1;
                 let Some(bases) =
@@ -717,34 +740,45 @@ impl Run<'_> {
     fn count(self, counts: &mut BaseCounts, minimum_base_quality: i32, cap: i32) {
         let length = self.bases.len();
         let within = self.offset..self.offset + length;
-        let no_call = (self.bases.iter()).fold(false, |any, &base| any | is_no_call(base));
+        let no_call = crate::base_class::any(self.bases, is_no_call);
         let deepest = self
             .unfiltered
             .iter()
             .fold(0, |most, &depth| depth.max(most));
-        if let (false, true, true, Some(qualities), Some(read)) = (
+        if let (false, true, Some(qualities), Some(read)) = (
             no_call,
             deepest < cap,
-            self.taken.is_empty(),
             self.qualities.get(within.clone()),
             self.read.get(within),
         ) {
-            // Nothing sets one base apart from the next, so they are counted many at a time.
+            // Nothing sets one base apart from the next but whether the mate has one there, so
+            // they are counted many at a time.
             let minimum = minimum_base_quality.clamp(3, 128);
-            let mut passed = 0;
-            for ((&quality, &base), (unfiltered, pileup)) in (qualities.iter().zip(read))
-                .zip(self.unfiltered.iter_mut().zip(self.pileup.iter_mut()))
-            {
-                let quality = i32::from(quality as i8);
-                *unfiltered += i32::from(quality > 2);
-                let passes = i32::from((quality >= minimum) & !is_no_call(base));
-                *pileup += passes;
-                passed += passes;
+            let shared = self.taken.len().min(length);
+            let (mut passed, mut overlapping) = (0, 0);
+            let bases = (qualities.iter().zip(read))
+                .zip(self.unfiltered.iter_mut().zip(self.pileup.iter_mut()));
+            let mut add =
+                |((&quality, &base), (unfiltered, pileup)): ((&u8, &u8), (&mut i32, _)),
+                 taken: bool| {
+                    let quality = i32::from(quality as i8);
+                    *unfiltered += i32::from(quality > 2);
+                    let passes = (quality >= minimum) & !is_no_call(base);
+                    let pileup: &mut i32 = pileup;
+                    *pileup += i32::from(passes & !taken);
+                    passed += i32::from(passes);
+                    overlapping += i32::from(passes & taken);
+                };
+            let mut bases = bases;
+            for (&taken, base) in self.taken[..shared].iter().zip(bases.by_ref()) {
+                add(base, taken);
+            }
+            for base in bases {
+                add(base, false);
             }
             counts.excluded_by_baseq += length as i64 - i64::from(passed);
-            for (at, &quality) in qualities.iter().enumerate() {
-                counts.qualities[at % 4][usize::from(quality)] += 1;
-            }
+            counts.excluded_by_overlap += i64::from(overlapping);
+            crate::base_class::count_each(&mut counts.qualities, qualities);
             return;
         }
         for i in 0..length {
@@ -850,53 +884,69 @@ impl<'a> LocusIterator<'a> {
         Ok(!self.complete.is_empty())
     }
 
-    fn next(&mut self) -> Result<Option<Locus>, Thrown> {
-        while self.complete.is_empty() && self.sam_has_more() {
-            let index = self.sam.peek().expect("sam_has_more");
-            let record = &self.sam.window[index];
-            let (reference_index, alignment_start) =
-                (record.reference_index, record.alignment_start);
-            if reference_index == -1 {
-                self.finished_aligned_reads = true;
-                continue;
-            }
-            if record.flags & UNMAPPED != 0
-                || (record.mapping_quality as i32) < self.mapping_quality_cutoff
-                || (!self.include_non_pf_reads && record.flags & VENDOR_FAILED != 0)
-            {
-                self.sam.next();
-                continue;
-            }
-            let start = (reference_index, alignment_start);
-            while !self.accumulator.is_empty()
-                && (compare(
-                    (self.accumulator[0].sequence, self.accumulator[0].position),
-                    start,
-                ) < -1
-                    || self.accumulator[0].sequence != start.0)
-            {
-                let first = self.accumulator[0].id;
-                self.populate_complete_queue(start)?;
-                if let Some(locus) = self.complete.pop_front() {
-                    return Ok(Some(locus));
-                }
-                if !self.accumulator.is_empty() && self.accumulator[0].id == first {
-                    return Err("htsjdk.samtools.SAMException: Stuck in infinite loop".to_string());
-                }
-            }
-            if let Some(head) = self.accumulator.front() {
-                if head.sequence != reference_index || alignment_start - head.position > 1 {
-                    return Err("java.lang.IllegalStateException: Accumulator should be empty or aligned with current or previous SAMRecord".to_string());
-                }
-            }
-            if !self.surpassed_accumulation_threshold() {
-                if self.fast {
-                    self.accumulate_edges(index)?;
-                } else {
-                    self.accumulate_bases(index);
-                }
-            }
+    /// Where the next record starts, if there is one.
+    fn next_start(&self) -> Option<(i32, i32)> {
+        let record = &self.sam.window[self.sam.peek().filter(|_| self.sam_has_more())?];
+        Some((record.reference_index, record.alignment_start))
+    }
+
+    /// Whether the first locus being accumulated is handed over before a record at `start` is.
+    fn is_before(&self, start: (i32, i32)) -> bool {
+        self.accumulator.front().is_some_and(|head| {
+            compare((head.sequence, head.position), start) < -1 || head.sequence != start.0
+        })
+    }
+
+    /// Takes the next record, at `start`, unless loci come before it.
+    fn take_record(&mut self, start: (i32, i32)) -> Result<bool, Thrown> {
+        let index = self.sam.peek().expect("sam_has_more");
+        let record = &self.sam.window[index];
+        if start.0 == -1 {
+            self.finished_aligned_reads = true;
+            return Ok(true);
+        }
+        if record.flags & UNMAPPED != 0
+            || (record.mapping_quality as i32) < self.mapping_quality_cutoff
+            || (!self.include_non_pf_reads && record.flags & VENDOR_FAILED != 0)
+        {
             self.sam.next();
+            return Ok(true);
+        }
+        if self.is_before(start) {
+            return Ok(false);
+        }
+        if let Some(head) = self.accumulator.front() {
+            if head.sequence != start.0 || start.1 - head.position > 1 {
+                return Err("java.lang.IllegalStateException: Accumulator should be empty or aligned with current or previous SAMRecord".to_string());
+            }
+        }
+        if !self.surpassed_accumulation_threshold() {
+            if self.fast {
+                self.accumulate_edges(index)?;
+            } else {
+                self.accumulate_bases(index);
+            }
+        }
+        self.sam.next();
+        Ok(true)
+    }
+
+    fn next(&mut self) -> Result<Option<Locus>, Thrown> {
+        while self.complete.is_empty() {
+            let Some(start) = self.next_start() else {
+                break;
+            };
+            if self.take_record(start)? {
+                continue;
+            }
+            let first = self.accumulator[0].id;
+            self.populate_complete_queue(start)?;
+            if let Some(locus) = self.complete.pop_front() {
+                return Ok(Some(locus));
+            }
+            if !self.accumulator.is_empty() && self.accumulator[0].id == first {
+                return Err("htsjdk.samtools.SAMException: Stuck in infinite loop".to_string());
+            }
         }
 
         let end = (i32::MAX, i32::MAX);
@@ -913,6 +963,86 @@ impl<'a> LocusIterator<'a> {
         }
         let after_last = (self.mask.max_sequence(), self.mask.max_position() + 1);
         self.create_next_uncovered_locus(after_last)
+    }
+
+    /// The loci, `most` at most, that [`Self::next`] would hand over one by one and alike, once it
+    /// has taken the records it would take before the first: how many, right after the last locus
+    /// handed over, and whether they have bases. None where it has more to do than that, which is
+    /// left to it. For the fast iterator, loci with no edge only, which have no entries.
+    fn run(&mut self, most: i32) -> Result<(usize, bool), Thrown> {
+        let start = loop {
+            match self.next_start() {
+                None => break None,
+                Some(start) if self.take_record(start)? => {}
+                Some(start) => break Some(start),
+            }
+        };
+        let last = (self.last_sequence, self.last_position);
+        if last.0 > self.mask.max_sequence() {
+            return Ok((0, false));
+        }
+        // How far the mask goes on from there.
+        let in_mask = (self
+            .mask
+            .within(last.0, last.1 + 1, last.1.saturating_add(most)))
+        .next()
+        .filter(|&(from, _)| from == last.1 + 1)
+        .map_or(0, |(from, to)| to - from + 1);
+        let before = |stop: (i32, i32)| match last.0.cmp(&stop.0) {
+            std::cmp::Ordering::Less => in_mask,
+            std::cmp::Ordering::Equal => in_mask.min(stop.1 - 1 - last.1).max(0),
+            std::cmp::Ordering::Greater => 0,
+        };
+        let Some(head) = self.accumulator.front() else {
+            let after_last = (self.mask.max_sequence(), self.mask.max_position() + 1);
+            return Ok((before(after_last) as usize, false));
+        };
+        let mut head = (head.sequence, head.position);
+        if self.fast {
+            // The first locus with an edge: those before it are skipped as they are handed over.
+            let Some(edge) = self
+                .accumulator
+                .iter()
+                .find(|locus| !locus.entries.is_empty())
+            else {
+                return Ok((0, false));
+            };
+            head.1 = edge.position;
+        } else if self.depths.at(0).all == 0 {
+            return Ok((0, false));
+        }
+        if start.is_some_and(|start| compare(start, head) <= 0) {
+            return Ok((0, false));
+        }
+        let uncovered = before(head);
+        if self.fast {
+            return Ok((uncovered as usize, false));
+        }
+        if uncovered > 0 || last != (head.0, head.1 - 1) {
+            return Ok((uncovered as usize, false));
+        }
+        // Up to the one before the record, which may still get bases.
+        let covered = match start {
+            Some(start) if start.0 == head.0 => in_mask.min(start.1 - 1 - head.1),
+            _ => in_mask,
+        };
+        let all = &self.depths.all[self.depths.head..];
+        let covered = all.iter().take(covered.max(0) as usize);
+        Ok((covered.take_while(|&&all| all != 0).count(), true))
+    }
+
+    /// Hands over what [`Self::run`] found, or the first of it.
+    fn pass_run(&mut self, loci: usize, covered: bool) {
+        if covered {
+            self.accumulator.drain(..loci);
+            self.depths.pass(loci);
+        } else if self.fast {
+            let edge = (self.accumulator.iter()).position(|locus| !locus.entries.is_empty());
+            let skipped = edge.unwrap_or(0);
+            self.accumulator.drain(..skipped);
+            self.depths.pass(skipped);
+        }
+        self.last_position += loci as i32;
     }
 
     fn surpassed_accumulation_threshold(&mut self) -> bool {
@@ -1254,6 +1384,8 @@ struct Collector<'a> {
     previous_sequence: i32,
     counters: CounterManager,
     read_names: Option<foldhash::HashMap<String, Vec<Entry>>>,
+    /// The reference under the block being counted, reused.
+    under: Vec<u8>,
 }
 
 impl<'a> Collector<'a> {
@@ -1293,14 +1425,68 @@ impl<'a> Collector<'a> {
             }
         }
         let cap = self.options.coverage_cap;
-        let (pileup, unfiltered) = (locus.depth.pileup, locus.depth.unfiltered);
-        let high_quality = pileup.min(cap);
-        if high_quality < pileup {
-            self.result.excluded_by_capping += (pileup - cap) as i64;
-        }
-        self.result.high_quality_depth[high_quality as usize] += 1;
-        self.result.unfiltered_depth[unfiltered as usize] += 1;
+        (self.result).add_depth(locus.depth.pileup, locus.depth.unfiltered, cap);
         Ok(())
+    }
+
+    /// Takes as many loci as follow one another alike from the iterator, and counts them as
+    /// [`Self::add_info_slow`] or [`Self::add_info_fast`] does. How many there were, and how many
+    /// of them count towards `STOP_AFTER`, which they do not reach.
+    fn add_run(&mut self, loci: &mut LocusIterator, counted: i64) -> Result<(usize, i64), Thrown> {
+        let mut most = 1 << 12;
+        if self.options.stop_after > 0 {
+            most = most.min(self.options.stop_after - 1 - counted);
+        }
+        if most <= 0 {
+            return Ok((0, 0));
+        }
+        let (length, covered) = loci.run(most as i32)?;
+        if length == 0 {
+            return Ok((0, 0));
+        }
+        // A place the reference does not have is the locus's own to refuse.
+        let from = loci.last_position as usize;
+        let bases = (self.reference).get(loci.last_sequence as usize, from..from + length);
+        let Some(bases) = bases else {
+            return Ok((0, 0));
+        };
+        let mut no_calls = 0;
+        if self.options.fast_collector {
+            // The first locus of a contig has more to it.
+            if self.previous_sequence != loci.last_sequence {
+                return Ok((0, 0));
+            }
+            for (position, &base) in (loci.last_position + 1..).zip(bases) {
+                self.counters.check_out_of_bounds(position)?;
+                if is_no_call(base) {
+                    no_calls += 1;
+                } else {
+                    let slot = self.counters.slot(position)?;
+                    let (pileup, unfiltered) =
+                        (self.counters.pileup[slot], self.counters.unfiltered[slot]);
+                    let cap = self.options.coverage_cap;
+                    self.result.add_depth(pileup, unfiltered, cap);
+                }
+            }
+        } else if covered {
+            let at = loci.depths.head;
+            let depths = (loci.depths.pileup[at..].iter()).zip(&loci.depths.unfiltered[at..]);
+            for (&base, (&pileup, &unfiltered)) in bases.iter().zip(depths) {
+                if is_no_call(base) {
+                    no_calls += 1;
+                } else {
+                    let cap = self.options.coverage_cap;
+                    self.result.add_depth(pileup, unfiltered, cap);
+                }
+            }
+        } else {
+            no_calls = bases.iter().filter(|&&base| is_no_call(base)).count();
+            let depth_0 = (length - no_calls) as i64;
+            self.result.high_quality_depth[0] += depth_0;
+            self.result.unfiltered_depth[0] += depth_0;
+        }
+        loci.pass_run(length, covered);
+        Ok((length, (length - no_calls) as i64))
     }
 
     /// `FastWgsMetricsCollector.addInfo`.
@@ -1348,15 +1534,8 @@ impl<'a> Collector<'a> {
         if !reference_n {
             let cap = self.options.coverage_cap;
             let slot = self.counters.slot(locus.position)?;
-            let pileup = self.counters.pileup[slot];
-            let high_quality = pileup.min(cap);
-            if high_quality < pileup {
-                self.result.excluded_by_capping += (pileup - cap) as i64;
-            }
-            self.result.high_quality_depth[high_quality as usize] += 1;
-            let slot = self.counters.slot(locus.position)?;
-            let unfiltered = self.counters.unfiltered[slot];
-            self.result.unfiltered_depth[unfiltered as usize] += 1;
+            let (pileup, unfiltered) = (self.counters.pileup[slot], self.counters.unfiltered[slot]);
+            self.result.add_depth(pileup, unfiltered, cap);
         }
         Ok(())
     }
@@ -1379,9 +1558,18 @@ impl<'a> Collector<'a> {
         let record = &records[entry.record];
         let cap = self.options.coverage_cap;
         let mut outcome = Ok(());
+        // All of the block at once, or a base at a time up to the one the reference does not have.
+        let (from, length) = ((entry.ref_pos - 1) as usize, entry.length as usize);
+        let under = (self.reference).get(sequence as usize, from..from.wrapping_add(length));
+        self.under.clear();
+        self.under.extend_from_slice(under.unwrap_or_default());
         for i in 0..entry.length {
             let index = i + entry.ref_pos;
-            if self.reference_base_n(sequence, index)? {
+            let reference_n = match self.under.get(i as usize) {
+                Some(&base) => is_no_call(base),
+                None => self.reference_base_n(sequence, index)?,
+            };
+            if reference_n {
                 continue;
             }
             let quality = record.base_qualities[(i + entry.offset) as usize] as i8 as i32;
@@ -1452,9 +1640,10 @@ impl<'a> Collector<'a> {
 /// `WgsMetricsProcessorImpl.processFile` over a fresh locus iterator and collector.
 ///
 /// `reference` has the dictionary's sequences, in its order; `lengths` is the dictionary's lengths,
-/// which the whole-genome mask reads.
+/// which the whole-genome mask reads. `spares` gets the records once they are done with.
 pub fn walk(
     records: impl Iterator<Item = BamRecord>,
+    spares: Spares,
     reference: &Reference,
     lengths: &[i32],
     source: Source<'_>,
@@ -1486,7 +1675,7 @@ pub fn walk(
     };
     let mut iterator = LocusIterator {
         fast: options.use_fast_algorithm,
-        sam: SamStream::new(base, filters),
+        sam: SamStream::new(base, filters, spares),
         mask,
         complete: VecDeque::new(),
         accumulator: VecDeque::new(),
@@ -1530,10 +1719,22 @@ pub fn walk(
         previous_sequence: -1,
         counters: CounterManager::new(options.read_length.wrapping_mul(2000), options.read_length),
         read_names: None,
+        under: Vec::new(),
     };
 
     let mut counter: i64 = 0;
-    while iterator.has_next()? {
+    loop {
+        let (loci, counted) = collector.add_run(&mut iterator, counter)?;
+        if loci > 0 {
+            counter += counted;
+            collector.counter = counter;
+            let passed = (iterator.last_sequence, iterator.last_position);
+            iterator.sam.trim(passed);
+            continue;
+        }
+        if !iterator.has_next()? {
+            break;
+        }
         let locus = iterator.next()?.expect("has_next");
         let reference_n = collector.reference_base_n(locus.sequence, locus.position)?;
         if options.fast_collector {
@@ -1877,7 +2078,15 @@ mod tests {
             };
             let walked = |source| {
                 let records = records.iter().cloned();
-                walk(records, &reference, &lengths, source, &options).unwrap()
+                walk(
+                    records,
+                    Spares::default(),
+                    &reference,
+                    &lengths,
+                    source,
+                    &options,
+                )
+                .unwrap()
             };
             let whole = walked(Source::WholeFile);
             let expected = over_pileups(&records, &[&first, &second], &options, |_, _| true);

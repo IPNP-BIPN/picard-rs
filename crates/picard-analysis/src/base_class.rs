@@ -70,6 +70,30 @@ pub fn count_mismatches(read: &[u8], blocks: &[AlignmentBlock], reference: Stret
     blocks.iter().map(of).sum()
 }
 
+/// Whether any of the bytes is wanted, looked for many at a time: for bytes that mostly are not.
+pub fn any(bytes: &[u8], wanted: impl Fn(u8) -> bool) -> bool {
+    // As numbers: the compiler makes no vectors of truth values.
+    bytes.iter().fold(0, |any, &b| any | u8::from(wanted(b))) != 0
+}
+
+/// Counts each byte, in any of four lists: a byte is mostly the one beside it, as qualities are,
+/// and a count waits for the one before it in the same place.
+pub fn count_each<const N: usize>(counts: &mut [[i64; N]; 4], bytes: &[u8]) {
+    let (eights, rest) = bytes.as_chunks::<8>();
+    for eight in eights {
+        if u64::from_le_bytes(*eight) == u64::from_le_bytes([eight[0]; 8]) {
+            counts[0][usize::from(eight[0])] += 8;
+        } else {
+            for (at, &byte) in eight.iter().enumerate() {
+                counts[at % 4][usize::from(byte)] += 1;
+            }
+        }
+    }
+    for &byte in rest {
+        counts[0][usize::from(byte)] += 1;
+    }
+}
+
 /// How many of the bytes are wanted, counted many at a time.
 pub fn count(bytes: &[u8], wanted: impl Fn(u8) -> bool) -> i64 {
     // As many as a byte counts.
@@ -79,6 +103,22 @@ pub fn count(bytes: &[u8], wanted: impl Fn(u8) -> bool) -> i64 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn every_byte_is_counted_once() {
+        for length in 0..40 {
+            let bytes: Vec<u8> = (0..length)
+                .map(|i| if i < 17 { 37 } else { i * 7 })
+                .collect();
+            let mut counts = [[0; 256]; 4];
+            super::count_each(&mut counts, &bytes);
+            for byte in 0..=255 {
+                let counted: i64 = counts.iter().map(|list| list[usize::from(byte)]).sum();
+                assert_eq!(counted, bytes.iter().filter(|&&b| b == byte).count() as i64);
+                assert_eq!(super::any(&bytes, |b| b == byte), bytes.contains(&byte));
+            }
+        }
+    }
+
     #[test]
     fn counts_and_matches_as_one_byte_at_a_time() {
         let bytes: Vec<u8> = (0..1000).map(|i| (i % 251) as u8).collect();

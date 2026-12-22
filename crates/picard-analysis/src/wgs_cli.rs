@@ -16,6 +16,7 @@ use htsjdk_bam::interval::IntervalList;
 use htsjdk_metrics::file::{MetricBean, MetricsFile, Value};
 use htsjdk_metrics::format::format_double;
 
+use crate::bam_stream::Spares;
 use crate::wgs_walk::{
     uniqued, walk, wgs_metrics, Source, WalkOptions, WgsMetricsRow, WGS_COLUMNS,
 };
@@ -405,11 +406,13 @@ pub fn main_for(tool: Tool) {
         Some(list) if indexed && streams => crate::bam_query::Query::open(&input, &header, list),
         _ => None,
     };
+    let spares = Spares::default();
     let records: Box<dyn Iterator<Item = htsjdk_bam::record::BamRecord>> = match queried {
         Some(query) => Box::new(query),
-        None => Box::new(records),
+        None => Box::new(records.keeping_tags(&[]).lend().taken(&spares)),
     };
-    let result = walk(records, &contigs, &lengths, source, &options).unwrap_or_else(|e| thrown(&e));
+    let result =
+        walk(records, spares, &contigs, &lengths, source, &options).unwrap_or_else(|e| thrown(&e));
 
     let class_name = tool.class_name();
     let mut columns: Vec<&'static str> = Vec::new();

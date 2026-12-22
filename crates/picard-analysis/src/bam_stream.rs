@@ -25,10 +25,12 @@ use htsjdk_bam::record::BamRecord;
 use htsjdk_bam::sam_file::read_sam_with;
 use htsjdk_bam::text_parse::{ParseError, ValidationStringency};
 use htsjdk_bgzf::BgzfError;
+use std::cell::RefCell;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read};
 use std::num::NonZeroUsize;
 use std::os::unix::fs::FileExt;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 
@@ -1020,6 +1022,20 @@ fn whole_of(bytes: &[u8], record: &BamRecord) -> BamRecord {
     }
 }
 
+/// Records that are done with, for the next ones to be read over.
+#[derive(Clone, Default)]
+pub struct Spares(Rc<RefCell<Vec<BamRecord>>>);
+
+impl Spares {
+    /// Keeps `record`, unless there are plenty: not every reader takes them.
+    pub fn give(&self, record: BamRecord) {
+        let mut spares = self.0.borrow_mut();
+        if spares.len() < 1 << 12 {
+            spares.push(record);
+        }
+    }
+}
+
 /// [`Records::lend`].
 pub struct Lent {
     records: Records,
@@ -1028,6 +1044,17 @@ pub struct Lent {
 }
 
 impl Lent {
+    /// The records to keep, each in the place of one of `spares`.
+    pub fn taken(mut self, spares: &Spares) -> impl Iterator<Item = BamRecord> {
+        let spares = spares.clone();
+        std::iter::from_fn(move || {
+            let lent = self.next_encoded()?.record;
+            let mut record = spares.0.borrow_mut().pop().unwrap_or_default();
+            std::mem::swap(&mut record, lent);
+            Some(record)
+        })
+    }
+
     /// The next record, as [`Iterator::next`] on [`Records`] gives it.
     pub fn next_record(&mut self) -> Option<&BamRecord> {
         self.next_encoded().map(|lent| &*lent.record)

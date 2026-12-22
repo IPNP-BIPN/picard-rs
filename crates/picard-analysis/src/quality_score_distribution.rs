@@ -89,23 +89,11 @@ impl QualityScoreDistribution {
             // where the bases do, as its `break` does.
             let length = quals.len().min(bases.len());
             let (quals, bases) = (&quals[..length], &bases[..length]);
-            let [a, b, c, d] = &mut self.q_counts;
-            let (fours, rest) = quals.as_chunks::<4>();
-            for four in fours {
-                a[four[0] as usize] += 1;
-                b[four[1] as usize] += 1;
-                c[four[2] as usize] += 1;
-                d[four[3] as usize] += 1;
-            }
-            for &qual in rest {
-                a[qual as usize] += 1;
-            }
+            crate::base_class::count_each(&mut self.q_counts, quals);
             // Few reads have a no-call, and to look for one is a fraction of counting around it.
-            if !self.options.include_no_calls
-                && bases.iter().fold(false, |any, &b| any | is_no_call(b))
-            {
+            if !self.options.include_no_calls && crate::base_class::any(bases, is_no_call) {
                 for (&qual, &base) in quals.iter().zip(bases) {
-                    a[qual as usize] -= i64::from(is_no_call(base));
+                    self.q_counts[0][qual as usize] -= i64::from(is_no_call(base));
                 }
             }
             return;
