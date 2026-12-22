@@ -187,10 +187,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
 
             // `new HashSet<>(getMetaDataInInputOrder())`, then the standard FORMAT lines and the
-            // placeholders: a line equal to one already there is not added twice.
+            // placeholders: a line equal to one already there is not added twice. Of the contigs, a
+            // million maybe, no two are equal: which one it is belongs to the line.
             let mut lines: Vec<HeaderLine> = Vec::new();
             let mut add = |line: HeaderLine| {
-                if !lines.iter().any(|kept| same_line(kept, &line)) {
+                let new = |line| !lines.iter().any(|kept| same_line(kept, line));
+                if matches!(line, HeaderLine::Contig { .. }) || new(&line) {
                     lines.push(line);
                 }
             };

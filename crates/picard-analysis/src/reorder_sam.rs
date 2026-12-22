@@ -30,6 +30,7 @@ use htsjdk_bam::tag::Tag;
 use htsjdk_bam::text_parse::{ParseError, ValidationStringency};
 use rayon::prelude::*;
 
+use crate::fasta_records::places;
 use crate::sort_sam::SortOrder;
 
 /// `SAMRecord.NO_ALIGNMENT_REFERENCE_INDEX`.
@@ -93,13 +94,11 @@ fn build_new_index(
     let mut new_index = vec![i32::MIN; reads.len()];
 
     // First pass, over the reference dictionary: fill in every read contig that has a name match,
-    // checking lengths as htsjdk does.
+    // the first of that name, checking lengths as htsjdk does.
+    let named = places(reads.iter().map(|r| &r.name));
     for (ref_idx, ref_rec) in reference.iter().enumerate() {
-        if let Some((read_idx, read_rec)) = reads
-            .iter()
-            .enumerate()
-            .find(|(_, r)| r.name == ref_rec.name)
-        {
+        if let Some(&read_idx) = named.get(ref_rec.name.as_str()) {
+            let read_rec = &reads[read_idx];
             if ref_rec.length != read_rec.length && !opts.allow_contig_length_discordance {
                 return Err(ReorderError::DiscordantContigLength {
                     read_name: read_rec.name.clone(),

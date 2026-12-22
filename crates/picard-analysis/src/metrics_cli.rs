@@ -379,13 +379,10 @@ pub struct IntervalMask {
 impl IntervalMask {
     pub fn new(list: &IntervalList) -> Self {
         let mut by_index = Spans::default();
+        let places = crate::fasta_records::places(&list.dictionary);
         for interval in &list.intervals {
-            let index = list
-                .dictionary
-                .iter()
-                .position(|n| *n == interval.contig)
-                .map(|i| i as i32)
-                .unwrap_or(-1);
+            let place = places.get(interval.contig.as_str());
+            let index = place.map_or(-1, |&place| place as i32);
             by_index.add(&index, interval.start, interval.end);
         }
         IntervalMask {

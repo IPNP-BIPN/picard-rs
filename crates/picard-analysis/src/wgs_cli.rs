@@ -17,6 +17,7 @@ use htsjdk_metrics::file::{MetricBean, MetricsFile, Value};
 use htsjdk_metrics::format::format_double;
 
 use crate::bam_stream::Spares;
+use crate::fasta_records::places;
 use crate::wgs_walk::{
     uniqued, walk, walk_shared, wgs_metrics, Source, WalkOptions, WgsMetricsRow, WGS_COLUMNS,
 };
@@ -348,14 +349,14 @@ pub fn main_for(tool: Tool) {
         }
         let list = IntervalList::parse_body(names.clone(), &text)
             .unwrap_or_else(|e| fail(&format!("{e:?}")));
+        let places = places(&names);
         let triples = list
             .intervals
             .iter()
             .map(|iv| {
-                let seq = names
-                    .iter()
-                    .position(|n| *n == iv.contig)
-                    .unwrap_or_else(|| fail(&format!("unknown contig {}", iv.contig)));
+                let Some(&seq) = places.get(iv.contig.as_str()) else {
+                    fail(&format!("unknown contig {}", iv.contig));
+                };
                 (seq as i32, iv.start, iv.end)
             })
             .collect::<Vec<_>>();

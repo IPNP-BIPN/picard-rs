@@ -46,7 +46,7 @@ use htsjdk_bam::tag::{Tag, TagValue};
 use picard_analysis::bam_edit::Editor;
 use picard_analysis::bam_stream::{cores, Input, Kept, Spares};
 use picard_analysis::base_class::reverse_complement;
-use picard_analysis::fasta_records::{span, Reference, Stretch};
+use picard_analysis::fasta_records::{places, span, Reference, Stretch};
 use picard_analysis::insert_size::forward_mate_five_prime;
 use picard_analysis::java_hash_map::string_hash_code;
 use picard_analysis::metrics_cli::{
@@ -2204,10 +2204,10 @@ fn merge_pass(
 
     // `getDictionaryForMergedBam`.
     merger.header.sequences = merge_dictionaries(&aligned_header.sequences, reference_dictionary)?;
-    let merged = &merger.header.sequences;
-    let place_of = |s: &SequenceRecord| merged.iter().position(|other| other.name == s.name);
-    let places = aligned_header.sequences.iter().map(place_of);
-    merger.places = places.map(|at| at.map_or(-1, |at| at as i32)).collect();
+    // The aligned reads' contigs have the same names.
+    let merged = merger.header.sequences.iter().map(|s| &s.name);
+    let named = places(merged.clone());
+    merger.places = merged.map(|name| named[name.as_str()] as i32).collect();
 
     let next_aligned = iterator.next(aligned_header)?;
 

@@ -25,7 +25,7 @@
 use std::io::Write;
 
 use picard_analysis::args::arg;
-use picard_analysis::fasta_records::{each_line, unreadable, Line};
+use picard_analysis::fasta_records::{each_line, places, unreadable, Line};
 
 /// One interval of a Picard interval list: 1-based, inclusive, on the contig at `index` in the
 /// list's own dictionary (`None` for a contig the dictionary lacks).
@@ -42,6 +42,7 @@ fn read_intervals(path: &str) -> Result<Vec<Interval>, String> {
         .filter(|l| l.starts_with("@SQ"))
         .filter_map(|l| l.split('\t').find_map(|f| f.strip_prefix("SN:")))
         .collect();
+    let places = places(&dictionary);
     let mut intervals = Vec::new();
     for line in text.lines() {
         if line.starts_with('@') || line.is_empty() {
@@ -52,7 +53,7 @@ fn read_intervals(path: &str) -> Result<Vec<Interval>, String> {
             continue;
         }
         intervals.push(Interval {
-            index: dictionary.iter().position(|name| *name == fields[0]),
+            index: places.get(fields[0]).copied(),
             start: fields[1].parse().map_err(|_| format!("start: {line}"))?,
             end: fields[2].parse().map_err(|_| format!("end: {line}"))?,
         });

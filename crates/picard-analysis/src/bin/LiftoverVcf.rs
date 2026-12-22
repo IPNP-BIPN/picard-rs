@@ -37,7 +37,7 @@ use htsjdk_vcf::encoder::{MissingFields, VcfEncoder};
 use htsjdk_vcf::header::{Cardinality, HeaderLine, LineType, VcfHeader};
 use htsjdk_vcf::header_parse::VcfVersion;
 use htsjdk_vcf::variant::{Genotype, Value, VariantContext};
-use picard_analysis::fasta_records::{Reference, Spots};
+use picard_analysis::fasta_records::{places, Reference, Spots};
 use picard_analysis::liftover_vcf::LineSpool;
 use picard_analysis::metrics_cli::{absolute, Args};
 use picard_analysis::sort_sam::DEFAULT_MAX_RECORDS_IN_RAM;
@@ -894,7 +894,8 @@ fn main() {
         MissingFields::Refuse
     };
 
-    let index_of = |name: &str| dictionary.iter().position(|s| s.name == name).unwrap_or(0) as u32;
+    let named = places(dictionary.iter().map(|s| &s.name));
+    let index_of = |name: &str| named.get(name).copied().unwrap_or(0) as u32;
     let mut lifted = Held::new(&output, !disable_sort, max_records_in_ram, &tmp_dir);
     let mut rejected = Held::new(&reject, false, max_records_in_ram, &tmp_dir);
     let mut line = String::new();

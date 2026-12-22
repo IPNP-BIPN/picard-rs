@@ -80,6 +80,17 @@ pub fn unreadable(path: &str) -> Option<std::io::Error> {
     std::fs::read_to_string(path).err()
 }
 
+/// The place of each of `names`, which may be a million: the first one of a name that is there twice.
+pub fn places<'n, N: AsRef<str> + 'n>(
+    names: impl IntoIterator<Item = &'n N>,
+) -> HashMap<&'n str, usize> {
+    let mut places = HashMap::new();
+    for (place, name) in names.into_iter().enumerate() {
+        places.entry(name.as_ref()).or_insert(place);
+    }
+    places
+}
+
 /// A FASTA whose bases are read as they are asked for.
 pub struct Reference {
     path: String,
@@ -368,6 +379,12 @@ impl Walk<'_> {
 mod tests {
     use super::*;
     use htsjdk_bam::fasta::read_fasta;
+
+    #[test]
+    fn a_name_is_where_it_is_first() {
+        let places = places(&["b", "a", "b"]);
+        assert_eq!((places["a"], places["b"], places.len()), (1, 0, 2));
+    }
 
     /// The sequences [`each_line`] adds up to, whatever the size of the reads it is given.
     fn sequences(text: &[u8], read: usize) -> Result<Vec<(String, Vec<u8>)>, String> {

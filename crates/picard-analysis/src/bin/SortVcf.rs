@@ -16,6 +16,7 @@
 use htsjdk_vcf::header::VcfHeader;
 use htsjdk_vcf::merge::{smart_merge_headers, Source};
 use picard_analysis::args::arg;
+use picard_analysis::fasta_records::places;
 use picard_analysis::liftover_vcf::LineSpool;
 use picard_analysis::sort_sam::DEFAULT_MAX_RECORDS_IN_RAM;
 use picard_analysis::sort_vcf::{smart_merge_header_lines, UNKNOWN_CONTIG};
@@ -143,7 +144,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     header.samples = sample_list;
 
     let output_dictionary = header_dictionary(&header).unwrap_or_default();
-    let contigs: Vec<String> = output_dictionary.iter().map(|s| s.name.clone()).collect();
+    let contigs = places(output_dictionary.iter().map(|s| &s.name));
     // `sortInputs`: every input's records, in input order, into one `SortingCollection` that
     // spills past MAX_RECORDS_IN_RAM. A text record is held as its line, decoded again on its way
     // out; a BCF record, which the reader holds whole already, is held whole and spooled by index.
@@ -158,7 +159,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         while let Some(record) = vcf.try_next() {
             let record = record.unwrap_or_else(|exception| die(&exception));
             let variant = &record.variant;
-            let contig = contigs.iter().position(|c| *c == variant.contig);
+            let contig = contigs.get(variant.contig.as_str()).copied();
             unknown_contig |= contig.is_none();
             count += 1;
             let start = variant.start;

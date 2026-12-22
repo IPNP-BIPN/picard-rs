@@ -9,6 +9,7 @@ use htsjdk_metrics::file::{MetricBean, MetricsFile, Value};
 use htsjdk_metrics::format::format_double;
 
 use crate::bam_stream::AsRead;
+use crate::fasta_records::places;
 use crate::targeted_metrics::{
     calculate_gc, collect, hs_penalty, library_size, Level, Options, Panel, ReadGroup, Span,
     TargetMetrics,
@@ -304,15 +305,15 @@ fn probe_name(path: &str) -> String {
 /// `IntervalList.fromFiles`: every file's intervals, in file order, not uniqued.
 fn read_intervals(paths: &[&str], names: &[String]) -> Vec<Span> {
     let mut out = Vec::new();
+    let places = places(names);
     for path in paths {
         let text = std::fs::read_to_string(path).unwrap_or_else(|e| fail(&format!("{e}")));
         let list = IntervalList::parse_body(names.to_vec(), &text)
             .unwrap_or_else(|e| fail(&format!("{e:?}")));
         for iv in &list.intervals {
-            let seq = names
-                .iter()
-                .position(|n| *n == iv.contig)
-                .unwrap_or_else(|| fail(&format!("unknown contig {}", iv.contig)));
+            let Some(&seq) = places.get(iv.contig.as_str()) else {
+                fail(&format!("unknown contig {}", iv.contig));
+            };
             out.push((seq as i32, iv.start, iv.end));
         }
     }
