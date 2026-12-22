@@ -401,6 +401,7 @@ fn run(args: &Args, output: &str) -> Result<(), String> {
                 lazy_genotypes: None,
                 fully_decoded: false,
                 raw: None,
+                calls: None,
             })
         } else {
             writer.add_line(&line, merged.stop)

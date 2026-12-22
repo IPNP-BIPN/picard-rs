@@ -16,7 +16,9 @@ use picard_analysis::args::{arg, every};
 use picard_analysis::find_mendelian_violations::{
     accumulate, metrics_for, Genotype, Interval, Metrics, Options, Outcome, Sex, Site, Trio,
 };
-use picard_analysis::vcf_io::{die, log_error, VcfReader};
+use picard_analysis::vcf_io::{
+    allele_indices, die, log_error, whole_numbers, RawCall, Record, VcfReader,
+};
 
 const COLUMNS: [&str; 14] = [
     "FAMILY_ID",
@@ -120,7 +122,15 @@ fn parse_interval(text: &str) -> Option<Interval> {
 }
 
 /// The record as the trio's accumulator sees it, or `None` when one of the three has no genotype.
-fn site_of(record: &htsjdk_vcf::variant::VariantContext, trio: &Trio) -> Option<Site> {
+fn site_of(read: &Record, samples: &[String], trio: &Trio) -> Option<Site> {
+    let record = &read.variant;
+    let genotype_of = |sample: &str| match read.calls() {
+        Some(raw) => {
+            let column = samples.iter().position(|name| name == sample)?;
+            raw.samples().nth(column).map(raw_genotype)
+        }
+        None => genotype_of(record, sample),
+    };
     Some(Site {
         contig: record.contig.clone(),
         position: record.start as i32,
@@ -130,9 +140,9 @@ fn site_of(record: &htsjdk_vcf::variant::VariantContext, trio: &Trio) -> Option<
             .iter()
             .map(|allele| allele.base_string())
             .collect(),
-        father: genotype_of(record, &trio.father)?,
-        mother: genotype_of(record, &trio.mother)?,
-        child: genotype_of(record, &trio.offspring)?,
+        father: genotype_of(&trio.father)?,
+        mother: genotype_of(&trio.mother)?,
+        child: genotype_of(&trio.offspring)?,
     })
 }
 
@@ -256,6 +266,29 @@ fn write_violations(
         .collect();
     std::fs::write(std::path::Path::new(dir).join(name), text)?;
     Ok(())
+}
+
+/// A call off its line, as [`genotype_of`] makes one of a genotype.
+fn raw_genotype(raw: RawCall) -> Genotype {
+    let mut genotype = Genotype {
+        alleles: None,
+        gq: -1,
+        dp: -1,
+        ad: None,
+        pl: None,
+    };
+    let whole = |value: &str| value.parse().expect("a whole number");
+    for (key, value) in raw.fields() {
+        match key {
+            "GT" => genotype.alleles = allele_indices(value).collect(),
+            "GQ" => genotype.gq = whole(value),
+            "DP" => genotype.dp = whole(value),
+            "AD" => genotype.ad = Some(whole_numbers(value)),
+            "PL" => genotype.pl = Some(whole_numbers(value)),
+            _ => {}
+        }
+    }
+    genotype
 }
 
 fn genotype_of(record: &htsjdk_vcf::variant::VariantContext, sample: &str) -> Option<Genotype> {
@@ -417,11 +450,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // The violating records, which are all the VCFs write.
     let mut records: std::collections::HashMap<usize, htsjdk_vcf::variant::VariantContext> =
         std::collections::HashMap::new();
+    // A violating record is written whole.
+    if vcf_dir.is_none() {
+        vcf.raw_calls();
+    }
     for (index, record) in vcf.enumerate() {
-        let record = record.variant;
         let mut violated = false;
         for (n, trio) in kept.iter().enumerate() {
-            let Some(site) = site_of(&record, trio) else {
+            let Some(site) = site_of(&record, samples, trio) else {
                 continue;
             };
             match accumulate(&site, trio, &options, &mut rows[n]) {
@@ -447,7 +483,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         if violated && vcf_dir.is_some() {
-            records.insert(index, record);
+            records.insert(index, record.variant);
         }
     }
     let mut by_family: std::collections::HashMap<String, Vec<(usize, &'static str)>> =

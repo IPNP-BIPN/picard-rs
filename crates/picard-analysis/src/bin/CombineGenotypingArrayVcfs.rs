@@ -272,6 +272,7 @@ fn main() {
                     lazy_genotypes: None,
                     fully_decoded: false,
                     raw: None,
+                    calls: None,
                 };
                 if let Err(e) = writer.add(&record) {
                     failure = Some(written(e));

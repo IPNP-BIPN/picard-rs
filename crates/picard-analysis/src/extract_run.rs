@@ -267,6 +267,7 @@ pub fn run(args: &Args, extract_contamination: bool, locus_max_reads: i64) {
             lazy_genotypes: None,
             fully_decoded: false,
             raw: None,
+            calls: None,
         })
         .collect();
     let text =

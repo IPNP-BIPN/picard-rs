@@ -569,6 +569,7 @@ impl LineEncoder {
             lazy_genotypes: decoded.genotype_block,
             fully_decoded: false,
             raw: None,
+            calls: None,
         }
     }
 }
@@ -1024,6 +1025,7 @@ fn main() {
                         lazy_genotypes: None,
                         fully_decoded: false,
                         raw: None,
+                        calls: None,
                     },
                     &mut line,
                 );
@@ -1069,6 +1071,7 @@ fn main() {
                     lazy_genotypes,
                     fully_decoded: false,
                     raw: None,
+                    calls: None,
                 },
                 &mut line,
             );
