@@ -256,6 +256,35 @@ const CASES: &[Case] = &[
         said: "\tSAMSequenceDictionary\tCannot merge dictionaries. Found sequence entry for which \
                tags differ: chr1 and tag M5 has the two values: dummy! and 0123.\n",
     },
+    // The directives in order, the first of which opens with a colon that is not a term:
+    // CollectSamErrorMetrics.java:738, ParsingUtils.split.
+    Case {
+        tool: env!("CARGO_BIN_EXE_CollectSamErrorMetrics"),
+        args: &[
+            "I={}/in.sam",
+            "O={}/o",
+            "R={}/ref.fasta",
+            "ERROR_METRICS=null",
+            "ERROR_METRICS=:ERROR:CYCLE",
+            "ERROR_METRICS=ERROR:CYCLE",
+            "ERROR_METRICS=NONE",
+        ],
+        exit: 1,
+        said: "java.lang.IllegalArgumentException: Duplicated suffix (error_by_cycle) found in \
+               aggregator class picard.sam.SamErrorMetric.BaseErrorAggregation.\n",
+    },
+    Case {
+        tool: env!("CARGO_BIN_EXE_CollectSamErrorMetrics"),
+        args: &[
+            "I={}/in.sam",
+            "O={}/o",
+            "R={}/ref.fasta",
+            "ERROR_METRICS=null",
+            "ERROR_METRICS=:",
+        ],
+        exit: 1,
+        said: "java.lang.IllegalArgumentException: Found no directives at all. Cannot process.\n",
+    },
     // CollectSamErrorMetricsTest.testTooManyDirectives: CollectSamErrorMetrics.java:794.
     Case {
         tool: env!("CARGO_BIN_EXE_CollectSamErrorMetrics"),
