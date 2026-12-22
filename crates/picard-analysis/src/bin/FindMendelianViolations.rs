@@ -18,6 +18,7 @@ use picard_analysis::find_mendelian_violations::{
     accumulate, metrics_for, Genotype, Interval, Metrics, Options, Outcome, Sex, Site, Trio,
 };
 use picard_analysis::java_hash_map::string_hash_code;
+use picard_analysis::java_hash_table::order_of_computes;
 use picard_analysis::vcf_io::{die, log_error, VcfReader};
 
 const COLUMNS: [&str; 14] = [
@@ -456,9 +457,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let mut by_family: std::collections::HashMap<String, Vec<(usize, &'static str)>> =
         std::collections::HashMap::new();
-    for ((trio, mut metrics), found) in kept.iter().zip(rows).zip(violations) {
+    // `mergeMetrics` collates the rows in a `HashMap`, and they are written in its order
+    // (MendelianViolationDetector.java:349).
+    let keyed = kept.iter().zip(rows).map(|(trio, metrics)| {
+        let key = format!(
+            "{}|{}|{}|{}",
+            trio.family_id, trio.father, trio.mother, trio.offspring
+        );
+        (string_hash_code(&key), metrics)
+    });
+    for mut metrics in order_of_computes(keyed) {
         metrics.calculate_derived_fields();
         file.add_metric(&Row(metrics));
+    }
+    for (trio, found) in kept.iter().zip(violations) {
         by_family
             .entry(trio.family_id.clone())
             .or_default()
