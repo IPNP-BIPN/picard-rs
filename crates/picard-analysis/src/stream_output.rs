@@ -42,6 +42,10 @@ pub fn on_thrown() {
 }
 
 fn leave(path: &str, empty: bool) {
+    // A pipe or a device is not the run's to take away.
+    if !goes_to_a_file(path) && !std::path::Path::new(path).is_dir() {
+        return;
+    }
     // Best effort: the run is failing already, with its own message.
     let _ = if empty {
         File::create(path).map(drop)
@@ -49,6 +53,12 @@ fn leave(path: &str, empty: bool) {
         // An [`OutputDir`] goes with the outputs already finished in it.
         std::fs::remove_file(path).or_else(|_| std::fs::remove_dir_all(path))
     };
+}
+
+/// Whether what is written to `path` goes to a file, not to a pipe or a device: it can be begun again,
+/// and its blocks written where they belong in any order.
+pub fn goes_to_a_file(path: &str) -> bool {
+    !path.starts_with("/dev/") && std::fs::metadata(path).map_or(true, |there| there.is_file())
 }
 
 /// `IOUtil.assertDirectoryIsWritable`: refuses, as htsjdk throws, a directory that does not exist,
@@ -256,6 +266,8 @@ impl Output {
     /// whole-file writer had already created the file when a record failed, so a failure leaves
     /// it empty, not absent.
     pub fn create(path: &str, header: &SamHeader, opened_first: bool) -> io::Result<Output> {
+        // Nor is what was there before the run, a link to a file say, the run's to remove.
+        let opened_first = opened_first || std::fs::symlink_metadata(path).is_ok();
         let sam = path.ends_with(".sam");
         let coordinate = header.attributes.get("SO") == Some("coordinate");
         let sink = if crate::cram_output::is_cram(path) {
@@ -326,15 +338,10 @@ impl Output {
         edit: impl Fn(&mut S, &mut AsRead, &mut dyn Put) -> Result<(), Box<dyn std::error::Error>>
             + Sync,
     ) -> io::Result<Result<Vec<S>, Records>> {
-        if !self.takes_encoded || !self.has_places()? {
+        if !self.takes_encoded || !goes_to_a_file(&self.path) {
             return Ok(Err(records));
         }
         self.in_pieces(new, edit, |pieces| records.share(true, false, pieces))
-    }
-
-    /// Whether it is a file, whose blocks can be written where they belong in any order.
-    fn has_places(&self) -> io::Result<bool> {
-        Ok(!self.path.starts_with("/dev/") && std::fs::metadata(&self.path)?.is_file())
     }
 
     /// Writes the pieces that `next` gives with their numbers, from zero on, until it has no more,
@@ -359,7 +366,7 @@ impl Output {
         next: impl Fn(&mut P) -> Option<Option<u64>> + Sync,
         put: impl Fn(&mut P, u64, &mut Pen) -> Option<()> + Sync,
     ) -> io::Result<bool> {
-        if !self.has_places()? {
+        if !goes_to_a_file(&self.path) {
             return Ok(false);
         }
         let edit = |_: &mut (), _: &mut AsRead, _: &mut dyn Put| refuse();
@@ -622,7 +629,12 @@ impl Output {
 
     fn leave_unclosed(&mut self) -> io::Result<()> {
         close(&self.path);
-        match self.sink.take().expect("open until finished") {
+        let sink = self.sink.take().expect("open until finished");
+        if !goes_to_a_file(&self.path) {
+            // What a pipe or a device was given cannot be cut.
+            return Ok(());
+        }
+        match sink {
             Sink::Sam(out, _, header_len) => {
                 cut_sam_on_disk(&out.into_inner().map_err(|e| e.into_error())?, header_len)
             }
@@ -774,16 +786,23 @@ mod tests {
     #[test]
     fn a_dropped_output_is_removed_or_emptied() {
         let (header, records) = read_sam(SAM).unwrap();
-        for (opened_first, name) in [(false, "dropped.bam"), (true, "emptied.bam")] {
+        let link = scratch("link.bam");
+        std::os::unix::fs::symlink(scratch("far.bam"), &link).unwrap();
+        for (opened_first, name) in [
+            (false, "dropped.bam"),
+            (true, "emptied.bam"),
+            (false, "link.bam"),
+        ] {
             let path = scratch(name);
             let mut out = Output::create(&path, &header, opened_first).unwrap();
             out.write(&records[0]).unwrap();
             drop(out);
-            match opened_first {
-                false => assert!(!std::path::Path::new(&path).exists()),
-                true => assert_eq!(std::fs::metadata(&path).unwrap().len(), 0),
+            match name {
+                "dropped.bam" => assert!(!std::path::Path::new(&path).exists()),
+                _ => assert_eq!(std::fs::metadata(&path).unwrap().len(), 0),
             }
         }
+        assert!(std::fs::symlink_metadata(link).unwrap().is_symlink());
     }
 
     #[test]
