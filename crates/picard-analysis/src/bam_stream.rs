@@ -25,6 +25,7 @@ use htsjdk_bam::record::BamRecord;
 use htsjdk_bam::sam_file::read_sam_with;
 use htsjdk_bam::text_parse::{ParseError, ValidationStringency};
 use htsjdk_bgzf::BgzfError;
+use std::ffi::CStr;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read};
 use std::num::NonZeroUsize;
@@ -673,7 +674,7 @@ fn decode_over(
         let value = tags.get(at + 3..)?;
         let ty = tags[at + 2];
         let size = match ty {
-            b'Z' => value.iter().position(|&b| b == 0)? + 1,
+            b'Z' => CStr::from_bytes_until_nul(value).ok()?.count_bytes() + 1,
             b'B' => {
                 let each = width(*value.first()?)?;
                 let count = i32::from_le_bytes(value.get(1..5)?.try_into().ok()?);
@@ -732,10 +733,11 @@ fn decode_fields(
     }
     record.read_name.clear();
     record.read_name.push_str(std::str::from_utf8(name).ok()?);
-    record.read_bases.clear();
-    record
-        .read_bases
-        .extend(packed.iter().flat_map(|&byte| BASES[byte as usize]));
+    record.read_bases.resize(2 * packed.len(), 0);
+    let pairs = record.read_bases.as_chunks_mut::<2>().0;
+    for (pair, &byte) in pairs.iter_mut().zip(packed) {
+        *pair = BASES[byte as usize];
+    }
     record.read_bases.truncate(quals.len());
     record.base_qualities.clear();
     // All 0xFF is how a BAM spells no qualities.

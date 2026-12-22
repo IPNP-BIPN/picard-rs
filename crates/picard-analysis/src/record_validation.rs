@@ -116,7 +116,7 @@ impl std::fmt::Display for ValidationError {
 /// text's, or the binary one when the text has none) and the read group IDs.
 pub struct Validator {
     sequences: Vec<(String, i32)>,
-    read_groups: Vec<String>,
+    read_groups: foldhash::HashSet<String>,
     record_number: i64,
     stringency: Stringency,
 }
@@ -173,7 +173,7 @@ impl Validator {
 
     /// Whether the header has the read group `id`, which is all an `RG` is checked for.
     pub(crate) fn has_read_group(&self, id: &[u8]) -> bool {
-        self.read_groups.iter().any(|rg| rg.as_bytes() == id)
+        std::str::from_utf8(id).is_ok_and(|id| self.read_groups.contains(id))
     }
 
     /// Whether [`Self::check`] passes `rec` in silence: nothing thrown and nothing printed.
@@ -366,7 +366,7 @@ impl Validator {
         }
         // `with_str` reads the block as it is: `get` would decode every tag of every record.
         let missing = rec.tags.with_str(Tag::new(b"RG"), |id| {
-            id.filter(|id| !self.read_groups.iter().any(|rg| rg == id))
+            id.filter(|id| !self.read_groups.contains(*id))
                 .map(str::to_string)
         });
         if let Some(id) = missing {
