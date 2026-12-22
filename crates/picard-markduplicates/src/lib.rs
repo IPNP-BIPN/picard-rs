@@ -45,6 +45,7 @@
 //! `picard.sam.markduplicates.util.OpticalDuplicateFinder`, `picard.sam.util.ReadNameParser`,
 //! `picard.sam.DuplicationMetrics` and `htsjdk.samtools.DuplicateScoringStrategy` in Picard 3.4.0.
 
+pub mod flow;
 pub mod murmur3;
 
 use foldhash::{HashMap, HashMapExt};
@@ -56,6 +57,7 @@ use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use flow::{FlowArguments, FlowCounts, FlowEnds};
 use htsjdk_bam::cigar::{Cigar, Op};
 
 /// `DuplicateScoringStrategy.ScoringStrategy`, minus `RANDOM`.
@@ -801,6 +803,8 @@ pub struct Metrics {
     pub read_pair_optical_duplicates: i64,
     pub percent_duplication: f64,
     pub estimated_library_size: Option<i64>,
+    /// Set in the flow mode, whose row is a `FlowBasedDuplicationMetrics`.
+    pub flow: Option<FlowCounts>,
 }
 
 /// `DuplicationMetrics.f`, the function the bisection finds a root of.
@@ -1408,6 +1412,7 @@ pub struct ReadEndsBuilder<'o> {
     run_name: String,
     run_start: usize,
     records: usize,
+    flow: Option<&'o FlowArguments>,
 }
 
 impl<'o> ReadEndsBuilder<'o> {
@@ -1424,7 +1429,14 @@ impl<'o> ReadEndsBuilder<'o> {
             run_name: String::new(),
             run_start: 0,
             records: 0,
+            flow: None,
         }
+    }
+
+    /// Cut the sets as `FLOW_MODE` does; every record then comes through [`Self::push_flow`].
+    pub fn flowing(mut self, flow: &'o FlowArguments) -> Self {
+        self.flow = Some(flow);
+        self
     }
 
     /// Spill each list to `spill.tmp_dir` once `spill.max_in_ram` of its ends are in RAM.
@@ -1451,6 +1463,15 @@ impl<'o> ReadEndsBuilder<'o> {
 
     /// The next record of the file. Only a spill to disk can fail.
     pub fn push(&mut self, record: &Record) -> io::Result<()> {
+        self.push_with(record, None)
+    }
+
+    /// [`Self::push`] of a mapped primary record, with the ends the flow mode reads of it.
+    pub fn push_flow(&mut self, record: &Record, ends: FlowEnds) -> io::Result<()> {
+        self.push_with(record, Some(ends))
+    }
+
+    fn push_with(&mut self, record: &Record, flow: Option<FlowEnds>) -> io::Result<()> {
         let options = self.options;
         let record_index = self.records;
         self.records += 1;
@@ -1468,7 +1489,13 @@ impl<'o> ReadEndsBuilder<'o> {
         if record.unmapped() || record.secondary_or_supplementary() {
             return Ok(());
         }
-        let fragment = self.strings.pack(build_read_ends(record, index, options));
+        let mut ends = build_read_ends(record, index, options);
+        if let Some(flow) = flow {
+            ends.read1_coordinate = flow.read1_coordinate;
+            ends.read2_coordinate = flow.read2_coordinate;
+            ends.score = flow.score;
+        }
+        let fragment = self.strings.pack(ends);
         if !record.paired() || record.mate_unmapped() {
             return self.push_fragment(fragment);
         }
@@ -1545,6 +1572,7 @@ impl<'o> ReadEndsBuilder<'o> {
     /// back what spilled can fail.
     pub fn decide(self) -> io::Result<Decisions> {
         let ReadEndsBuilder {
+            flow,
             options,
             mut pairs,
             mut fragments,
@@ -1557,6 +1585,11 @@ impl<'o> ReadEndsBuilder<'o> {
         drop(pending);
         drop(spilled_pending);
         let mut decisions = Decisions::default();
+        if let Some(flow) = flow {
+            let fragments = fragments.chunks(&strings, false, spill.as_ref())?;
+            decisions.duplicate_indexes = flow.duplicates(fragments)?;
+            return Ok(decisions);
+        }
         let Decisions {
             duplicate_indexes,
             optical_indexes,
@@ -2049,6 +2082,8 @@ pub struct Tally {
     metrics: Vec<Metrics>,
     /// See [`simple_marking_from`].
     simple: bool,
+    /// The rows are `FlowBasedDuplicationMetrics`.
+    flow: bool,
 }
 
 impl Tally {
@@ -2060,6 +2095,49 @@ impl Tally {
         }
     }
 
+    /// The flow mode's, with a row for each of the header's `libraries`: one that has no record left
+    /// is a row of that class too.
+    pub fn flow(libraries: &[String]) -> Tally {
+        let mut tally = Tally {
+            flow: true,
+            ..Tally::default()
+        };
+        for library in libraries {
+            tally.row(library);
+        }
+        tally
+    }
+
+    /// The row of `library`, made when it is the first asked for.
+    fn row(&mut self, library: &str) -> &mut Metrics {
+        let at = self.metrics.iter().position(|row| row.library == library);
+        let at = at.unwrap_or_else(|| {
+            self.metrics.push(Metrics {
+                library: library.to_string(),
+                flow: self.flow.then(FlowCounts::default),
+                ..Metrics::default()
+            });
+            self.metrics.len() - 1
+        });
+        &mut self.metrics[at]
+    }
+
+    /// What `FlowBasedDuplicationMetrics` counts of a record beside what [`Self::add`] does: `known`
+    /// is [`flow::is_known_fragment`] of it.
+    pub fn add_flow(&mut self, record: &Record, known: bool, duplicate: bool) {
+        let duplicate = duplicate
+            && !record.unmapped()
+            && !record.secondary_or_supplementary()
+            && (!record.paired() || record.mate_unmapped());
+        let counts = self
+            .row(&record.library)
+            .flow
+            .get_or_insert_with(FlowCounts::default);
+        counts.unpaired_with_tlen += i64::from(known);
+        counts.unpaired_dups_with_tlen += i64::from(known && duplicate);
+        counts.unpaired_dups_without_tlen += i64::from(!known && duplicate);
+    }
+
     /// Counts `record`, and returns the `DT` tag it ends up with and whether it is written.
     pub fn add(
         &mut self,
@@ -2068,23 +2146,10 @@ impl Tally {
         duplicate: bool,
         optical: bool,
     ) -> (Option<String>, bool) {
-        let position = match self
-            .metrics
-            .iter()
-            .position(|row| *row.library == *record.library)
-        {
-            Some(position) => position,
-            None => {
-                self.metrics.push(Metrics {
-                    library: record.library.to_string(),
-                    ..Metrics::default()
-                });
-                self.metrics.len() - 1
-            }
-        };
-        let row = &mut self.metrics[position];
+        let simple = self.simple;
+        let row = self.row(&record.library);
         // `addReadToLibraryMetrics`, whose four cases are exclusive and in this order.
-        if record.unmapped() && !(self.simple && record.secondary_or_supplementary()) {
+        if record.unmapped() && !(simple && record.secondary_or_supplementary()) {
             row.unmapped_reads += 1;
         } else if record.secondary_or_supplementary() {
             row.secondary_or_supplementary += 1;
@@ -2094,8 +2159,7 @@ impl Tally {
             row.read_pairs_examined += 1;
         }
 
-        if duplicate && !record.secondary_or_supplementary() && (self.simple || !record.unmapped())
-        {
+        if duplicate && !record.secondary_or_supplementary() && (simple || !record.unmapped()) {
             if !record.paired() || record.mate_unmapped() {
                 row.unpaired_read_duplicates += 1;
             } else {
@@ -2158,28 +2222,59 @@ impl Tally {
 /// One `DuplicationMetrics` row, in its fields' declaration order.
 struct DuplicationRow<'a>(&'a Metrics);
 
+/// `FlowBasedDuplicationMetrics`' own fields, which reflection gives before those it inherits.
+const FLOW_COLUMNS: usize = 5;
+const COLUMNS: [&str; 15] = [
+    "UNPAIRED_WITH_TLEN",
+    "UNPAIRED_DUPS_WITHOUT_TLEN",
+    "UNPAIRED_DUPS_WITH_TLEN",
+    "UNPAIRED_DUP_RATE_WITHOUT_TLEN",
+    "UNPAIRED_DUP_RATE_WITH_TLEN",
+    "LIBRARY",
+    "UNPAIRED_READS_EXAMINED",
+    "READ_PAIRS_EXAMINED",
+    "SECONDARY_OR_SUPPLEMENTARY_RDS",
+    "UNMAPPED_READS",
+    "UNPAIRED_READ_DUPLICATES",
+    "READ_PAIR_DUPLICATES",
+    "READ_PAIR_OPTICAL_DUPLICATES",
+    "PERCENT_DUPLICATION",
+    "ESTIMATED_LIBRARY_SIZE",
+];
+
 impl htsjdk_metrics::file::MetricBean for DuplicationRow<'_> {
     fn class_name(&self) -> &str {
-        "picard.sam.DuplicationMetrics"
+        match self.0.flow {
+            Some(_) => "picard.sam.FlowBasedDuplicationMetrics",
+            None => "picard.sam.DuplicationMetrics",
+        }
     }
     fn columns(&self) -> &[&'static str] {
-        &[
-            "LIBRARY",
-            "UNPAIRED_READS_EXAMINED",
-            "READ_PAIRS_EXAMINED",
-            "SECONDARY_OR_SUPPLEMENTARY_RDS",
-            "UNMAPPED_READS",
-            "UNPAIRED_READ_DUPLICATES",
-            "READ_PAIR_DUPLICATES",
-            "READ_PAIR_OPTICAL_DUPLICATES",
-            "PERCENT_DUPLICATION",
-            "ESTIMATED_LIBRARY_SIZE",
-        ]
+        match self.0.flow {
+            Some(_) => &COLUMNS,
+            None => &COLUMNS[FLOW_COLUMNS..],
+        }
     }
     fn values(&self) -> Vec<htsjdk_metrics::file::Value> {
         use htsjdk_metrics::file::Value;
         let m = self.0;
-        vec![
+        let mut values = Vec::with_capacity(COLUMNS.len());
+        if let Some(flow) = m.flow {
+            // `MathUtil.divide`.
+            let rate = |duplicates: i64, reads: i64| match reads {
+                0 => 0.0,
+                reads => duplicates as f64 / reads as f64,
+            };
+            let without = m.unpaired_reads_examined - flow.unpaired_with_tlen;
+            values.extend([
+                Value::Long(flow.unpaired_with_tlen),
+                Value::Long(flow.unpaired_dups_without_tlen),
+                Value::Long(flow.unpaired_dups_with_tlen),
+                Value::Double(rate(flow.unpaired_dups_without_tlen, without)),
+                Value::Double(rate(flow.unpaired_dups_with_tlen, flow.unpaired_with_tlen)),
+            ]);
+        }
+        values.extend([
             Value::Str(m.library.clone()),
             Value::Long(m.unpaired_reads_examined),
             Value::Long(m.read_pairs_examined),
@@ -2190,7 +2285,8 @@ impl htsjdk_metrics::file::MetricBean for DuplicationRow<'_> {
             Value::Long(m.read_pair_optical_duplicates),
             Value::Double(m.percent_duplication),
             m.estimated_library_size.map_or(Value::Null, Value::Long),
-        ]
+        ]);
+        values
     }
 }
 

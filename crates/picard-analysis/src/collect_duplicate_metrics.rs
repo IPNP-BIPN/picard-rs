@@ -213,6 +213,7 @@ pub fn metrics_text(rows: &[DuplicationMetrics]) -> String {
             read_pair_optical_duplicates: row.read_pair_optical_duplicates,
             percent_duplication: row.percent_duplication(),
             estimated_library_size: row.estimated_library_size(),
+            flow: None,
         })
         .collect();
     crate::mark_duplicates::duplication_metrics_text(
