@@ -21,6 +21,8 @@ use crate::fingerprint::{
 };
 use crate::java_hash_map::string_hash_code;
 use crate::java_hash_table::order_of_computes;
+use crate::stream_output::{check_file_is_readable, check_file_is_writable};
+use crate::vcf_io::{unroll_paths, VCF_LIST};
 use rayon::prelude::*;
 
 /// `CrosscheckMetric.DataType`.
@@ -75,6 +77,7 @@ pub struct Options {
     pub exit_code_when_no_valid_checks: i32,
     pub max_effect_of_each_haplotype_block: f64,
     pub require_index_files: bool,
+    pub test_input_readability: bool,
     pub strict: bool,
     /// `INPUT_INDEX_MAP` and `SECOND_INPUT_INDEX_MAP`: input path to index path.
     pub input_index_map: Option<String>,
@@ -651,30 +654,91 @@ pub struct Outcome {
     pub found_non_zero_lod: bool,
 }
 
-/// A `TabbedInputParser` file of two columns, as `getStringStringMap` reads it.
+/// A `TabbedInputParser` file of two columns, as `getStringStringMap` reads it. The parser gives
+/// every line as many fields as the first has, a missing or empty one being null, and is one line
+/// ahead: a line with more is refused before the line above it is looked at.
 fn read_two_columns(path: &str, field: &str) -> Result<Vec<(String, String)>, String> {
-    let text =
-        std::fs::read_to_string(path).map_err(|e| format!("htsjdk.samtools.SAMException: {e}"))?;
+    let text = std::fs::read_to_string(path)
+        .map_err(|_| format!("htsjdk.samtools.SAMException: Error opening file: {path}"))?;
+    let path = crate::fingerprint::reference_path(path);
+    let mut width = 0;
+    let mut rows = text
+        .lines()
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .map(|line| {
+            let mut fields: Vec<&str> = line.split('\t').collect();
+            if width == 0 {
+                width = fields.len();
+            }
+            if fields.last() == Some(&"") {
+                fields.pop();
+            }
+            if fields.len() > width {
+                let found = width + usize::from(fields.len() > width + 1 || line.ends_with('\t'));
+                return Err(format!("picard.PicardException: Unexpected number of elements found when parsing file {path}: {found}.  Expected a maximum of {width} elements per line:{line}"));
+            }
+            fields.resize(width, "");
+            Ok((fields, line))
+        });
     let mut pairs: Vec<(String, String)> = Vec::new();
-    for line in text.lines() {
-        if line.trim().is_empty() {
-            continue;
+    let mut next = rows.next().transpose()?;
+    while let Some((fields, line)) = next {
+        next = rows.next().transpose()?;
+        let &[key, value] = &fields[..] else {
+            let shown: Vec<&str> = fields
+                .iter()
+                .map(|f| if f.is_empty() { "null" } else { f })
+                .collect();
+            return Err(format!("java.lang.IllegalArgumentException: Each line of the {field} must have exactly two strings separated by a tab. Found: [[{}]] right before [{line}], in {path}", shown.join(", ")));
+        };
+        if pairs.iter().any(|(k, _)| k == key) {
+            return Err(format!("java.lang.IllegalArgumentException: Strings in first column of the {field} must be unique. found [{key}] twice. Right before [{line}] in {path}"));
         }
-        let fields: Vec<&str> = line.split('\t').collect();
-        if fields.len() != 2 {
-            return Err(format!("java.lang.IllegalArgumentException: Each line of the {field} must have exactly two strings separated by a tab. Found: [{}] right before [{}]", fields.join(", "), line));
-        }
-        if pairs.iter().any(|(k, _)| k == fields[0]) {
-            return Err(format!("java.lang.IllegalArgumentException: Strings in first column of the {field} must be unique. found [{}] twice", fields[0]));
-        }
-        pairs.push((fields[0].to_string(), fields[1].to_string()));
+        pairs.push((key.to_string(), value.to_string()));
     }
     Ok(pairs)
 }
 
+/// `customCommandLineValidation`: a CRAM needs `REFERENCE_SEQUENCE`.
+pub fn refuse_cram_without_reference(tool: &str, reference: Option<&str>, inputs: &[&[String]]) {
+    if reference.is_none() && inputs.concat().iter().any(|input| input.ends_with(".cram")) {
+        let message = "REFERENCE must be provided when using CRAM as input.".to_string();
+        crate::metrics_cli::refuse_validation(tool, &[message]);
+    }
+}
+
+/// `IOUtil.unrollPaths` on one list of inputs, then their `TEST_INPUT_READABILITY` check.
+fn unrolled(inputs: &[String], options: &Options) -> Result<Vec<String>, String> {
+    let extensions = [&[".bam", ".sam", ".cram"], &VCF_LIST[..]].concat();
+    let files = unroll_paths(inputs, &extensions)?;
+    if options.test_input_readability {
+        files.iter().try_for_each(|f| check_file_is_readable(f))?;
+    }
+    Ok(files)
+}
+
 /// `doWork`, up to the writing.
 pub fn run(options: &Options) -> Result<Outcome, String> {
+    check_file_is_readable(&options.haplotype_map)?;
+    for output in [&options.output, &options.matrix_output]
+        .into_iter()
+        .flatten()
+    {
+        check_file_is_writable(output)?;
+    }
+    let maps = [
+        &options.input_index_map,
+        &options.input_sample_map,
+        &options.input_sample_file_map,
+        &options.second_input_index_map,
+        &options.second_input_sample_map,
+        &options.sample_individual_map,
+    ];
+    for file in maps.into_iter().flatten() {
+        check_file_is_readable(file)?;
+    }
     let map = HaplotypeMap::load(&options.haplotype_map)?;
+    let inputs = unrolled(&options.inputs, options)?;
     let mut by = options.crosscheck_by;
     let same_sample = !options.second_inputs.is_empty() && !options.check_all_others;
     if same_sample {
@@ -689,8 +753,8 @@ pub fn run(options: &Options) -> Result<Outcome, String> {
     };
     let first_index = index_map(&options.input_index_map, "INPUT_INDEX_MAP")?;
     let second_index = index_map(&options.second_input_index_map, "SECOND_INPUT_INDEX_MAP")?;
-    let mut first =
-        fingerprint_files_inserted(&options.inputs, &map, options, &first_index, &mut random)?;
+    let second_inputs = unrolled(&options.second_inputs, options)?;
+    let mut first = fingerprint_files_inserted(&inputs, &map, options, &first_index, &mut random)?;
     if let Some(path) = &options.input_sample_map {
         first = remap_samples(first, path, "INPUT_SAMPLE_MAP")?;
     }
@@ -797,13 +861,8 @@ pub fn run(options: &Options) -> Result<Outcome, String> {
         let lhs = merge_by(first, by);
         unexpected += cross(&lhs, &lhs, &mut metrics);
     } else {
-        let mut second = fingerprint_files_inserted(
-            &options.second_inputs,
-            &map,
-            options,
-            &second_index,
-            &mut random,
-        )?;
+        let mut second =
+            fingerprint_files_inserted(&second_inputs, &map, options, &second_index, &mut random)?;
         if let Some(path) = &options.second_input_sample_map {
             second = remap_samples(second, path, "SECOND_INPUT_SAMPLE_MAP")?;
         }
@@ -1047,6 +1106,37 @@ mod tests {
         assert_eq!(matrix_number(-6.09551), "-6.0955");
         assert_eq!(matrix_number(2.5), "2.5");
         assert_eq!(matrix_number(1234.0), "1,234");
+    }
+
+    /// The messages Picard gives for the maps of its own CrosscheckFingerprintsTest
+    /// (`checkSampleMapFailuresData`), then the refusal AbstractInputParser.java:129 makes.
+    #[test]
+    fn a_map_of_two_columns_is_refused_in_picards_words() {
+        let path = std::env::temp_dir().join(format!("two-columns-{}.txt", std::process::id()));
+        let read = |text: &str| {
+            std::fs::write(&path, text).unwrap();
+            read_two_columns(path.to_str().unwrap(), "INPUT_SAMPLE_MAP")
+        };
+        let shown = path.display();
+        assert_eq!(
+            read("# a comment\na\tb\n\nc\n").unwrap(),
+            [
+                ("a".to_string(), "b".to_string()),
+                ("c".to_string(), String::new())
+            ]
+        );
+        assert_eq!(
+            read("Too\tMany\tFields\n").unwrap_err(),
+            format!("java.lang.IllegalArgumentException: Each line of the INPUT_SAMPLE_MAP must have exactly two strings separated by a tab. Found: [[Too, Many, Fields]] right before [Too\tMany\tFields], in {shown}")
+        );
+        assert_eq!(
+            read("NA12892\tNA12891\nNA12892\tNA12891\n").unwrap_err(),
+            format!("java.lang.IllegalArgumentException: Strings in first column of the INPUT_SAMPLE_MAP must be unique. found [NA12892] twice. Right before [NA12892\tNA12891] in {shown}")
+        );
+        assert_eq!(
+            read("a\tb\na\tb\tc\n").unwrap_err(),
+            format!("picard.PicardException: Unexpected number of elements found when parsing file {shown}: 2.  Expected a maximum of 2 elements per line:a\tb\tc")
+        );
     }
 
     /// Picard 3.5.0's own maps for CrosscheckFingerprints over a 100-sample VCF (`fp_many.vcf`,

@@ -2127,12 +2127,12 @@ pub fn fail_all(files: &mut [VcfReader], exception: &str) -> ! {
 /// `FileExtensions.VCF_LIST`: what `IOUtil.unrollPaths` takes as a variant file rather than a list.
 pub const VCF_LIST: [&str; 4] = [".vcf", ".vcf.gz", ".vcf.bgz", ".bcf"];
 
-/// `IOUtil.unrollPaths(paths, VCF_LIST)`: a path whose file name ends in a VCF extension is itself,
-/// and any other is read as a list of paths, one per non-blank trimmed line, recursively.
+/// `IOUtil.unrollPaths`: a path whose file name ends in one of `extensions` is itself, and any other
+/// is read as a list of paths, one per non-blank trimmed line, recursively.
 ///
 /// The Java walks a stack and reverses what it collected, which is the input order, lists
 /// expanded in place.
-pub fn unroll_paths(inputs: &[String]) -> Result<Vec<String>, String> {
+pub fn unroll_paths(inputs: &[String], extensions: &[&str]) -> Result<Vec<String>, String> {
     let mut stack: Vec<String> = inputs.to_vec();
     let mut output: Vec<String> = Vec::new();
     while let Some(path) = stack.pop() {
@@ -2140,22 +2140,21 @@ pub fn unroll_paths(inputs: &[String]) -> Result<Vec<String>, String> {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        if VCF_LIST.iter().any(|ext| name.ends_with(ext)) {
+        if extensions.iter().any(|ext| name.ends_with(ext)) {
             output.push(path);
             continue;
         }
         let text = std::fs::read_to_string(&path).map_err(|_| {
-            let absolute = std::path::absolute(&path).unwrap_or_else(|_| path.clone().into());
             format!(
-                "java.lang.IllegalArgumentException: had trouble reading from file://{}",
-                absolute.display()
+                "java.lang.IllegalArgumentException: had trouble reading from {}",
+                crate::fingerprint::file_uri(&path)
             )
         })?;
         stack.extend(
             text.lines()
                 .map(str::trim)
                 .filter(|l| !l.is_empty())
-                .map(str::to_string),
+                .map(crate::fingerprint::host_path),
         );
     }
     output.reverse();

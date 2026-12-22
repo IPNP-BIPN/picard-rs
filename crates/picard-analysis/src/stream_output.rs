@@ -78,6 +78,52 @@ pub fn assert_directory_is_readable(dir: &str) {
     ));
 }
 
+/// `IOUtil.assertFileIsReadable`: what htsjdk throws for a file that does not exist, is a
+/// directory or cannot be read, naming it by its URI.
+pub fn check_file_is_readable(path: &str) -> Result<(), String> {
+    let file = std::path::Path::new(path);
+    let uri = crate::fingerprint::file_uri(path);
+    let message = if !file.exists() {
+        format!("Cannot read non-existent file: {uri}")
+    } else if file.is_dir() {
+        format!("Cannot read file because it is a directory: {uri}/")
+    } else if !accessible(file, libc::R_OK) {
+        format!("File exists but is not readable: {uri}")
+    } else {
+        return Ok(());
+    };
+    Err(format!("htsjdk.samtools.SAMException: {message}"))
+}
+
+/// `IOUtil.assertFileIsWritable`: the same for a file to be written, or for the directory it would
+/// be made in, naming the file by its absolute path.
+pub fn check_file_is_writable(path: &str) -> Result<(), String> {
+    let file = std::path::Path::new(path);
+    let shown = crate::fingerprint::reference_path(path);
+    let message = if file.is_dir() {
+        format!("Cannot write file because it is a directory: {shown}")
+    } else if file.exists() {
+        if writable(file) {
+            return Ok(());
+        }
+        format!("File exists but is not writable: {shown}")
+    } else {
+        let absolute = std::path::absolute(file).unwrap_or_else(|_| file.to_path_buf());
+        let parent = absolute.parent().unwrap_or(&absolute);
+        let reason = if !parent.exists() {
+            "Neither file nor parent directory exist."
+        } else if !parent.is_dir() {
+            "File does not exist and parent is not a directory."
+        } else if !writable(parent) {
+            "File does not exist and parent directory is not writable.."
+        } else {
+            return Ok(());
+        };
+        format!("Cannot write file: {shown}. {reason}")
+    };
+    Err(format!("htsjdk.samtools.SAMException: {message}"))
+}
+
 /// `Files.isWritable`.
 fn writable(path: &std::path::Path) -> bool {
     accessible(path, libc::W_OK)
@@ -452,6 +498,49 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("stream_output_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         dir.join(name).display().to_string()
+    }
+
+    /// The words of htsjdk 5.0.0's `IOUtil.assertFileIsReadable` and `assertFileIsWritable`.
+    #[test]
+    fn a_file_is_refused_in_htsjdks_words() {
+        let file = scratch("here.txt");
+        std::fs::write(&file, "").unwrap();
+        let dir = file.strip_suffix("/here.txt").unwrap();
+        assert_eq!(check_file_is_readable(&file), Ok(()));
+        assert_eq!(
+            check_file_is_readable(&format!("{dir}/gone")).unwrap_err(),
+            format!(
+                "htsjdk.samtools.SAMException: Cannot read non-existent file: file://{dir}/gone"
+            )
+        );
+        assert_eq!(
+            check_file_is_readable(dir).unwrap_err(),
+            format!("htsjdk.samtools.SAMException: Cannot read file because it is a directory: file://{dir}/")
+        );
+        assert_eq!(check_file_is_writable(&file), Ok(()));
+        assert_eq!(check_file_is_writable(&format!("{dir}/new")), Ok(()));
+        for (path, message) in [
+            (
+                dir.to_string(),
+                "Cannot write file because it is a directory: {}",
+            ),
+            (
+                format!("{dir}/no/f"),
+                "Cannot write file: {}. Neither file nor parent directory exist.",
+            ),
+            (
+                format!("{file}/f"),
+                "Cannot write file: {}. File does not exist and parent is not a directory.",
+            ),
+        ] {
+            assert_eq!(
+                check_file_is_writable(&path).unwrap_err(),
+                format!(
+                    "htsjdk.samtools.SAMException: {}",
+                    message.replace("{}", &path)
+                )
+            );
+        }
     }
 
     #[test]

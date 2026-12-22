@@ -11,7 +11,7 @@
 use htsjdk_vcf::variant::Value;
 use picard_analysis::fingerprint::reference_path;
 use picard_analysis::metrics_cli::Args;
-use picard_analysis::vcf_io::{log_error, unroll_paths, VcfReader};
+use picard_analysis::vcf_io::{log_error, unroll_paths, VcfReader, VCF_LIST};
 use picard_analysis::vcf_to_adpc::{
     illumina_genotype, markers_file, samples_file, write_record, IlluminaGenotype, Record, HEADER,
 };
@@ -145,7 +145,7 @@ fn main() {
     picard_analysis::argument_check::check("VcfToAdpc");
     picard_analysis::output::install();
     let args = Args::from_env(&[("O", "OUTPUT")]);
-    let vcfs = unroll_paths(&args.collection("VCF", &[])).unwrap_or_default();
+    let vcfs = unroll_paths(&args.collection("VCF", &[]), &VCF_LIST).unwrap_or_default();
     let output = args.required("OUTPUT");
     let samples_path = args.required("SAMPLES_FILE");
     let markers_path = args.required("NUM_MARKERS_FILE");
