@@ -24,6 +24,7 @@ use picard_analysis::metrics_cli::{
     fail, open_input, original_qualities, read_group, read_interval_list, refuse_validation,
     sort_order, thrown, Args, DbSnpMask, IntervalMask,
 };
+use picard_analysis::stream_output::{check_file_is_readable, check_file_is_writable};
 
 const TOOL: &str = "CollectOxoGMetrics";
 const UNKNOWN_LIBRARY: &str = "UnknownLibrary";
@@ -208,6 +209,10 @@ fn main() {
     let context_size = context_size.max(0) as usize;
 
     // doWork.
+    // `doWork` checks the files before it opens one.
+    check_file_is_readable(&input)
+        .and_then(|()| check_file_is_writable(&output))
+        .unwrap_or_else(|e| thrown(&e));
     let contigs = read_fasta_file(&reference).unwrap_or_else(|e| fail(&format!("{e:?}")));
     let input_file = open_input(&input);
     let streamed = input_file.streams();

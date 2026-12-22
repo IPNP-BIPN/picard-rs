@@ -157,6 +157,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
         std::process::exit(1);
     }
+    picard_analysis::stream_output::check_file_is_writable(&output)
+        .unwrap_or_else(|e| picard_analysis::metrics_cli::thrown(&e));
     // Then the reference is opened by its extension, and one that is not a FASTA's throws inside
     // the writing block, whose handler deletes the dictionary it had begun and says so.
     if extension.is_none() {

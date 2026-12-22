@@ -30,7 +30,13 @@ WritePdf = function(output_file, figures, width=7, height=7) {
 }
 
 #The legend inside the panel at a corner, as legend("topleft") and legend("topright") put it.
+#ggplot2 before 3.5.0 (Debian 12 has 3.4.1) takes the corner as the position itself.
 LegendAt = function(corner) {
-    return(theme(legend.position="inside", legend.position.inside=corner, legend.justification=corner,
-                 legend.title=element_blank(), legend.background=element_rect(colour="black", linewidth=0.3)))
+    position = if (packageVersion("ggplot2") >= "3.5.0") {
+        theme(legend.position="inside", legend.position.inside=corner)
+    } else {
+        theme(legend.position=corner)
+    }
+    return(position + theme(legend.justification=corner, legend.title=element_blank(),
+                            legend.background=element_rect(colour="black", linewidth=0.3)))
 }

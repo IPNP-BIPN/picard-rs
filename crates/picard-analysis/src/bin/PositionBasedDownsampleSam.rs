@@ -19,6 +19,7 @@ use picard_analysis::position_based_downsample_sam::{
 };
 
 use picard_analysis::stream_output::Output;
+use picard_analysis::vcf_io::{die, log, log_error};
 
 const DUPLICATE_READ: u16 = 0x400;
 
@@ -100,19 +101,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // `checkProgramRecords`, before either pass: a file this tool has already downsampled is
     // refused outright unless the caller has said to go ahead anyway.
-    if !allow_multiple {
-        if let Some(previous) = header
-            .programs
+    for previous in header
+        .programs
+        .iter()
+        .filter(|pg| pg.attributes.get("PN") == Some(PG_PROGRAM_NAME))
+    {
+        let attributes: Vec<String> = previous
+            .attributes
             .iter()
-            .find(|pg| pg.attributes.get("PN") == Some(PG_PROGRAM_NAME))
-        {
-            eprintln!(
-                "Exception in thread \"main\" picard.PicardException: Found previous Program \
-                 Record that indicates that this file has been downsampled already with this \
-                 program. Operation not supported! Previous PG: {}",
-                previous.id
-            );
-            std::process::exit(1);
+            .map(|(key, value)| format!("{key}={value}"))
+            .collect();
+        let text = format!(
+            "Found previous Program Record that indicates that this file has been downsampled \
+             already with this program. Operation not supported! Previous PG: \
+             SAMProgramRecord{{{}}}",
+            attributes.join(", ")
+        );
+        if allow_multiple {
+            log("WARNING", PG_PROGRAM_NAME, &text);
+        } else {
+            log_error(PG_PROGRAM_NAME, &text);
+            die(&format!("picard.PicardException: {text}"));
         }
     }
 

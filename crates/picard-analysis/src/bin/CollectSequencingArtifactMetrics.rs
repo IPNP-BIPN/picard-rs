@@ -135,6 +135,9 @@ fn main() {
 
     // setup.
     let names = file_names(&output, extension.as_deref());
+    for name in &names {
+        picard_analysis::stream_output::check_file_is_writable(name).unwrap_or_else(|e| thrown(&e));
+    }
     let mut samples: JavaHashMap<()> = JavaHashMap::new();
     let mut libraries: JavaHashMap<()> = JavaHashMap::new();
     for group in &header.read_groups {

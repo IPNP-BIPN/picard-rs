@@ -20,6 +20,10 @@ struct Case {
 const NO_FILE: &str =
     "htsjdk.samtools.SAMException: Cannot read non-existent file: file://{}/none.sam\n";
 
+/// The same of an output, `IOUtil.java:551`.
+const NO_DIRECTORY: &str = "htsjdk.samtools.SAMException: Cannot write file: {}/none/o.txt. \
+                            Neither file nor parent directory exist.\n";
+
 const CASES: &[Case] = &[
     // CollectMultipleMetricsTest: SortSam.java:152 and 153, IOUtil.java:551.
     Case {
@@ -42,6 +46,38 @@ const CASES: &[Case] = &[
         exit: 1,
         said: "htsjdk.samtools.SAMFormatException: Error parsing text SAM file. Not enough \
                fields; File {}/text.sam; Line 1\nLine: not valid sam input\n",
+    },
+    // ConvertSequencingArtifactToOxoGTest and CreateSequenceDictionaryTest, on a checkout that
+    // cannot be written: CollectOxoGMetrics.java:234, CollectSequencingArtifactMetrics.java:193,
+    // CreateSequenceDictionary.java:233.
+    Case {
+        tool: env!("CARGO_BIN_EXE_CollectOxoGMetrics"),
+        args: &["I={}/m5.sam", "O={}/none/o.txt", "R={}/ref.fasta"],
+        exit: 1,
+        said: NO_DIRECTORY,
+    },
+    Case {
+        tool: env!("CARGO_BIN_EXE_CollectSequencingArtifactMetrics"),
+        args: &["I={}/downsampled.sam", "O={}/none/o", "R={}/ref.fasta"],
+        exit: 1,
+        said: "htsjdk.samtools.SAMException: Cannot write file: \
+               {}/none/o.pre_adapter_summary_metrics. Neither file nor parent directory exist.\n",
+    },
+    Case {
+        tool: env!("CARGO_BIN_EXE_CreateSequenceDictionary"),
+        args: &["O={}/none/o.txt", "R={}/ref.fasta"],
+        exit: 1,
+        said: NO_DIRECTORY,
+    },
+    // PositionBasedDownsampleSamTest.TestInvalidTwice: PositionBasedDownsampleSam.java:311, which
+    // logs the refusal before it throws it.
+    Case {
+        tool: env!("CARGO_BIN_EXE_PositionBasedDownsampleSam"),
+        args: &["I={}/downsampled.sam", "O={}/o.bam", "F=0.5"],
+        exit: 1,
+        said: "\tPositionBasedDownsampleSam\tFound previous Program Record that indicates that \
+               this file has been downsampled already with this program. Operation not supported! \
+               Previous PG: SAMProgramRecord{PN=PositionBasedDownsampleSam, CL=x y}\n",
     },
     // A tool that reads its input whole asserts it too.
     Case {
@@ -270,6 +306,13 @@ fn write_inputs(dir: &Path) {
             "m5.sam",
             "@HD\tVN:1.6\tSO:queryname\n@SQ\tSN:chr1\tLN:4\tM5:dummy!\n\
              r\t0\tchr1\t1\t60\t4M\t*\t0\t0\tACGT\tIIII\n"
+                .to_string(),
+        ),
+        (
+            "downsampled.sam",
+            "@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:chr1\tLN:4\tM5:0123\n@RG\tID:0\tSM:s\n\
+             @PG\tID:1\tPN:PositionBasedDownsampleSam\tCL:x y\n\
+             r\t0\tchr1\t1\t60\t4M\t*\t0\t0\tACGT\tIIII\tRG:Z:0\n"
                 .to_string(),
         ),
         ("ref.fasta", ">chr1\nACGT\n".to_string()),
