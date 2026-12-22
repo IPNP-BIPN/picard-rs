@@ -189,6 +189,52 @@ const CASES: &[Case] = &[
         exit: 1,
         said: NO_FILE,
     },
+    // SplitSamByLibraryTest.testNoLibrarySpecified: SplitSamByLibrary.java:143.
+    Case {
+        tool: env!("CARGO_BIN_EXE_SplitSamByLibrary"),
+        args: &["I={}/in.sam", "O={}"],
+        exit: 2,
+        said: "\tSplitSamByLibrary\tNo individual libraries are specified in the header of \
+               {}/in.sam\n",
+    },
+    // SplitSamByNumberOfReadsTest.testStreamWithoutTotalReads: SplitSamByNumberOfReads.java:114.
+    Case {
+        tool: env!("CARGO_BIN_EXE_SplitSamByNumberOfReads"),
+        args: &["I=/dev/stdin", "O={}", "SPLIT_TO_N_READS=5"],
+        exit: 1,
+        said: "\tSplitSamByNumberOfReads\tINPUT is not a regular file: /dev/stdin. If \
+               TOTAL_READS_IN_INPUT is not supplied, INPUT cannot be a stream.\n",
+    },
+    // SplitSamByNumberOfReadsTest.testNegativeTotalReads: SplitSamByNumberOfReads.java:190.
+    Case {
+        tool: env!("CARGO_BIN_EXE_SplitSamByNumberOfReads"),
+        args: &["I={}/in.sam", "O={}", "SPLIT_TO_N_READS=5", "TOTAL_READS_IN_INPUT=-1"],
+        exit: 1,
+        said: "Cannot set TOTAL_READS_IN_INPUT to a number less than 1, found -1.\n",
+    },
+    // MergeBamAlignmentTest.testHeaderFromMappedBreaks: SAMSequenceDictionary.java:374.
+    Case {
+        tool: env!("CARGO_BIN_EXE_MergeBamAlignment"),
+        args: &["UNMAPPED={}/unmapped.sam", "ALIGNED={}/m5.sam", "O={}/o.sam", "R={}/ref.fasta"],
+        exit: 1,
+        said: "\tSAMSequenceDictionary\tCannot merge dictionaries. Found sequence entry for which \
+               tags differ: chr1 and tag M5 has the two values: dummy! and 0123.\n",
+    },
+    // CollectSamErrorMetricsTest.testTooManyDirectives: CollectSamErrorMetrics.java:794.
+    Case {
+        tool: env!("CARGO_BIN_EXE_CollectSamErrorMetrics"),
+        args: &[
+            "I={}/in.sam",
+            "O={}/o",
+            "R={}/ref.fasta",
+            "ERROR_METRICS=ERROR:ALL:ALL:ALL:ALL:ALL:ALL:ALL:ALL:ALL:ALL:ALL:ALL:ALL:ALL:ALL:ALL:\
+             ALL:ALL:ALL:ALL:ALL:ALL:ALL:ALL:ALL:ALL:ALL:ALL:ALL:ALL:ALL:ALL:ALL",
+        ],
+        exit: 1,
+        said: "java.lang.IllegalArgumentException: Cannot parse more than the number of different \
+               stratifiers plus one (33) terms in a single directive. (What are you trying to \
+               do?)\n",
+    },
     // CrosscheckFingerprintsTest.testCramsWithNoReference: CrosscheckFingerprints.java:443.
     Case {
         tool: env!("CARGO_BIN_EXE_CrosscheckFingerprints"),
@@ -214,6 +260,23 @@ fn write_inputs(dir: &Path) {
         ("text.sam", "not valid sam input".to_string()),
         ("shorter.dict", dictionary("chr1", 900)),
         ("other.dict", dictionary("chr2", 1000)),
+        (
+            "unmapped.sam",
+            "@HD\tVN:1.6\tSO:queryname\n@RG\tID:0\tSM:s\n\
+             r\t4\t*\t0\t0\t*\t*\t0\t0\tACGT\tIIII\tRG:Z:0\n"
+                .to_string(),
+        ),
+        (
+            "m5.sam",
+            "@HD\tVN:1.6\tSO:queryname\n@SQ\tSN:chr1\tLN:4\tM5:dummy!\n\
+             r\t0\tchr1\t1\t60\t4M\t*\t0\t0\tACGT\tIIII\n"
+                .to_string(),
+        ),
+        ("ref.fasta", ">chr1\nACGT\n".to_string()),
+        (
+            "ref.dict",
+            "@HD\tVN:1.6\n@SQ\tSN:chr1\tLN:4\tM5:0123\n".to_string(),
+        ),
         (
             "map.txt",
             "READ_GROUP_ID\tOUTPUT\n0\t/none/0.sam\n".to_string(),

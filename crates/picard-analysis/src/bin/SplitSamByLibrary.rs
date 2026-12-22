@@ -9,15 +9,21 @@ use std::io::Read;
 use htsjdk_bam::record::BamRecord;
 use htsjdk_bam::sam_file::write_sam;
 use picard_analysis::args::arg;
-use picard_analysis::split_sam_by_library::{libraries, split_sam_by_library};
+use picard_analysis::fingerprint::reference_path;
+use picard_analysis::split_sam_by_library::{libraries, split_sam_by_library, SplitLibError};
 use picard_analysis::stream_output::{Output, OutputDir};
+use picard_analysis::vcf_io::log_error;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     picard_analysis::argument_check::check("SplitSamByLibrary");
     picard_analysis::output::install();
     let args: Vec<String> = picard_analysis::args::process().into_iter().collect();
     let input = arg(&args, "INPUT=").ok_or("INPUT= is required")?;
-    let output = arg(&args, "OUTPUT=").ok_or("OUTPUT= is required")?;
+    // The default is `new File(".").getAbsoluteFile()`, which keeps the dot.
+    let output = match arg(&args, "OUTPUT=") {
+        Some(output) => output,
+        None => std::env::current_dir()?.join(".").display().to_string(),
+    };
 
     if let Some(stringency) = arg(&args, "VALIDATION_STRINGENCY=") {
         if !matches!(stringency.as_str(), "STRICT" | "LENIENT" | "SILENT") {
@@ -35,6 +41,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // The outputs take the INPUT's format, as `reader.type().fileExtension()` gives it.
     let bam_input = cram_input || magic.starts_with(&[0x1f, 0x8b]);
     let (header, records) = picard_analysis::bam_stream::Input::open(&input)?.into_parts();
+    if matches!(libraries(&header), Err(SplitLibError::NoLibrariesInHeader)) {
+        log_error(
+            "SplitSamByLibrary",
+            &format!(
+                "No individual libraries are specified in the header of {}",
+                reference_path(&input)
+            ),
+        );
+        std::process::exit(2);
+    }
     let extension = if bam_input { "bam" } else { "sam" };
     let path_of = |name: &str| -> String {
         let path = std::path::Path::new(&output).join(format!("{name}.{extension}"));
