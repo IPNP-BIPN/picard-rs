@@ -473,9 +473,9 @@ impl Output {
                     std::fs::write(index_path(&self.path), index)?;
                 }
             }
-            Sink::Cram(writer) => writer.finish(create_index)?,
+            Sink::Cram(writer) => return Ok(writer.finish(create_index)?),
         }
-        Ok(())
+        Ok(crate::cram_output::write_digest(&self.path)?)
     }
 }
 

@@ -26,6 +26,8 @@ use picard_analysis::stream_output::Output;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     picard_analysis::argument_check::check("RevertOriginalBaseQualitiesAndAddMateCigar");
+    // Its constructor sets both (RevertOriginalBaseQualitiesAndAddMateCigar.java:64).
+    picard_analysis::cram_output::side_files_by_default();
     picard_analysis::output::install();
     let args: Vec<String> = picard_analysis::args::process().into_iter().collect();
     let input = arg(&args, "INPUT=").ok_or("INPUT= is required")?;
