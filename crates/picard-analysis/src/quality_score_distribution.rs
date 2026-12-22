@@ -28,8 +28,8 @@
 //! And the no-call rule is on the **base**, not the quality: `INCLUDE_NO_CALLS` defaults to
 //! false, so the quality at an `N` position is discarded however good it is.
 
+use crate::base_class::{is_no_call, ByteCounts};
 use htsjdk_bam::record::BamRecord;
-use htsjdk_bam::sequence::is_no_call;
 use htsjdk_bam::tag::{Tag, TagValue};
 use htsjdk_metrics::file::Histogram as OutHistogram;
 
@@ -54,9 +54,7 @@ pub struct Options {
 /// htsjdk's and is kept.
 pub struct QualityScoreDistribution {
     options: Options,
-    /// The sum of four tallies: a run of equal qualities, which is what reads are made of, has each
-    /// count wait for the one before it when they go to the same place.
-    q_counts: [[i64; 128]; 4],
+    q_counts: ByteCounts<128>,
     oq_counts: [i64; 128],
 }
 
@@ -64,7 +62,7 @@ impl QualityScoreDistribution {
     pub fn new(options: Options) -> Self {
         QualityScoreDistribution {
             options,
-            q_counts: [[0; 128]; 4],
+            q_counts: ByteCounts::default(),
             oq_counts: [0; 128],
         }
     }
@@ -89,11 +87,11 @@ impl QualityScoreDistribution {
             // where the bases do, as its `break` does.
             let length = quals.len().min(bases.len());
             let (quals, bases) = (&quals[..length], &bases[..length]);
-            crate::base_class::count_each(&mut self.q_counts, quals);
+            self.q_counts.add(quals);
             // Few reads have a no-call, and to look for one is a fraction of counting around it.
             if !self.options.include_no_calls && crate::base_class::any(bases, is_no_call) {
                 for (&qual, &base) in quals.iter().zip(bases) {
-                    self.q_counts[0][qual as usize] -= i64::from(is_no_call(base));
+                    self.q_counts.add_to(qual, -i64::from(is_no_call(base)));
                 }
             }
             return;
@@ -108,7 +106,7 @@ impl QualityScoreDistribution {
                 None => break,
             };
             if self.options.include_no_calls || is_call {
-                self.q_counts[0][qual as usize] += 1;
+                self.q_counts.add_to(qual, 1);
                 if let Some(oq) = &oq {
                     if let Some(&v) = oq.get(i) {
                         self.oq_counts[v as usize] += 1;
@@ -133,7 +131,7 @@ impl QualityScoreDistribution {
                 .map(|(i, &c)| (i as u8, c as f64))
                 .collect()
         };
-        let q_counts = std::array::from_fn(|q| self.q_counts.iter().map(|counts| counts[q]).sum());
+        let q_counts = std::array::from_fn(|q| self.q_counts.of(q));
         (collect(&q_counts), collect(&self.oq_counts))
     }
 

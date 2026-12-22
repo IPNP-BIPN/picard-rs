@@ -38,6 +38,7 @@ use htsjdk_bam::alignment_block::alignment_blocks;
 use htsjdk_bam::record::BamRecord;
 
 use crate::adapter::AdapterUtility;
+use crate::base_class::is_no_call;
 
 const PAIRED: u16 = 0x1;
 const UNMAPPED: u16 = 0x4;
@@ -104,11 +105,6 @@ impl WalkResult {
         self.high_quality_depth[high_quality as usize] += 1;
         self.unfiltered_depth[unfiltered as usize] += 1;
     }
-}
-
-/// `SequenceUtil.isNoCall`.
-pub fn is_no_call(base: u8) -> bool {
-    base == b'N' || base == b'n' || base == b'.'
 }
 
 fn aligned_bases(record: &BamRecord) -> i64 {
@@ -607,9 +603,8 @@ impl Depths {
 /// What the slow collector counts of each base, whatever its locus.
 struct BaseCounts {
     unfiltered_baseq: Vec<i64>,
-    /// The bases counted many at a time by their quality, those not over 2 too: in four lists, as
-    /// bases that follow one another mostly share theirs.
-    qualities: Box<[[i64; 256]; 4]>,
+    /// The bases counted many at a time by their quality, those not over 2 too.
+    qualities: crate::base_class::ByteCounts<256>,
     excluded_by_baseq: i64,
     excluded_by_overlap: i64,
 }
@@ -618,7 +613,7 @@ impl BaseCounts {
     fn sized() -> BaseCounts {
         BaseCounts {
             unfiltered_baseq: vec![0; 127],
-            qualities: Box::new([[0; 256]; 4]),
+            qualities: Default::default(),
             excluded_by_baseq: 0,
             excluded_by_overlap: 0,
         }
@@ -627,11 +622,11 @@ impl BaseCounts {
     /// `unfilteredBaseQHistogramArray`'s count of a quality.
     fn of_quality(&self, quality: usize) -> i64 {
         let many = if quality > 2 {
-            &self.qualities[..]
+            self.qualities.of(quality)
         } else {
-            &[]
+            0
         };
-        self.unfiltered_baseq[quality] + many.iter().map(|counts| counts[quality]).sum::<i64>()
+        self.unfiltered_baseq[quality] + many
     }
 }
 
@@ -778,7 +773,7 @@ impl Run<'_> {
             }
             counts.excluded_by_baseq += length as i64 - i64::from(passed);
             counts.excluded_by_overlap += i64::from(overlapping);
-            crate::base_class::count_each(&mut counts.qualities, qualities);
+            counts.qualities.add(qualities);
             return;
         }
         for i in 0..length {
@@ -1480,7 +1475,7 @@ impl<'a> Collector<'a> {
                 }
             }
         } else {
-            no_calls = bases.iter().filter(|&&base| is_no_call(base)).count();
+            no_calls = crate::base_class::count(bases, is_no_call) as usize;
             let depth_0 = (length - no_calls) as i64;
             self.result.high_quality_depth[0] += depth_0;
             self.result.unfiltered_depth[0] += depth_0;

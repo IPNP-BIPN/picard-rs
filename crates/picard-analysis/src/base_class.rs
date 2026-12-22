@@ -105,6 +105,11 @@ pub fn any(bytes: &[u8], wanted: impl Fn(u8) -> bool) -> bool {
     bytes.iter().fold(0, |any, &b| any | u8::from(wanted(b))) != 0
 }
 
+/// `SequenceUtil.isNoCall`, without a branch: the compiler makes no vectors of the one with.
+pub fn is_no_call(base: u8) -> bool {
+    (base | 0x20 == b'n') | (base == b'.')
+}
+
 /// `SAMUtils.fastqToPhred`, as [`htsjdk_bam::fastq::fastq_to_phred`], many characters at a time.
 pub fn fastq_to_phred(text: &str) -> Vec<u8> {
     if any(text.as_bytes(), |byte| byte.wrapping_sub(33) > 126 - 33) {
@@ -114,21 +119,64 @@ pub fn fastq_to_phred(text: &str) -> Vec<u8> {
     text.bytes().map(|byte| byte.wrapping_sub(33)).collect()
 }
 
-/// Counts each byte, in any of four lists: a byte is mostly the one beside it, as qualities are,
-/// and a count waits for the one before it in the same place.
-pub fn count_each<const N: usize>(counts: &mut [[i64; N]; 4], bytes: &[u8]) {
-    let (eights, rest) = bytes.as_chunks::<8>();
-    for eight in eights {
-        if u64::from_le_bytes(*eight) == u64::from_le_bytes([eight[0]; 8]) {
-            counts[0][usize::from(eight[0])] += 8;
-        } else {
-            for (at, &byte) in eight.iter().enumerate() {
-                counts[at % 4][usize::from(byte)] += 1;
-            }
+/// Counts of each byte value below `N`, which the qualities of many reads are added to.
+pub struct ByteCounts<const N: usize> {
+    /// In any of four lists: a byte is often the one beside it, and a count waits for the one before
+    /// it in the same place.
+    counts: [[i64; N]; 4],
+    /// A value many of the last bytes had.
+    common: u8,
+}
+
+impl<const N: usize> Default for ByteCounts<N> {
+    fn default() -> Self {
+        ByteCounts {
+            counts: [[0; N]; 4],
+            common: 0,
         }
     }
-    for &byte in rest {
-        counts[0][usize::from(byte)] += 1;
+}
+
+impl<const N: usize> ByteCounts<N> {
+    pub fn add(&mut self, bytes: &[u8]) {
+        let common = self.common;
+        let same = count(bytes, |byte| byte == common);
+        let (eights, rest) = bytes.as_chunks::<8>();
+        if same * 4 >= bytes.len() as i64 * 3 {
+            // As most qualities are one value where the sequencer bins them: the others are looked
+            // for, eight bytes at a time.
+            self.counts[0][usize::from(common)] += same;
+            for eight in eights {
+                let mut others = u64::from_le_bytes(*eight) ^ u64::from_ne_bytes([common; 8]);
+                while others != 0 {
+                    let at = others.trailing_zeros() / 8;
+                    self.counts[1][usize::from(eight[at as usize])] += 1;
+                    others &= !(0xff << (8 * at));
+                }
+            }
+            for &byte in rest.iter().filter(|&&byte| byte != common) {
+                self.counts[1][usize::from(byte)] += 1;
+            }
+            return;
+        }
+        for four in eights.as_flattened().as_chunks::<4>().0 {
+            for (counts, &byte) in self.counts.iter_mut().zip(four) {
+                counts[usize::from(byte)] += 1;
+            }
+        }
+        for &byte in rest {
+            self.counts[0][usize::from(byte)] += 1;
+        }
+        self.common = bytes.get(bytes.len() / 2).copied().unwrap_or(common);
+    }
+
+    /// Adds to the count of one value.
+    pub fn add_to(&mut self, value: u8, count: i64) {
+        self.counts[0][usize::from(value)] += count;
+    }
+
+    pub fn of(&self, value: usize) -> i64 {
+        self.counts.iter().map(|counts| counts[value]).sum()
     }
 }
 
@@ -142,17 +190,30 @@ pub fn count(bytes: &[u8], wanted: impl Fn(u8) -> bool) -> i64 {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn a_no_call_is_the_one_of_htsjdk() {
+        for base in 0..=255 {
+            let theirs = htsjdk_bam::sequence::is_no_call(base);
+            assert_eq!(super::is_no_call(base), theirs);
+        }
+    }
+
+    #[test]
     fn every_byte_is_counted_once() {
-        for length in 0..40 {
-            let bytes: Vec<u8> = (0..length)
-                .map(|i| if i < 17 { 37 } else { i * 7 })
-                .collect();
-            let mut counts = [[0; 256]; 4];
-            super::count_each(&mut counts, &bytes);
+        // Runs of one value and none, so that both ways count.
+        for few in [1, 3, 40] {
+            let (mut counts, mut all) = (super::ByteCounts::<256>::default(), Vec::new());
+            for read in 0..400u32 {
+                let value = |i: u32| (7 * (i / 40 * i + read) % few) as u8;
+                let bytes: Vec<u8> = (0..read).map(value).collect();
+                counts.add(&bytes);
+                all.extend(bytes);
+            }
+            counts.add_to(5, 2);
+            counts.add_to(5, -2);
             for byte in 0..=255 {
-                let counted: i64 = counts.iter().map(|list| list[usize::from(byte)]).sum();
-                assert_eq!(counted, bytes.iter().filter(|&&b| b == byte).count() as i64);
-                assert_eq!(super::any(&bytes, |b| b == byte), bytes.contains(&byte));
+                let counted = all.iter().filter(|&&b| b == byte).count() as i64;
+                assert_eq!(counts.of(usize::from(byte)), counted);
+                assert_eq!(super::any(&all, |b| b == byte), all.contains(&byte));
             }
         }
     }

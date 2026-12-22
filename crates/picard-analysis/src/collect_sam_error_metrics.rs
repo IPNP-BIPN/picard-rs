@@ -20,6 +20,7 @@
 
 use std::collections::BTreeMap;
 
+use crate::base_class::is_no_call;
 use crate::theoretical_sensitivity::JavaRandom;
 
 /// The error probability a phred-scaled prior stands for: `PRIOR_Q` of 30 is one error in a
@@ -176,11 +177,6 @@ fn mates(reads: &[Read]) -> Vec<Vec<u32>> {
             _ => Vec::new(),
         })
         .collect()
-}
-
-/// `SequenceUtil.isNoCall`.
-pub fn is_no_call(base: u8) -> bool {
-    matches!(base, b'N' | b'n' | b'.')
 }
 
 /// `SequenceUtil.basesEqual`, which is case-insensitive.
@@ -1197,9 +1193,10 @@ pub fn stratify(
                 ordinal(4, "UNKNOWN")
             })
         }
-        Stratifier::NsInRead => one!(Part::number(
-            read.bases.iter().filter(|&&base| is_no_call(base)).count() as i64,
-        )),
+        Stratifier::NsInRead => one!(Part::number(crate::base_class::count(
+            &read.bases,
+            is_no_call
+        ),)),
         Stratifier::InsertionsInRead => one!(Part::number(cigar_bases('I'))),
         Stratifier::DeletionsInRead => one!(Part::number(cigar_bases('D'))),
         Stratifier::IndelsInRead => one!(Part::number(cigar_bases('I') + cigar_bases('D'))),
