@@ -54,6 +54,7 @@
 use crate::set_nm_md_and_uq_tags::md_and_nm;
 use std::collections::{BTreeMap, HashMap};
 
+use htsjdk_bam::cigar::Cigar;
 use htsjdk_bam::fasta::{read_fasta, FastaError};
 use htsjdk_bam::header::SamHeader;
 use htsjdk_bam::record::BamRecord;
@@ -61,6 +62,7 @@ use htsjdk_bam::sam_file::read_sam_with;
 use htsjdk_bam::tag::Tag;
 use htsjdk_bam::text_parse::{ParseError, ValidationStringency};
 
+use crate::bam_stream::Records;
 use crate::java_hash_map::JavaHashMap;
 
 /// Why `ValidateSamFile` could not run: the input failed to parse, or the reference FASTA did.
@@ -302,55 +304,71 @@ fn validate_header(header: &SamHeader, rep: &mut Report) {
     }
 }
 
-/// `SamFileValidator.validateReadGroup`: the record's read group is unknown if it has no `RG` tag or
-/// the tag's id is not in the header.
-fn read_group_present(header: &SamHeader, rec: &BamRecord) -> bool {
-    match rec.tags.find(Tag::new(b"RG")).as_deref() {
-        Some(htsjdk_bam::tag::TagValue::Str(id)) => {
-            header.read_groups.iter().any(|rg| rg.id == *id)
-        }
-        _ => false,
-    }
-}
-
 /// `SamFileValidator.PairEndInfo`: the per-read view kept while waiting to meet a read's mate,
 /// carrying both the read's own fields and what the read asserts about its mate.
+#[derive(Default)]
 struct PairEndInfo {
     read_alignment_start: i32,
     read_reference_index: i32,
     read_neg_strand: bool,
     read_unmapped: bool,
-    read_cigar: String,
+    read_cigar: Cigar,
     mate_alignment_start: i32,
     mate_reference_index: i32,
     mate_neg_strand: bool,
     mate_unmapped: bool,
-    mate_cigar: Option<String>,
+    mate_cigar: String,
+    has_mate_cigar: bool,
     first_of_pair: bool,
     record_number: i64,
 }
 
 impl PairEndInfo {
-    fn new(rec: &BamRecord, record_number: i64) -> Self {
-        let mate_cigar = match rec.tags.find(Tag::new(b"MC")).as_deref() {
-            Some(htsjdk_bam::tag::TagValue::Str(s)) => Some(s.clone()),
-            _ => None,
-        };
-        PairEndInfo {
-            read_alignment_start: rec.alignment_start,
-            read_reference_index: rec.reference_index,
-            read_neg_strand: rec.flags & READ_REVERSE != 0,
-            read_unmapped: rec.flags & READ_UNMAPPED != 0,
-            read_cigar: rec.cigar.to_text(),
-            mate_alignment_start: rec.mate_alignment_start,
-            mate_reference_index: rec.mate_reference_index,
-            mate_neg_strand: rec.flags & MATE_REVERSE != 0,
-            mate_unmapped: rec.flags & MATE_UNMAPPED != 0,
-            mate_cigar,
-            first_of_pair: rec.flags & FIRST_OF_PAIR != 0,
-            record_number,
-        }
+    /// Makes this the view of `rec`, in the space the last one took.
+    fn set(&mut self, rec: &BamRecord, record_number: i64) {
+        self.read_alignment_start = rec.alignment_start;
+        self.read_reference_index = rec.reference_index;
+        self.read_neg_strand = rec.flags & READ_REVERSE != 0;
+        self.read_unmapped = rec.flags & READ_UNMAPPED != 0;
+        self.read_cigar.clone_from(&rec.cigar);
+        self.mate_alignment_start = rec.mate_alignment_start;
+        self.mate_reference_index = rec.mate_reference_index;
+        self.mate_neg_strand = rec.flags & MATE_REVERSE != 0;
+        self.mate_unmapped = rec.flags & MATE_UNMAPPED != 0;
+        self.mate_cigar.clear();
+        self.has_mate_cigar = rec.tags.with_str(Tag::new(b"MC"), |cigar| {
+            cigar.map(|cigar| self.mate_cigar.push_str(cigar)).is_some()
+        });
+        self.first_of_pair = rec.flags & FIRST_OF_PAIR != 0;
+        self.record_number = record_number;
     }
+}
+
+/// Whether `text` is what [`Cigar::to_text`] writes for `cigar`, read from its end.
+fn is_text_of(text: &str, cigar: &Cigar) -> bool {
+    if cigar.is_empty() {
+        return text == cigar.to_text();
+    }
+    let mut rest = text.as_bytes();
+    let mut ends_with = |byte: u8| match rest.split_last() {
+        Some((&last, before)) => {
+            rest = before;
+            last == byte
+        }
+        None => false,
+    };
+    let all = cigar.elements.iter().rev().all(|element| {
+        let mut length = element.length;
+        let mut same = ends_with(element.op.to_char());
+        loop {
+            same = same && ends_with(b'0' + (length % 10) as u8);
+            length /= 10;
+            if length == 0 || !same {
+                return same;
+            }
+        }
+    });
+    all && rest.is_empty()
 }
 
 /// `PairEndInfo.validateMateFields(end1, end2)`: the mate fields `end1` asserts must agree with
@@ -393,16 +411,14 @@ fn validate_mate_fields(end1: &PairEndInfo, end2: &PairEndInfo, read_name: &str,
             "Mate unmapped flag does not match read unmapped flag of mate",
         );
     }
-    if let Some(mc) = &end1.mate_cigar {
-        if mc != &end2.read_cigar {
-            rep.add(
-                ERROR,
-                "MISMATCH_MATE_CIGAR_STRING",
-                rn,
-                Some(read_name),
-                "Mate CIGAR string does not match CIGAR string of mate",
-            );
-        }
+    if end1.has_mate_cigar && !is_text_of(&end1.mate_cigar, &end2.read_cigar) {
+        rep.add(
+            ERROR,
+            "MISMATCH_MATE_CIGAR_STRING",
+            rn,
+            Some(read_name),
+            "Mate CIGAR string does not match CIGAR string of mate",
+        );
     }
 }
 
@@ -433,7 +449,13 @@ fn validate_mates(first: &PairEndInfo, second: &PairEndInfo, read_name: &str, re
 /// reads, the paired branch's reference/position checks, `INVALID_INSERT_SIZE`, the mapped read's
 /// empty-dictionary / missing-reference-name checks, and `isValidReferenceIndexAndPosition` are
 /// deferred (each needs the mate reference, the insert-size bound, or the sequence dictionary).
-fn is_valid_record(header: &SamHeader, rec: &BamRecord, record_number: i64, rep: &mut Report) {
+/// Answers whether the record names a read group of the header.
+fn is_valid_record(
+    header: &SamHeader,
+    rec: &BamRecord,
+    record_number: i64,
+    rep: &mut Report,
+) -> bool {
     let rn = Some(record_number);
     let name = Some(rec.read_name.as_str());
     let paired = rec.flags & READ_PAIRED != 0;
@@ -527,8 +549,12 @@ fn is_valid_record(header: &SamHeader, rec: &BamRecord, record_number: i64, rep:
     }
 
     // The RG ID, when present, must resolve in the header.
-    if let Some(htsjdk_bam::tag::TagValue::Str(id)) = rec.tags.find(Tag::new(b"RG")).as_deref() {
-        if !header.read_groups.iter().any(|rg| rg.id == *id) {
+    rec.tags.with_str(Tag::new(b"RG"), |id| {
+        let Some(id) = id else {
+            return false;
+        };
+        let known = header.read_groups.iter().any(|rg| rg.id == id);
+        if !known {
             rep.add(
                 ERROR,
                 "READ_GROUP_NOT_FOUND",
@@ -537,7 +563,16 @@ fn is_valid_record(header: &SamHeader, rec: &BamRecord, record_number: i64, rep:
                 &format!("RG ID on SAMRecord not found in header: {id}"),
             );
         }
-    }
+        known
+    })
+}
+
+/// What the sort-order check keeps of a record for the next.
+#[derive(Default)]
+struct Place {
+    read_name: String,
+    reference_index: i32,
+    alignment_start: i32,
 }
 
 /// The header sort orders that carry a comparator (`SortOrder.getComparatorInstance`). `unsorted`,
@@ -567,7 +602,7 @@ impl SortOrder {
 
     /// `SAMRecordCoordinateComparator` / `SAMRecordQueryNameComparator` `fileOrderCompare`. `prev` is
     /// in order iff this is `<= 0`.
-    fn file_order_compare(&self, prev: &BamRecord, rec: &BamRecord) -> i32 {
+    fn file_order_compare(&self, prev: &Place, rec: &BamRecord) -> i32 {
         match self {
             SortOrder::Coordinate => {
                 let (r1, r2) = (prev.reference_index, rec.reference_index);
@@ -648,74 +683,10 @@ pub type NmOf<'a> = dyn FnMut(&BamRecord) -> Option<i32> + 'a;
 /// a reference to count by.
 pub fn validate_records(
     header: &SamHeader,
-    records: impl IntoIterator<Item = impl std::borrow::Borrow<BamRecord>>,
-    nm_of: Option<&mut NmOf>,
-    options: &Options,
-) -> Result<Validation, ValidateError> {
-    validate_inner(header, records, nm_of, options)
-}
-
-/// `ValidateSamFile MODE=VERBOSE`, SAM text input, no reference: the raw verbose report.
-pub fn validate_sam_file_verbose(input_sam: &str) -> Result<String, ValidateError> {
-    validate(input_sam, None, true)
-}
-
-/// `ValidateSamFile MODE=VERBOSE REFERENCE_SEQUENCE=<fasta>`: as above, plus the reference-based
-/// `NM` value check (`INVALID_TAG_NM`). `fasta` is the `REFERENCE_SEQUENCE` bytes.
-pub fn validate_sam_file_verbose_with_reference(
-    input_sam: &str,
-    fasta: &[u8],
-) -> Result<String, ValidateError> {
-    validate(input_sam, Some(fasta), true)
-}
-
-/// `ValidateSamFile MODE=SUMMARY`, SAM text input, no reference: the summary histogram (or
-/// `No errors found`).
-pub fn validate_sam_file_summary(input_sam: &str) -> Result<String, ValidateError> {
-    validate(input_sam, None, false)
-}
-
-/// `ValidateSamFile MODE=SUMMARY REFERENCE_SEQUENCE=<fasta>`: the summary histogram, with the
-/// reference-based `NM` value check included in the counts.
-pub fn validate_sam_file_summary_with_reference(
-    input_sam: &str,
-    fasta: &[u8],
-) -> Result<String, ValidateError> {
-    validate(input_sam, Some(fasta), false)
-}
-
-/// `SamFileValidator.validateSamFileVerbose` / `validateSamFileSummary`. When `fasta` is present,
-/// each mapped read's `NM` tag is checked against the value recomputed from the reference
-/// (`INVALID_TAG_NM`); otherwise only its presence is checked (`MISSING_TAG_NM`), exactly as htsjdk
-/// skips the value check without a reference. `verbose` selects the per-error report vs the summary
-/// histogram.
-fn validate(input_sam: &str, fasta: Option<&[u8]>, verbose: bool) -> Result<String, ValidateError> {
-    let (header, records) = read_sam_with(input_sam, ValidationStringency::Silent)?;
-    let options = Options {
-        verbose,
-        ..Options::default()
-    };
-    let contigs = fasta.map(read_fasta).transpose()?.unwrap_or_default();
-    let by_name: HashMap<&str, &[u8]> = contigs
-        .iter()
-        .map(|c| (c.name.as_str(), c.bases.as_slice()))
-        .collect();
-    let mut nm_of = |rec: &BamRecord| {
-        let name = &header.sequences[rec.reference_index as usize].name;
-        let bases = by_name.get(name.as_str())?;
-        Some(md_and_nm(rec, (*bases).into()).1)
-    };
-    let nm_of = fasta.is_some().then_some(&mut nm_of as &mut NmOf);
-    Ok(validate_inner(&header, &records, nm_of, &options)?.report)
-}
-
-/// The validation itself, over parsed records.
-fn validate_inner(
-    header: &SamHeader,
-    records: impl IntoIterator<Item = impl std::borrow::Borrow<BamRecord>>,
+    records: Records,
     mut nm_of: Option<&mut NmOf>,
     options: &Options,
-) -> Result<Validation, ValidateError> {
+) -> Validation {
     let verbose = options.verbose;
 
     let mut rep = Report::new(verbose);
@@ -729,7 +700,7 @@ fn validate_inner(
 
     // Sort-order checking: the comparator from the header's SO, and the previous record seen.
     let sort_order = SortOrder::of(header);
-    let mut prev_record = None;
+    let (mut prev, mut has_prev) = (Place::default(), false);
 
     // Reads awaiting their mate. htsjdk keeps them in an `InMemoryPairEndInfoMap`, which is a
     // `java.util.HashMap<String, PairEndInfo>` keyed on the read name alone -- its `remove` takes a
@@ -738,13 +709,21 @@ fn validate_inner(
     // [`JavaHashMap`] and not a vector: the names are the same either way and the file is not.
     let mut pending: JavaHashMap<PairEndInfo> = JavaHashMap::new();
 
-    for (i, record) in records.into_iter().enumerate() {
-        let rec: &BamRecord = std::borrow::Borrow::borrow(&record);
-        let record_number = (i + 1) as i64;
+    // The view of the record being read, and those of pairs done with, to be written over.
+    let (mut second, mut spare) = (PairEndInfo::default(), Vec::new());
+
+    let mut records = records.keeping_tags(&[b"RG", b"MC", b"NM"]).lend();
+    let mut record_number = 0;
+    // `MaxOutputExceededException` ends the run at the error that reaches the cap.
+    while !rep.exceeded {
+        let Some(rec) = records.next_record() else {
+            break;
+        };
+        record_number += 1;
         let unmapped = rec.flags & READ_UNMAPPED != 0;
 
         // isValid(): the per-record flag / mapping / CIGAR / read-group checks, emitted first.
-        is_valid_record(header, rec, record_number, &mut rep);
+        let read_group_present = is_valid_record(header, rec, record_number, &mut rep);
 
         // validateMateFields: only for paired, primary reads, and only when the caller has not
         // asked for the mate checks to be skipped. (The MC-as-valid-cigar check is deferred; the
@@ -755,20 +734,21 @@ fn validate_inner(
         {
             match pending.remove(&rec.read_name) {
                 Some(first) => {
-                    let second = PairEndInfo::new(rec, record_number);
+                    second.set(rec, record_number);
                     validate_mates(&first, &second, &rec.read_name, &mut rep);
+                    spare.push(first);
                 }
-                None => pending.put(&rec.read_name, PairEndInfo::new(rec, record_number)),
+                None => {
+                    let mut first = spare.pop().unwrap_or_default();
+                    first.set(rec, record_number);
+                    pending.put(&rec.read_name, first);
+                }
             }
         }
 
         // validateSortOrder: compare against the previous record under the header's comparator.
-        if let Some(prev) = prev_record
-            .as_ref()
-            .map(std::borrow::Borrow::<BamRecord>::borrow)
-        {
-            if sort_order.file_order_compare(prev, rec) > 0 {
-                rep.add(
+        if has_prev && sort_order.file_order_compare(&prev, rec) > 0 {
+            rep.add(
                     ERROR,
                     "RECORD_OUT_OF_ORDER",
                     Some(record_number),
@@ -781,11 +761,14 @@ fn validate_inner(
                         prev.alignment_start,
                     ),
                 );
-            }
         }
+        prev.read_name.clone_from(&rec.read_name);
+        prev.reference_index = rec.reference_index;
+        prev.alignment_start = rec.alignment_start;
+        has_prev = true;
 
         // validateReadGroup
-        if !read_group_present(header, rec) {
+        if !read_group_present {
             rep.add(
                 WARNING,
                 "RECORD_MISSING_READ_GROUP",
@@ -848,7 +831,6 @@ fn validate_inner(
                  specification but many tools expect reads to include qualities ",
             );
         }
-        prev_record = Some(record);
     }
 
     // validateUnmatchedPairs: reads marked paired whose mate never arrived. Skipped with the mate
@@ -867,11 +849,11 @@ fn validate_inner(
     // already in `out`; in summary mode the errors, if any, become the histogram.
     let (errors, warnings) = (rep.errors, rep.warnings);
     if rep.count == 0 {
-        return Ok(Validation {
+        return Validation {
             report: "No errors found\n".to_string(),
             errors,
             warnings,
-        });
+        };
     }
     if verbose {
         let mut report = rep.out;
@@ -882,11 +864,11 @@ fn validate_inner(
                 rep.max_output
             ));
         }
-        return Ok(Validation {
+        return Validation {
             report,
             errors,
             warnings,
-        });
+        };
     }
     let mut metrics = htsjdk_metrics::file::MetricsFile::new();
     metrics.histograms.push(htsjdk_metrics::file::Histogram {
@@ -895,16 +877,71 @@ fn validate_inner(
         key_class: "java.lang.String".to_string(),
         bins: rep.counts.into_iter().collect(),
     });
-    Ok(Validation {
+    Validation {
         report: metrics.write(),
         errors,
         warnings,
-    })
+    }
+}
+/// `ValidateSamFile MODE=VERBOSE`, SAM text input, no reference: the raw verbose report.
+pub fn validate_sam_file_verbose(input_sam: &str) -> Result<String, ValidateError> {
+    validate(input_sam, None, true)
+}
+
+/// `ValidateSamFile MODE=VERBOSE REFERENCE_SEQUENCE=<fasta>`: as above, plus the reference-based
+/// `NM` value check (`INVALID_TAG_NM`). `fasta` is the `REFERENCE_SEQUENCE` bytes.
+pub fn validate_sam_file_verbose_with_reference(
+    input_sam: &str,
+    fasta: &[u8],
+) -> Result<String, ValidateError> {
+    validate(input_sam, Some(fasta), true)
+}
+
+/// `ValidateSamFile MODE=SUMMARY`, SAM text input, no reference: the summary histogram (or
+/// `No errors found`).
+pub fn validate_sam_file_summary(input_sam: &str) -> Result<String, ValidateError> {
+    validate(input_sam, None, false)
+}
+
+/// `ValidateSamFile MODE=SUMMARY REFERENCE_SEQUENCE=<fasta>`: the summary histogram, with the
+/// reference-based `NM` value check included in the counts.
+pub fn validate_sam_file_summary_with_reference(
+    input_sam: &str,
+    fasta: &[u8],
+) -> Result<String, ValidateError> {
+    validate(input_sam, Some(fasta), false)
+}
+
+/// `SamFileValidator.validateSamFileVerbose` / `validateSamFileSummary`. When `fasta` is present,
+/// each mapped read's `NM` tag is checked against the value recomputed from the reference
+/// (`INVALID_TAG_NM`); otherwise only its presence is checked (`MISSING_TAG_NM`), exactly as htsjdk
+/// skips the value check without a reference. `verbose` selects the per-error report vs the summary
+/// histogram.
+fn validate(input_sam: &str, fasta: Option<&[u8]>, verbose: bool) -> Result<String, ValidateError> {
+    let (header, records) = read_sam_with(input_sam, ValidationStringency::Silent)?;
+    let options = Options {
+        verbose,
+        ..Options::default()
+    };
+    let contigs = fasta.map(read_fasta).transpose()?.unwrap_or_default();
+    let by_name: HashMap<&str, &[u8]> = contigs
+        .iter()
+        .map(|c| (c.name.as_str(), c.bases.as_slice()))
+        .collect();
+    let mut nm_of = |rec: &BamRecord| {
+        let name = &header.sequences[rec.reference_index as usize].name;
+        let bases = by_name.get(name.as_str())?;
+        Some(md_and_nm(rec, (*bases).into()).1)
+    };
+    let nm_of = fasta.is_some().then_some(&mut nm_of as &mut NmOf);
+    let records = Records::Decoded(records.into_iter(), None);
+    Ok(validate_records(&header, records, nm_of, &options).report)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use htsjdk_bam::cigar::{CigarElement, Op};
 
     #[test]
     fn a_clean_file_reports_no_errors() {
@@ -983,6 +1020,24 @@ mod tests {
         );
         // Without a reference the value check is skipped and the correct-presence read is clean.
         assert_eq!(validate_sam_file_verbose(sam).unwrap(), "No errors found\n");
+    }
+
+    #[test]
+    fn a_cigar_is_known_by_its_text_alone() {
+        let element = |length, op| CigarElement { length, op };
+        let cigars = [
+            vec![],
+            vec![element(4, Op::M)],
+            vec![element(40, Op::M)],
+            vec![element(10, Op::M), element(2, Op::I), element(4, Op::M)],
+        ];
+        for cigar in cigars.map(Cigar::new) {
+            for text in [
+                "*", "4M", "10M2I4M", "04M", "4", "M", "4M ", "", "4S", "40M", "14M",
+            ] {
+                assert_eq!(is_text_of(text, &cigar), text == cigar.to_text(), "{text}");
+            }
+        }
     }
 
     #[test]

@@ -91,8 +91,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some(md_and_nm(record, bases).1)
     };
 
-    let validation = validate_records(&header, records, Some(&mut nm_of), &options)
-        .map_err(|e| format!("{e:?}"))?;
+    let validation = validate_records(&header, records, Some(&mut nm_of), &options);
 
     match &output {
         Some(path) => std::fs::write(path, &validation.report)?,

@@ -57,6 +57,13 @@
 /// ASCII. Also called on its own by `fingerprint.rs` and `crosscheck_run.rs`.
 pub fn string_hash_code(s: &str) -> i32 {
     let mut h: i32 = 0;
+    if s.is_ascii() {
+        // One `char` a byte.
+        for &unit in s.as_bytes() {
+            h = h.wrapping_mul(31).wrapping_add(unit as i32);
+        }
+        return h;
+    }
     for unit in s.encode_utf16() {
         h = h.wrapping_mul(31).wrapping_add(unit as i32);
     }
@@ -71,6 +78,20 @@ fn spread(key: &str) -> u32 {
     h ^ (h >> 16)
 }
 
+/// An entry with its spread hash, which `HashMap.Node` keeps too: a bucket is searched and split by
+/// it, so that a key is read again only where it is most likely the one asked for.
+struct Node<V> {
+    hash: u32,
+    key: String,
+    value: V,
+}
+
+impl<V> Node<V> {
+    fn is(&self, hash: u32, key: &str) -> bool {
+        self.hash == hash && self.key == key
+    }
+}
+
 /// A `java.util.HashMap<String, V>`, kept only for the order it iterates in.
 ///
 /// `table` is Java's bucket array: one `Vec` per bucket, holding that bucket's entries in the order
@@ -78,7 +99,7 @@ fn spread(key: &str) -> u32 {
 /// walk a bucket comparing keys, as Java walks a chain. `size` is Java's `size`, the entry count
 /// the growth threshold is tested against.
 pub struct JavaHashMap<V> {
-    table: Vec<Vec<(String, V)>>,
+    table: Vec<Vec<Node<V>>>,
     size: usize,
 }
 
@@ -105,10 +126,10 @@ impl<V> JavaHashMap<V> {
         self.size == 0
     }
 
-    /// The bucket a key falls in: `(n - 1) & hash`, which for a power-of-two width `n` keeps the
+    /// The bucket a hash falls in: `(n - 1) & hash`, which for a power-of-two width `n` keeps the
     /// hash's low bits. Only called once the table is allocated.
-    fn index(&self, key: &str) -> usize {
-        (self.table.len() as u32 - 1) as usize & spread(key) as usize
+    fn index(&self, hash: u32) -> usize {
+        (self.table.len() as u32 - 1) as usize & hash as usize
     }
 
     /// `HashMap.put`: replace in place when the key is there, else append to the bucket's tail and
@@ -124,15 +145,17 @@ impl<V> JavaHashMap<V> {
         if self.table.is_empty() {
             self.table = (0..16).map(|_| Vec::new()).collect();
         }
-        let index = self.index(key);
+        let hash = spread(key);
+        let index = self.index(hash);
         // `if let Some(slot) = ...` runs the block only when the search found an entry;
-        // `iter_mut` hands out writable references, so `slot.1 = value` (the pair's second
-        // field) replaces the value inside the bucket.
-        if let Some(slot) = self.table[index].iter_mut().find(|(k, _)| k == key) {
-            slot.1 = value;
+        // `iter_mut` hands out writable references, so `slot.value = value` replaces the value
+        // inside the bucket.
+        if let Some(slot) = self.table[index].iter_mut().find(|n| n.is(hash, key)) {
+            slot.value = value;
             return;
         }
-        self.table[index].push((key.to_string(), value));
+        let key = key.to_string();
+        self.table[index].push(Node { hash, key, value });
         self.size += 1;
         if self.size > self.table.len() * 3 / 4 {
             self.resize();
@@ -154,12 +177,14 @@ impl<V> JavaHashMap<V> {
         } else if self.size > self.table.len() * 3 / 4 {
             self.resize();
         }
-        let index = self.index(key);
-        if self.table[index].iter().any(|(k, _)| k == key) {
+        let hash = spread(key);
+        let index = self.index(hash);
+        if self.table[index].iter().any(|n| n.is(hash, key)) {
             return;
         }
+        let key = key.to_string();
         // `insert(0, ..)` puts the entry first and shifts the rest along, keeping their order.
-        self.table[index].insert(0, (key.to_string(), value));
+        self.table[index].insert(0, Node { hash, key, value });
         self.size += 1;
     }
 
@@ -171,16 +196,18 @@ impl<V> JavaHashMap<V> {
         if self.table.is_empty() {
             return None;
         }
-        let index = self.index(key);
+        let hash = spread(key);
+        let index = self.index(hash);
         // `position` is the index of the first matching entry, or `None`; the `?` returns `None`
         // from `remove` when the key is not in its bucket.
-        let position = self.table[index].iter().position(|(k, _)| k == key)?;
+        let position = self.table[index].iter().position(|n| n.is(hash, key))?;
         self.size -= 1;
-        Some(self.table[index].remove(position).1)
+        Some(self.table[index].remove(position).value)
     }
 
     pub fn contains_key(&self, key: &str) -> bool {
-        !self.table.is_empty() && self.table[self.index(key)].iter().any(|(k, _)| k == key)
+        let hash = spread(key);
+        !self.table.is_empty() && self.table[self.index(hash)].iter().any(|n| n.is(hash, key))
     }
 
     /// `resize`: double the table and split each bucket in two, preserving relative order.
@@ -190,16 +217,16 @@ impl<V> JavaHashMap<V> {
     /// Java's split.
     fn resize(&mut self) {
         let old_capacity = self.table.len();
-        let mut grown: Vec<Vec<(String, V)>> = (0..old_capacity * 2).map(|_| Vec::new()).collect();
+        let mut grown: Vec<Vec<Node<V>>> = (0..old_capacity * 2).map(|_| Vec::new()).collect();
         // `std::mem::take` moves the old table out and leaves an empty one in its place, so its
         // entries can be moved into `grown` rather than copied; `into_iter` consumes the buckets
         // and `enumerate` pairs each with its index `j`.
         for (j, bucket) in std::mem::take(&mut self.table).into_iter().enumerate() {
-            for (key, value) in bucket {
+            for node in bucket {
                 // `(e.hash & oldCap) == 0` keeps the entry where it was; otherwise it moves by
                 // exactly the old capacity.
-                let high = spread(&key) as usize & old_capacity != 0;
-                grown[if high { j + old_capacity } else { j }].push((key, value));
+                let high = node.hash as usize & old_capacity != 0;
+                grown[if high { j + old_capacity } else { j }].push(node);
             }
         }
         self.table = grown;
@@ -213,7 +240,7 @@ impl<V> JavaHashMap<V> {
     pub fn iter(&self) -> impl Iterator<Item = (&str, &V)> {
         self.table
             .iter()
-            .flat_map(|bucket| bucket.iter().map(|(k, v)| (k.as_str(), v)))
+            .flat_map(|bucket| bucket.iter().map(|n| (n.key.as_str(), &n.value)))
     }
 }
 
