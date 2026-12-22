@@ -69,17 +69,6 @@ fn tag_string(record: &BamRecord, name: &str) -> Option<String> {
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     picard_analysis::argument_check::check("EstimateLibraryComplexity");
     picard_analysis::output::install();
-    // `READ_NAME_REGEX`, which a name has to match whole for its tile and position to be read.
-    let read_name_regex = picard_analysis::mark_duplicates::ReadNameRegex::from_arg(
-        picard_analysis::args::process()
-            .into_iter()
-            .find_map(|a| a.strip_prefix("READ_NAME_REGEX=").map(str::to_string))
-            .as_deref(),
-    )
-    .unwrap_or_else(|thrown| {
-        eprintln!("Exception in thread \"main\" {thrown}");
-        std::process::exit(1);
-    });
     let args: Vec<String> = picard_analysis::args::process().into_iter().collect();
     let inputs = {
         let mut inputs = every(&args, "INPUT=");
@@ -95,11 +84,34 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .and_then(|value| value.parse().ok())
             .unwrap_or(default)
     };
-    let seed = number("MIN_IDENTICAL_BASES=", DEFAULT_MIN_IDENTICAL_BASES as i64).max(0) as usize;
+    let seed = number("MIN_IDENTICAL_BASES=", DEFAULT_MIN_IDENTICAL_BASES as i64);
+    let max_read_length = number("MAX_READ_LENGTH=", 0);
+    // `customCommandLineValidation`.
+    let mut messages = Vec::new();
+    if 0 < max_read_length && max_read_length < seed {
+        messages.push("MAX_READ_LENGTH must be greater than MIN_IDENTICAL_BASES".to_string());
+    }
+    if seed <= 0 {
+        messages.push("MIN_IDENTICAL_BASES must be greater than 0".to_string());
+    }
+    if !messages.is_empty() {
+        picard_analysis::metrics_cli::refuse_validation("EstimateLibraryComplexity", &messages);
+    }
+    let (seed, max_read_length) = (seed as usize, max_read_length.max(0) as usize);
+    // `READ_NAME_REGEX`, which a name has to match whole for its tile and position to be read.
+    let read_name_regex = picard_analysis::mark_duplicates::ReadNameRegex::from_arg(
+        picard_analysis::args::process()
+            .into_iter()
+            .find_map(|a| a.strip_prefix("READ_NAME_REGEX=").map(str::to_string))
+            .as_deref(),
+    )
+    .unwrap_or_else(|thrown| {
+        eprintln!("Exception in thread \"main\" {thrown}");
+        std::process::exit(1);
+    });
     let min_quality = number("MIN_MEAN_QUALITY=", i64::from(DEFAULT_MIN_MEAN_QUALITY)) as i32;
     let min_group_count = number("MIN_GROUP_COUNT=", DEFAULT_MIN_GROUP_COUNT);
     let max_group_ratio = number("MAX_GROUP_RATIO=", DEFAULT_MAX_GROUP_RATIO);
-    let max_read_length = number("MAX_READ_LENGTH=", 0).max(0) as usize;
     let optical_distance = number(
         "OPTICAL_DUPLICATE_PIXEL_DISTANCE=",
         i64::from(DEFAULT_OPTICAL_DUPLICATE_DISTANCE),

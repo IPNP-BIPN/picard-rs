@@ -390,11 +390,18 @@ pub fn parse_input_file(
     messages: &mut Vec<String>,
 ) -> Vec<(String, Metric)> {
     // `IOUtil.openFileForReading`, before any check that the file can be read.
-    let text = std::fs::read_to_string(path).unwrap_or_else(|_| {
+    let text = std::fs::read(path).unwrap_or_else(|error| {
+        let cause = match error.kind() {
+            std::io::ErrorKind::NotFound => {
+                format!("\nCaused by: java.nio.file.NoSuchFileException: {path}")
+            }
+            _ => String::new(),
+        };
         thrown(&format!(
-            "htsjdk.samtools.SAMException: Error opening file: {path}"
+            "htsjdk.samtools.SAMException: Error opening file: {path}{cause}"
         ))
     });
+    let text = String::from_utf8_lossy(&text);
     let mut lines = text.lines();
     let header: Vec<String> = lines
         .next()

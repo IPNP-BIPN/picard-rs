@@ -37,15 +37,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let index_stringency =
         arg(&args, "INDEX_VALIDATION_STRINGENCY=").unwrap_or_else(|| "EXHAUSTIVE".to_string());
 
-    // `customCommandLineValidation`, printed by Barclay after the usage block.
+    // `customCommandLineValidation`.
     if (!validate_index && index_stringency != "NONE")
         || (validate_index && index_stringency == "NONE")
     {
-        eprintln!(
+        let message = format!(
             "VALIDATE_INDEX and INDEX_VALIDATION_STRINGENCY must be consistent: VALIDATE_INDEX is \
              {validate_index} and INDEX_VALIDATION_STRINGENCY is {index_stringency}"
         );
-        std::process::exit(1);
+        picard_analysis::metrics_cli::refuse_validation("ValidateSamFile", &[message]);
     }
 
     let mode = arg(&args, "MODE=").unwrap_or_else(|| "VERBOSE".to_string());

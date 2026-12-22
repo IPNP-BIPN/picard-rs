@@ -14,7 +14,7 @@ use std::io::Read;
 use htsjdk_bam::record::BamRecord;
 use htsjdk_bam::sam_file::write_sam;
 use picard_analysis::args::arg;
-use picard_analysis::metrics_cli::thrown;
+use picard_analysis::metrics_cli::{refuse_validation, thrown};
 use picard_analysis::split_sam_by_number_of_reads::{
     split_records, split_sam_by_number_of_reads, Shards, SplitOptions,
 };
@@ -42,18 +42,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // `customCommandLineValidation`.
     if options.total_reads_in_input < 0 {
-        eprintln!(
+        let message = format!(
             "Cannot set TOTAL_READS_IN_INPUT to a number less than 1, found {}.",
             options.total_reads_in_input
         );
-        std::process::exit(1);
+        refuse_validation("SplitSamByNumberOfReads", &[message]);
     }
     if options.split_to_n_files <= 1 && options.split_to_n_reads <= 1 {
-        eprintln!(
+        let message = format!(
             "One of SPLIT_TO_N_FILES or SPLIT_TO_N_READS must be greater than 0. Found SPLIT_TO_N_FILES is {} and SPLIT_TO_N_READS is {}.",
             options.split_to_n_files, options.split_to_n_reads
         );
-        std::process::exit(1);
+        refuse_validation("SplitSamByNumberOfReads", &[message]);
     }
     if let Some(stringency) = arg(&args, "VALIDATION_STRINGENCY=") {
         if !matches!(stringency.as_str(), "STRICT" | "LENIENT" | "SILENT") {

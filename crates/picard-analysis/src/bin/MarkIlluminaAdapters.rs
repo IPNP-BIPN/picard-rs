@@ -181,10 +181,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let five_prime = arg(&args, "FIVE_PRIME_ADAPTER=");
     let three_prime = arg(&args, "THREE_PRIME_ADAPTER=");
     if five_prime.is_some() != three_prime.is_some() {
-        eprintln!(
-            "THREE_PRIME_ADAPTER and FIVE_PRIME_ADAPTER must either both be null or both be set."
+        let message =
+            "THREE_PRIME_ADAPTER and FIVE_PRIME_ADAPTER must either both be null or both be set.";
+        picard_analysis::metrics_cli::refuse_validation(
+            "MarkIlluminaAdapters",
+            &[message.to_string()],
         );
-        std::process::exit(1);
     }
 
     // Picard builds its Barclay parser with `APPEND_TO_COLLECTIONS`, so a list argument the caller

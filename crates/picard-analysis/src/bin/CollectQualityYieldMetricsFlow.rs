@@ -29,8 +29,8 @@ fn main() {
         args.bool("INCLUDE_SUPPLEMENTAL_ALIGNMENTS", false),
         args.bool("INCLUDE_BQ_HISTOGRAM", false),
         FlowArguments {
-            ignore_t0_tag: args.bool("flow-ignore-t0-tag", false),
-            filling_value: args.double("flow-fill-empty-bins-value", 0.0),
+            ignore_t0_tag: args.bool("IGNORET0TAG", false),
+            filling_value: args.double("FILLINGVALUE", 0.0),
         },
     );
     single_pass_driver::run(&args, &input, &header, records, |header, record| {

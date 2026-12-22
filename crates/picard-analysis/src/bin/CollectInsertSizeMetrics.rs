@@ -20,6 +20,9 @@
 
 use picard_analysis::args::arg;
 use picard_analysis::insert_size::{Distributors, Options};
+use picard_analysis::metrics_cli::{
+    refuse_validation, running_in_gatk_lite_docker, NO_R_IN_GATK_LITE,
+};
 use picard_analysis::single_pass_rejections::{check_sort_order, walk_reference, SortOrder};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -31,11 +34,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let chart = arg(&args, "HISTOGRAM_FILE=")
         .or_else(|| arg(&args, "Histogram_FILE="))
         .or_else(|| arg(&args, "H="));
-    // Optional since Picard 3.5.0, which refuses it only where there is no R.
-    picard_analysis::metrics_cli::refuse_chart_without_r(
-        "CollectInsertSizeMetrics",
-        chart.is_some(),
-    );
     let flag = |key: &str, default: bool| {
         arg(&args, key)
             .map(|v| v.eq_ignore_ascii_case("true"))
@@ -49,11 +47,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let minimum_pct: f32 = arg(&args, "MINIMUM_PCT=")
         .and_then(|v| v.parse().ok())
         .unwrap_or(0.05);
-    if !(0.0..=0.5).contains(&minimum_pct) {
-        eprintln!(
-            "MINIMUM_PCT was set to {minimum_pct:?}. It must be between 0 and 0.5 so all data categories don't get discarded."
-        );
-        std::process::exit(1);
+    // `customCommandLineValidation`, which lets a NaN through. The chart is optional since Picard
+    // 3.5.0, which refuses it only where there is no R.
+    let mut messages = Vec::new();
+    if !(0.0..=0.5).contains(&minimum_pct) && !minimum_pct.is_nan() {
+        messages.push(format!(
+            "MINIMUM_PCT was set to {}. It must be between 0 and 0.5 so all data categories don't get discarded.",
+            jmath::to_string::float_to_string(minimum_pct)
+        ));
+    }
+    if chart.is_some() && running_in_gatk_lite_docker() {
+        messages.push(NO_R_IN_GATK_LITE.to_string());
+    }
+    if !messages.is_empty() {
+        refuse_validation("CollectInsertSizeMetrics", &messages);
     }
     // A collection argument is appended to its default, `ALL_READS`, and `null` empties it.
     let mut levels: Vec<String> = vec!["ALL_READS".to_string()];

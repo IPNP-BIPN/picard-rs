@@ -18,6 +18,7 @@ use picard_analysis::barcode_extractor::{
     column_of, finalize, parse_input_file, Distance, Extractor, Metric,
 };
 use picard_analysis::basecalls_converter::{unexpected, ClusterData, Converter, Options};
+use picard_analysis::command_line::{java_iso8601, parse_date};
 use picard_analysis::fingerprint::{host_path, java_hash_order, reference_path};
 use picard_analysis::illumina_files::{parse_read_structure, SegmentKind};
 use picard_analysis::java_hash_map::string_hash_code;
@@ -72,13 +73,15 @@ fn tag(name: &str) -> Tag {
     }
 }
 
-/// `Iso8601Date.toString()` of a date given as `yyyy/MM/dd`, at midnight UTC.
+/// `new Iso8601Date(date).toString()` of a `Date` as its `toString()` gives it.
 fn iso8601(date: &str) -> String {
-    let parts: Vec<&str> = date.split(['/', '-']).collect();
-    match parts.as_slice() {
-        [y, m, d] => format!("{y:0>4}-{m:0>2}-{d:0>2}T00:00:00+0000"),
-        _ => date.to_string(),
+    // `Date.parse` knows few zones, and reads a date that names none in the default one, which is
+    // the one `toString()` wrote it in.
+    let mut fields: Vec<&str> = date.split(' ').collect();
+    if fields.len() == 6 {
+        fields.remove(4);
     }
+    parse_date(&fields.join(" ")).map_or_else(|| date.to_string(), java_iso8601)
 }
 
 fn main() {

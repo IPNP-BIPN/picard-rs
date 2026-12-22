@@ -19,6 +19,7 @@ use picard_analysis::fastq_to_sam::{
     determine_quality_format, fastq_records, full_header, read_fastq, FastqSource, FullOptions,
     ReadAhead, MAX_RECORDS_TO_ITERATE,
 };
+use picard_analysis::metrics_cli::refuse_validation;
 use picard_analysis::sort_sam::SortingCollection;
 use picard_analysis::stream_output::{check_file_is_readable, Output};
 
@@ -68,12 +69,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let max_q = int("MAX_Q=", 93)?;
     // `customCommandLineValidation`, one message and the first that applies.
     if min_q < 0 {
-        eprintln!("MIN_Q must be >= 0");
-        std::process::exit(1);
+        refuse_validation("FastqToSam", &["MIN_Q must be >= 0".to_string()]);
     }
     if max_q > 93 {
-        eprintln!("MAX_Q must be <= 93");
-        std::process::exit(1);
+        refuse_validation("FastqToSam", &["MAX_Q must be <= 93".to_string()]);
     }
     let second = arg(&args, "FASTQ2=");
     let format = arg(&args, "QUALITY_FORMAT=");
@@ -87,10 +86,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         |path: &str| std::fs::metadata(path).is_ok_and(|m| !m.file_type().is_file() && !m.is_dir());
     let regular = !other(&fastq) && !second.as_deref().is_some_and(other);
     if format.is_none() && !regular {
-        eprintln!(
-            "QUALITY_FORMAT must be specified when either of FASTQ or FASTQ2 is not a regular file"
-        );
-        std::process::exit(1);
+        let message =
+            "QUALITY_FORMAT must be specified when either of FASTQ or FASTQ2 is not a regular file";
+        refuse_validation("FastqToSam", &[message.to_string()]);
     }
     let skip_blank_lines = flag("ALLOW_AND_IGNORE_EMPTY_LINES=", false);
     // A regular file is read again for each pass, a run of records at a time, and only the head

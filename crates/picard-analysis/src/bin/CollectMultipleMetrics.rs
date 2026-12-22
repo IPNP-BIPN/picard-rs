@@ -33,6 +33,7 @@ use htsjdk_bam::header::SamHeader;
 use htsjdk_bam::record::BamRecord;
 use htsjdk_metrics::file::MetricsFile;
 use picard_analysis::alignment_summary::{LevelCollectors, Options as AlignmentSummaryOptions};
+use picard_analysis::argument_check::{parse, rows, Stop};
 use picard_analysis::cycle::{CollectBaseDistributionByCycle, MeanQualityByCycle};
 use picard_analysis::gc_bias_collector::{
     GcBiasCollector, Level as GcLevel, Options as GcBiasOptions,
@@ -291,6 +292,46 @@ fn instance(program: Program, s: &Shared) -> (Vec<String>, Vec<String>) {
     (args, outputs)
 }
 
+/// The option a `NAME=value` word sets.
+fn name_of(word: &str) -> &str {
+    word.split('=').next().unwrap_or_default()
+}
+
+/// What `EXTRA_ARGUMENT` words set, as the program's own parser reads them, or its refusal. The four
+/// options `makeItSo` reads from this tool rather than from the program are left out.
+fn extra_arguments(program: Program, words: &[String]) -> Vec<String> {
+    let mut log = String::new();
+    let parsed = parse(program.port(), words, &mut log);
+    eprint!("{log}");
+    let parsed = parsed.unwrap_or_else(|stop| {
+        let exception = |class: &str, message: &str| -> ! {
+            thrown(&format!(
+                "org.broadinstitute.barclay.argparser.{class}: {message}"
+            ))
+        };
+        match stop {
+            Stop::Refused(class, message) => exception(class, &message),
+            Stop::Thrown(message) => thrown(&message),
+            // shortcut: the usage shows the program's own defaults, where Picard shows what this
+            // tool has set in their place; render it if a caller reads that.
+            stop => {
+                let answer = stop.answer(program.port(), false);
+                print!("{}", answer.stdout);
+                eprint!("{}", answer.stderr);
+                let (words, name) = (words.join(","), program.name());
+                exception(
+                    "CommandLineException",
+                    &format!("Failed to parse arguments [{words}] for {name}"),
+                )
+            }
+        }
+    });
+    let mut words = parsed.words();
+    let shared = ["INPUT", "REFERENCE_SEQUENCE", "ASSUME_SORTED", "STOP_AFTER"];
+    words.retain(|word| !shared.contains(&name_of(word)));
+    words
+}
+
 fn main() {
     picard_analysis::argument_check::check("CollectMultipleMetrics");
     picard_analysis::output::install();
@@ -425,48 +466,18 @@ fn main() {
         }
         let binary = program.port();
         let (mut program_args, outputs) = instance(*program, &shared);
-        // The program's own parser takes its extra arguments over what this tool set, except the
-        // four `makeItSo` reads from this tool rather than from the program.
         if let Some((_, words)) = extra.iter().find(|(p, _)| p == program) {
-            if let Some(refused) = picard_analysis::argument_check::refused_word(binary, words) {
-                eprint!("{}", refused.stderr);
-                thrown(&format!(
-                    "org.broadinstitute.barclay.argparser.CommandLineException: Failed to parse \
-                     arguments [{}] for {}",
-                    words.join(","),
-                    program.name()
-                ));
-            }
-            let mut given: Vec<String> = Vec::new();
-            let mut words = words.iter().peekable();
-            while let Some(word) = words.next() {
-                let pair = match word.strip_prefix("--") {
-                    Some(name) if !name.contains('=') => {
-                        format!("{name}={}", words.next().cloned().unwrap_or_default())
-                    }
-                    Some(name) => name.to_string(),
-                    // The legacy parser gives a `NAME=` the word after it.
-                    None if word.find('=') == Some(word.len() - 1) => {
-                        format!("{word}{}", words.next().cloned().unwrap_or_default())
-                    }
-                    None => word.clone(),
-                };
-                let name = pair.split('=').next().unwrap_or_default();
-                if !matches!(
-                    name,
-                    "INPUT"
-                        | "I"
-                        | "REFERENCE_SEQUENCE"
-                        | "R"
-                        | "ASSUME_SORTED"
-                        | "AS"
-                        | "STOP_AFTER"
-                ) {
-                    given.push(pair);
-                }
-            }
-            given.append(&mut program_args);
-            program_args = given;
+            let extra = extra_arguments(*program, words);
+            // What the program's own parser is given takes the place of what this tool set, but for
+            // a list, which it adds to.
+            let lists = rows("option", binary);
+            let list = |name: &str| lists.iter().any(|o| o[2] == name && o[3] == "true");
+            let given = |name: &str| extra.iter().any(|word| name_of(word) == name);
+            program_args.retain(|word| {
+                let name = name_of(word).to_uppercase();
+                list(&name) || !given(&name)
+            });
+            program_args.extend(extra);
         }
         runs.push((*program, binary, program_args, outputs));
     }

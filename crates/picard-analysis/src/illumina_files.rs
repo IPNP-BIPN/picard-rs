@@ -106,7 +106,8 @@ pub struct PhasingMetric {
 /// a tile, a cycle and the two weights.
 pub fn parse_phasing_metrics(path: &str, bytes: &[u8]) -> Result<Vec<PhasingMetric>, String> {
     check_header(path, bytes, 2)?;
-    let records = bytes[2..].chunks_exact(16).map(|record| PhasingMetric {
+    let records = bytes[2..].as_chunks::<16>().0.iter();
+    let records = records.map(|record| PhasingMetric {
         lane: u16::from_le_bytes([record[0], record[1]]),
         tile: int(record, 2) as i32,
         phasing: f32::from_bits(int(record, 8)),
@@ -139,10 +140,23 @@ pub enum SegmentKind {
     Skip,
 }
 
+/// `ReadDescriptor.toString`: `8B`.
+impl std::fmt::Display for Segment {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        let letter = match self.kind {
+            SegmentKind::Template => 'T',
+            SegmentKind::Barcode => 'B',
+            SegmentKind::MolecularIndex => 'M',
+            SegmentKind::Skip => 'S',
+        };
+        write!(f, "{}{letter}", self.cycles)
+    }
+}
+
 /// `ReadStructure`: `4T`, `2T2B`, `4T8B4T`, and so on.
 ///
 /// The letters are the reference's: `T`, `B`, `M` and `S`. A structure with a letter it does not
-/// know, or a segment with no count, is not a structure.
+/// know, a small one among them, or a segment with no count or a count of 0, is not a structure.
 pub fn parse_read_structure(text: &str) -> Option<Vec<Segment>> {
     let mut segments = Vec::new();
     let mut digits = String::new();
@@ -151,15 +165,16 @@ pub fn parse_read_structure(text: &str) -> Option<Vec<Segment>> {
             digits.push(character);
             continue;
         }
-        let kind = match character.to_ascii_uppercase() {
+        let kind = match character {
             'T' => SegmentKind::Template,
             'B' => SegmentKind::Barcode,
             'M' => SegmentKind::MolecularIndex,
             'S' => SegmentKind::Skip,
             _ => return None,
         };
-        let cycles = digits.parse().ok()?;
+        let cycles = digits.parse::<i32>().ok().filter(|cycles| *cycles > 0)?;
         digits.clear();
+        let cycles = cycles as usize;
         segments.push(Segment { cycles, kind });
     }
     if !digits.is_empty() || segments.is_empty() {

@@ -610,7 +610,7 @@ jobs:
             | tee /tmp/CreateSequenceDictionary.log
           python3 tools/coverage/run_array.py --tool DownsampleSam --t 2 \
             --fixtures-dir /tmp/corpus \
-            --port target/release/DownsampleSam --strip-program-records --output-name output.txt,metrics.txt \
+            --port target/release/DownsampleSam --output-name output.txt,metrics.txt \
             | tee /tmp/DownsampleSam.log
           python3 tools/coverage/run_array.py --tool FixMateInformation --t 2 \
             --fixtures-dir /tmp/corpus \
@@ -642,11 +642,11 @@ jobs:
             | tee /tmp/ExtractSequences.log
           python3 tools/coverage/run_array.py --tool IntervalListTools --t 2 \
             --fixtures-dir /tmp/corpus \
-            --port target/release/IntervalListTools --strip-program-records --output-name @all \
+            --port target/release/IntervalListTools --output-name @all \
             | tee /tmp/IntervalListTools.log
           python3 tools/coverage/run_array.py --tool PositionBasedDownsampleSam --t 2 \
             --fixtures-dir /tmp/corpus \
-            --port target/release/PositionBasedDownsampleSam --strip-program-records \
+            --port target/release/PositionBasedDownsampleSam \
             | tee /tmp/PositionBasedDownsampleSam.log
           python3 tools/coverage/run_array.py --tool ValidateSamFile --t 2 \
             --fixtures-dir /tmp/corpus \
@@ -658,7 +658,7 @@ jobs:
             | tee /tmp/FilterSamReads.log
           python3 tools/coverage/run_array.py --tool MarkDuplicates --t 2 \
             --fixtures-dir /tmp/corpus \
-            --port target/release/MarkDuplicates --strip-program-records --output-name output.txt,metrics.txt,metrics_b.txt \
+            --port target/release/MarkDuplicates --output-name output.txt,metrics.txt,metrics_b.txt \
             | tee /tmp/MarkDuplicates.log
           python3 tools/coverage/run_array.py --tool FastqToSam --t 2 \
             --fixtures-dir /tmp/corpus \
@@ -686,11 +686,11 @@ jobs:
             | tee /tmp/CollectDuplicateMetrics.log
           python3 tools/coverage/run_array.py --tool MarkDuplicatesWithMateCigar --t 2 \
             --fixtures-dir /tmp/corpus \
-            --port target/release/MarkDuplicatesWithMateCigar --strip-program-records --output-name output.txt,metrics.txt,metrics_b.txt \
+            --port target/release/MarkDuplicatesWithMateCigar --output-name output.txt,metrics.txt,metrics_b.txt \
             | tee /tmp/MarkDuplicatesWithMateCigar.log
           python3 tools/coverage/run_array.py --tool SimpleMarkDuplicatesWithMateCigar --t 2 \
             --fixtures-dir /tmp/corpus \
-            --port target/release/SimpleMarkDuplicatesWithMateCigar --strip-program-records --output-name output.txt,metrics.txt,metrics_b.txt \
+            --port target/release/SimpleMarkDuplicatesWithMateCigar --output-name output.txt,metrics.txt,metrics_b.txt \
             | tee /tmp/SimpleMarkDuplicatesWithMateCigar.log
           python3 tools/coverage/run_array.py --tool CheckDuplicateMarking --t 2 \
             --fixtures-dir /tmp/corpus \
@@ -906,7 +906,7 @@ jobs:
             | tee /tmp/FifoBuffer.log
           python3 tools/coverage/run_array.py --tool UmiAwareMarkDuplicatesWithMateCigar --t 2 \
             --fixtures-dir /tmp/corpus \
-            --port target/release/UmiAwareMarkDuplicatesWithMateCigar --strip-program-records --output-name output.txt,umi_metrics.txt,umi_metrics_b.txt,metrics.txt,metrics_b.txt \
+            --port target/release/UmiAwareMarkDuplicatesWithMateCigar --output-name output.txt,umi_metrics.txt,umi_metrics_b.txt,metrics.txt,metrics_b.txt \
             | tee /tmp/UmiAwareMarkDuplicatesWithMateCigar.log
           python3 tools/coverage/run_array.py --tool ConvertHaplotypeDatabaseToVcf --t 2 \
             --fixtures-dir /tmp/corpus \
@@ -1139,6 +1139,9 @@ jobs:
             --log /tmp/IlluminaBasecallsToSam.log \
             --out tools/coverage/measured.json \
             --pending-out tools/coverage/pending/measured.json
+
+      - name: What a mask takes off, Picard itself does not reproduce
+        run: python3 tools/coverage/prove_masks.py --fixtures-dir /tmp/corpus
 
       - name: The committed measurement still holds
         # The corpus and the measurement are goldens like any other: produced here, committed, and

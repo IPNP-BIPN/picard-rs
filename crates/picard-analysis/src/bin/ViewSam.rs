@@ -35,10 +35,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = picard_analysis::args::process().into_iter().collect();
     let input = arg(&args, "INPUT=").ok_or("INPUT= is required")?;
 
-    // `customCommandLineValidation`, which runs before `doWork` and exits 1 with this message.
+    // `customCommandLineValidation`.
     if flag(&args, "HEADER_ONLY=", false) && flag(&args, "RECORDS_ONLY=", false) {
-        eprintln!("Cannot specify both HEADER_ONLY=true and RECORDS_ONLY=true.");
-        std::process::exit(1);
+        let message = "Cannot specify both HEADER_ONLY=true and RECORDS_ONLY=true.";
+        picard_analysis::metrics_cli::refuse_validation("ViewSam", &[message.to_string()]);
     }
 
     let options = Options {

@@ -73,8 +73,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let output_value = arg(&args, "OUTPUT_VALUE=").unwrap_or_else(|| "NONE".to_string());
     let count_output = arg(&args, "COUNT_OUTPUT=");
 
-    // `customCommandLineValidation`, in its own order: Barclay collects every message and prints
-    // them after the usage block, so a row that breaks two rules prints both.
+    // `customCommandLineValidation`: a row that breaks two rules prints both messages.
     let mut errors: Vec<String> = Vec::new();
     let mut scatter_count: i32 = arg(&args, "SCATTER_COUNT=")
         .and_then(|value| value.parse().ok())
@@ -88,6 +87,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .ok_or_else(|| format!("unknown SUBDIVISION_MODE: {mode_name}"))?;
     if scatter_count < 1 {
         errors.push("SCATTER_COUNT must be greater than 0.".to_string());
+    }
+    let break_bands_at_multiples_of: i32 = arg(&args, "BREAK_BANDS_AT_MULTIPLES_OF=")
+        .map(|value| value.parse())
+        .transpose()?
+        .unwrap_or(0);
+    if break_bands_at_multiples_of < 0 {
+        errors.push("BREAK_BANDS_AT_MULTIPLES_OF must be greater than or equal to 0.".to_string());
     }
     if second_inputs.is_empty() && takes_second_input {
         errors.push(format!(
@@ -103,10 +109,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         errors.push("COUNT_OUTPUT was provided but OUTPUT_VALUE is set to NONE.".to_string());
     }
     if !errors.is_empty() {
-        for message in &errors {
-            eprintln!("{message}");
-        }
-        std::process::exit(1);
+        picard_analysis::metrics_cli::refuse_validation("IntervalListTools", &errors);
     }
 
     if let Some(stringency) = arg(&args, "VALIDATION_STRINGENCY=") {
@@ -125,10 +128,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .map(|v| v.parse::<i32>())
             .transpose()?
             .unwrap_or(0),
-        break_bands_at_multiples_of: arg(&args, "BREAK_BANDS_AT_MULTIPLES_OF=")
-            .map(|v| v.parse::<i32>())
-            .transpose()?
-            .unwrap_or(0),
+        break_bands_at_multiples_of,
     };
 
     let output =

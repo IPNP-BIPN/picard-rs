@@ -28,7 +28,9 @@ blocks the two sides deflate with other libraries (htsjdk-rs decision 0056). A P
 its pages, since the port draws them with scripts of its own (docs/plots.md). A Tribble index's
 time stamp is masked. A row that differs is run once more by the reference with HotSpot's
 `Math` intrinsics off, which is Java's fdlibm on every other platform and the port's on all of them
-(htsjdk-rs decision 0052): one that matches then is counted, and marked `fdlibm`.
+(htsjdk-rs decision 0052): one that matches then is counted, and counted again as `fdlibm`. All
+four are declared in `run_array.NORMALISATIONS`, and `normalised` lists the rules a row or a tool
+went through.
 
     # the captured blobs, by content digest (a release asset; see the workflow's job)
     python3 tools/coverage/picard_tests.py run --picard picard-src --inputs picard-inputs \
@@ -343,6 +345,7 @@ def tribble_index(raw):
     """A tribble `.idx`, digested with its header's timestamp masked: the indexed file's
     modification time, which no two runs share, so the reference itself has no stable byte there
     (htsjdk-rs's index suite masks the same eight bytes)."""
+    run_array.note("tribble-time")
     end = raw.index(b"\0", 12)
     masked = raw[:end + 9] + bytes(8) + raw[end + 17:]
     return f"TRIBBLE-INDEX(timestamp masked) sha256={hashlib.sha256(masked).hexdigest()} bytes={len(masked)}"
@@ -362,6 +365,7 @@ def block_starts(bam):
 def bam_index(raw, starts):
     """A `.bai` with each virtual offset as a position in the inflated BAM. An offset in no block is
     UNRESOLVED and differs. A bin's place in the file is its writer's; the bins are sorted."""
+    run_array.note("bam-index-content")
     at = 4
 
     def take(size):
@@ -390,39 +394,36 @@ def bam_index(raw, starts):
 
 
 def pdf_pages(raw):
+    run_array.note("pdf-pages")
     sizes = [b" ".join(box.split()).decode("latin-1") for box in re.findall(rb"/MediaBox\s*\[([^\]]*)\]", raw)]
     return f"PDF pages={len(re.findall(rb'/Type */Page[^s]', raw))} sizes={sorted(set(sizes))}"
 
 
 ANSWER = threading.Lock()
 
-# The notice Picard logs before running a `NAME=value` command line (`CommandLineProgram.instanceMain`):
-# the syntax's transition, not the tool's answer, and a refusal printed without a stack trace is
-# read from the last block of standard error, which the notice can be.
-LEGACY_NOTE = re.compile(r"(?m)^INFO\t[^\n]*\t\n(\n|\*{10}[^\n]*\n)+")
 
-
-def side_answer(start, row, out_dir, entry):
-    """(exit code, the answer compared), read as `run_array.py` reads a row's."""
+def side_answer(start, out_dir, entry):
+    """(exit code, the answer compared, the declared rules it went through), read as `run_array.py`
+    reads a row's."""
     before = snapshot(out_dir)
     try:
         result = start()
     except run_array.RowTimeout as hung:
-        return None, f"TIMEOUT: the {hung} ran past {run_array.ROW_TIMEOUT} s"
-    result.stderr = LEGACY_NOTE.sub("", result.stderr)
-    if entry.get("output") == "stdout":
-        text = result.stdout
-    else:
-        text = written(out_dir, before)
-        if entry.get("output") == "stderr":
-            text = run_array.stream_answer(result, "stderr") + text
-        elif result.stdout:  # a tool given no output file prints its answer (ValidateSamFile's report)
-            text += f"== <stdout>\n{result.stdout}\n"
-    with ANSWER:  # `canonical` reads a module-wide list of prefixes
+        return None, f"TIMEOUT: the {hung} ran past {run_array.ROW_TIMEOUT} s", set()
+    with ANSWER:  # the prefixes to strip and the rules that fired are module-wide
         run_array.EXTRA_PREFIXES[:] = entry.get("strip_line_prefixes", [])
-        answer = run_array.outcome(result.returncode, text, run_array.first_error(result.stderr or result.stdout),
-                                   row["tool"], bool(entry.get("exit_code_is_a_result")))
-    return result.returncode, answer
+        run_array.FIRED.clear()
+        if entry.get("output") == "stdout":
+            text = result.stdout
+        else:
+            text = written(out_dir, before)
+            if entry.get("output") == "stderr":
+                text = run_array.stream_answer(result, "stderr") + text
+            elif result.stdout:  # a tool given no output file prints its answer (ValidateSamFile's report)
+                text += f"== <stdout>\n{result.stdout}\n"
+        answer = run_array.outcome(result.returncode, text, result.stderr or result.stdout,
+                                   bool(entry.get("exit_code_is_a_result")))
+        return result.returncode, answer, set(run_array.FIRED)
 
 
 @contextlib.contextmanager
@@ -458,17 +459,17 @@ def replay(row, options, entry):
         def side(name, start):
             out = Path(tmp) / name
             shutil.copytree(base, out, symlinks=True)
-            return side_answer(lambda: start(out), row, out, entry)
+            return side_answer(lambda: start(out), out, entry)
 
-        code, theirs = side("reference", lambda out: reference(row, picard, out, options))
-        port_code, ours = side("port", lambda out: port(row, picard, out, entry, options))
+        code, theirs, rules = side("reference", lambda out: reference(row, picard, out, options))
+        port_code, ours, also = side("port", lambda out: port(row, picard, out, entry, options))
         result = {"id": row["id"], "tool": row["tool"], "reference_exit": code, "port_exit": port_code,
-                  "matched": ours == theirs, "reproduced": reproduced(row, code),
+                  "matched": ours == theirs, "reproduced": reproduced(row, code), "normalised": sorted(rules | also),
                   "reference": theirs[:4000], "port": ours[:4000]}
         if ours != theirs:
             result["first_difference"] = first_difference(theirs, ours)
-            if side("fdlibm", lambda out: reference(row, picard, out, options, "fdlibm")) == (port_code, ours):
-                result.update(matched=True, math="fdlibm")
+            if side("fdlibm", lambda out: reference(row, picard, out, options, "fdlibm"))[:2] == (port_code, ours):
+                result.update(matched=True, normalised=sorted({*result["normalised"], "fdlibm-math"}))
         if options.keep:
             shutil.rmtree(kept(row, options) / "port", ignore_errors=True)
             shutil.copytree(Path(tmp) / "port", kept(row, options) / "port", symlinks=True)
@@ -486,8 +487,8 @@ def run(options):
     with concurrent.futures.ThreadPoolExecutor(options.jobs) as pool:
         for result in pool.map(lambda i: replay(i, options, entries[i["tool"]]), picked):
             state = "match" if result["matched"] else "DIFFERS"
-            if "math" in result:
-                state += f" with {result['math']}'s Math"
+            if "fdlibm-math" in result.get("normalised", []):
+                state += " with fdlibm's Math"
             if not result["reproduced"]:
                 state += ", NOT REPRODUCED"
             print(f"{result['id']}: {state} (reference exit {result['reference_exit']}, port {result['port_exit']})", flush=True)
@@ -503,14 +504,15 @@ def run(options):
 def fold(results, tools):
     """Per tool: what Picard's tests ran, what was replayed, matched, and why the rest was not. A
     row the reference did not reproduce is `unreproduced`, never matched; `fdlibm` counts the matched
-    ones whose reference ran with fdlibm's Math. A tool no test runs from its command line is `{}`."""
+    ones whose reference ran with fdlibm's Math, and `normalised` lists the declared rules the tool's
+    answers went through. A tool no test runs from its command line is `{}`."""
     data = json.loads(INVOCATIONS.read_text())
     excluded = exclusions()
     folded, unattributed = {}, []
 
     def entry(tool):
         return folded.setdefault(tool, {"extracted": 0, "replayed": 0, "matched": 0, "excluded": 0, "unextracted": 0,
-                                        "inapplicable": 0, "diverged": [], "unreproduced": []})
+                                        "inapplicable": 0, "diverged": [], "unreproduced": [], "normalised": []})
 
     for row in invocations():
         if row["tool"] in tools:
@@ -525,12 +527,13 @@ def fold(results, tools):
     for result in results:
         found = entry(result["tool"])
         found["replayed"] += 1
+        found["normalised"] = sorted({*found["normalised"], *result.get("normalised", [])})
         if not result.get("reproduced", True):
             found["unreproduced"].append(result["id"])
         elif result["matched"]:
             found["matched"] += 1
-            if "math" in result:
-                found[result["math"]] = found.get(result["math"], 0) + 1
+            if "fdlibm-math" in result.get("normalised", []):
+                found["fdlibm"] = found.get("fdlibm", 0) + 1
         else:
             found["diverged"].append(result["id"])
     for found in folded.values():
@@ -629,8 +632,6 @@ def self_check():
     ends = [bam_index(raw, {0: 0, size: 100, 2 * size: 200}) for raw, size in zip(two, (30, 28))]
     assert ends[0] == ends[1] != bam_index(two[0], {0: 0, 28: 100, 56: 200})
     assert pdf_pages(b"%PDF-1.4 /Type /Pages /MediaBox [0 0 504 504] /Type /Page\n/Type /Page\n") == "PDF pages=2 sizes=['0 0 504 504']"
-    note = "INFO\t2026-01-01 00:00:00\tSortSam\t\n\n********** NOTE: x\n**********\n\nERROR: y\n"
-    assert LEGACY_NOTE.sub("", note) == "ERROR: y\n"
 
 
 def main(argv):

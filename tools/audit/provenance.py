@@ -24,6 +24,10 @@ ALLOWED = {
     "org.broadinstitute.hellbender": "GATK, Apache 2.0",
     # Picard's own dependency, and the source of the statistics the fingerprint metrics report.
     "org.apache.commons.math3": "Commons Math 3.5, Apache 2.0",
+    # The argument parser of Picard's command line, and the library that tells its options from
+    # their values. Both permissive; their notices are in THIRD-PARTY-NOTICES.
+    "org.broadinstitute.barclay": "Barclay 5.0.0, BSD 3-Clause",
+    "joptsimple": "jopt-simple 5.0.3, MIT",
 }
 
 # Anything matching these is GPL2 and must not be transcribed. Listed explicitly rather than

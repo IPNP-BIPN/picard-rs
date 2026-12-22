@@ -37,6 +37,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map(|v| v.parse())
         .transpose()?
         .unwrap_or(1.0);
+    // `customCommandLineValidation`, which lets a NaN through.
+    if !(0.0..=1.0).contains(&probability) && !probability.is_nan() {
+        let message = format!(
+            "Downsampling requires 0<=PROBABILITY<=1. Found invalid value: {}",
+            jmath::to_string::double_to_string(probability)
+        );
+        picard_analysis::metrics_cli::refuse_validation("DownsampleSam", &[message]);
+    }
     let accuracy: f64 = arg(&args, "ACCURACY=")
         .map(|v| v.parse())
         .transpose()?

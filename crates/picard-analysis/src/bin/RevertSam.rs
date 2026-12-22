@@ -140,9 +140,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ),
     };
 
-    // Barclay validates the command line before the tool is constructed, prints the usage, and
-    // then every message it collected. The harness records that trailing block, so the messages
-    // are printed here in the same order and nothing else is written.
+    // `customCommandLineValidation`.
     let errors = validation(
         &options,
         by_read_group,
@@ -150,10 +148,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         output_map.as_deref(),
     );
     if !errors.is_empty() {
-        for message in &errors {
-            eprintln!("{message}");
-        }
-        std::process::exit(1);
+        picard_analysis::metrics_cli::refuse_validation("RevertSam", &errors);
     }
 
     if let Some(stringency) = arg(&args, "VALIDATION_STRINGENCY=") {

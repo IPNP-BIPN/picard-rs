@@ -34,6 +34,7 @@ use htsjdk_metrics::file::{MetricBean, MetricsFile as MetricsWriter, Value as Ce
 use htsjdk_metrics::format::{format_double, format_long};
 use jmath::to_string::double_to_string as java_double_to_string;
 use jmath::to_string::float_to_string as java_float_to_string;
+use picard_analysis::barclay::java_lines;
 use picard_analysis::java_hash_map::string_hash_code;
 use picard_analysis::metrics_cli::{absolute, refuse_validation, thrown};
 
@@ -388,27 +389,6 @@ impl MetricsFile {
     }
 }
 
-/// `BufferedReader.readLine` over a whole file.
-fn read_lines(text: &str) -> Vec<&str> {
-    let mut out = Vec::new();
-    let bytes = text.as_bytes();
-    let (mut start, mut i) = (0, 0);
-    while i < bytes.len() {
-        if bytes[i] == b'\n' || bytes[i] == b'\r' {
-            out.push(&text[start..i]);
-            if bytes[i] == b'\r' && i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
-                i += 1;
-            }
-            start = i + 1;
-        }
-        i += 1;
-    }
-    if start < bytes.len() {
-        out.push(&text[start..]);
-    }
-    out
-}
-
 /// `FormatUtil.parseObject` into a field's type.
 fn parse_value(text: &str, kind: Kind) -> Result<Value, Failure> {
     let number = || Failure(format!("For input string: \"{text}\""));
@@ -458,7 +438,7 @@ fn read_metrics(path: &str) -> Result<MetricsFile, Failure> {
     let text = std::fs::read(path)
         .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
         .map_err(|e| Failure(format!("{path} ({e})")))?;
-    let lines = read_lines(&text);
+    let lines = java_lines(&text);
     let mut at = 0;
     let next = |at: &mut usize| -> Option<&str> {
         let line = lines.get(*at).copied();

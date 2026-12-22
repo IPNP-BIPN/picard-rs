@@ -48,7 +48,7 @@ pub struct Options {
     pub unpaired_fastq: Option<String>,
     pub output_per_rg: bool,
     pub compress_outputs_per_rg: bool,
-    pub rg_tag: String,
+    pub rg_tag: Option<String>,
     pub output_dir: Option<String>,
     pub re_reverse: bool,
     pub interleave: bool,
@@ -76,7 +76,7 @@ impl Options {
             unpaired_fastq: None,
             output_per_rg: false,
             compress_outputs_per_rg: false,
-            rg_tag: "PU".to_string(),
+            rg_tag: Some("PU".to_string()),
             output_dir: None,
             re_reverse: true,
             interleave: false,
@@ -136,10 +136,14 @@ impl Options {
         if self.output_per_rg != self.output_dir.is_some() {
             errors.push("If OUTPUT_PER_RG is true, then OUTPUT_DIR should be set. If ".to_string());
         }
-        if self.output_per_rg
-            && !(self.rg_tag.eq_ignore_ascii_case("PU") || self.rg_tag.eq_ignore_ascii_case("ID"))
-        {
-            errors.push("RG_TAG must be: PU or ID".to_string());
+        if self.output_per_rg {
+            match self.rg_tag.as_deref() {
+                None => {
+                    errors.push("If OUTPUT_PER_RG is true, then RG_TAG should be set.".to_string())
+                }
+                Some(tag) if tag.eq_ignore_ascii_case("PU") || tag.eq_ignore_ascii_case("ID") => {}
+                Some(_) => errors.push("RG_TAG must be: PU or ID".to_string()),
+            }
         }
         errors
     }
@@ -506,21 +510,21 @@ fn run_into(
     out: &mut Outputs,
 ) -> Result<(), String> {
     let groups = &header.read_groups;
+    let rg_tag = opts.rg_tag.as_deref().unwrap_or("null");
     // `generateWriters`: the key `None` is the reads without a read group.
     let mut writers: Vec<(Option<usize>, Writers)> = Vec::new();
     let rg_file = |index: usize, suffix: &str| -> Result<String, String> {
         let group = &groups[index];
-        let name = if opts.rg_tag.eq_ignore_ascii_case("PU") {
+        let name = if rg_tag.eq_ignore_ascii_case("PU") {
             group.attributes.get("PU").map(str::to_string)
-        } else if opts.rg_tag.eq_ignore_ascii_case("ID") {
+        } else if rg_tag.eq_ignore_ascii_case("ID") {
             Some(group.id.clone())
         } else {
             None
         };
         let name = name.ok_or_else(|| {
             format!(
-                "picard.PicardException: The selected RG_TAG: {} is not present in the header.",
-                opts.rg_tag
+                "picard.PicardException: The selected RG_TAG: {rg_tag} is not present in the header."
             )
         })?;
         let extension = if opts.compress_outputs_per_rg {
@@ -610,7 +614,7 @@ fn run_into(
         } else {
             for (index, group) in groups.iter().enumerate() {
                 // `getPlatformUnit() + "_"`: a missing PU is the string "null".
-                let prefix = if opts.rg_tag.eq_ignore_ascii_case("PU") {
+                let prefix = if rg_tag.eq_ignore_ascii_case("PU") {
                     format!("{}_", group.attributes.get("PU").unwrap_or("null"))
                 } else {
                     format!("{}_", group.id)
@@ -803,15 +807,8 @@ fn run_into(
 /// out. `with_tags` is `SamToFastqWithTags`.
 pub fn main_with(with_tags: bool) -> ! {
     let args: Vec<String> = crate::args::process().into_iter().collect();
-    let one = |key: &str| -> Option<String> {
-        args.iter()
-            .find_map(|a| a.strip_prefix(&format!("{key}=")).map(str::to_string))
-    };
-    let all = |key: &str| -> Vec<String> {
-        args.iter()
-            .filter_map(|a| a.strip_prefix(&format!("{key}=")).map(str::to_string))
-            .collect()
-    };
+    let one = |key: &str| crate::args::arg(&args, &format!("{key}="));
+    let all = |key: &str| crate::args::collection(&args, &[&format!("{key}=")]);
     let flag = |key: &str, default: bool| one(key).map_or(default, |v| crate::args::is_true(&v));
     let int = |key: &str| one(key).and_then(|v| v.parse::<i32>().ok());
     let Some(input) = one("INPUT").or_else(|| one("I")) else {
@@ -824,8 +821,8 @@ pub fn main_with(with_tags: bool) -> ! {
     opts.unpaired_fastq = one("UNPAIRED_FASTQ").or_else(|| one("FU"));
     opts.output_per_rg = flag("OUTPUT_PER_RG", false);
     opts.compress_outputs_per_rg = flag("COMPRESS_OUTPUTS_PER_RG", false);
-    if let Some(tag) = one("RG_TAG") {
-        opts.rg_tag = tag;
+    if args.iter().any(|word| word.starts_with("RG_TAG=")) {
+        opts.rg_tag = one("RG_TAG");
     }
     opts.output_dir = one("OUTPUT_DIR");
     opts.re_reverse = flag("RE_REVERSE", true);
@@ -864,13 +861,14 @@ pub fn main_with(with_tags: bool) -> ! {
         eprintln!("unknown VALIDATION_STRINGENCY: {stringency}");
         std::process::exit(1);
     }
-    // Barclay prints the usage and then every failure, one per line.
     let errors = opts.validate();
     if !errors.is_empty() {
-        for error in errors {
-            eprintln!("{error}");
-        }
-        std::process::exit(1);
+        let tool = if with_tags {
+            "SamToFastqWithTags"
+        } else {
+            "SamToFastq"
+        };
+        crate::metrics_cli::refuse_validation(tool, &errors);
     }
 
     let (header, records) = match crate::bam_stream::Input::open(&input) {

@@ -155,7 +155,7 @@ const CASES: &[Case] = &[
             "EXTRA_ARGUMENT=CollectInsertSizeMetrics::OUTPUT =hi.out",
         ],
         exit: 1,
-        said: "\nERROR: Invalid argument 'OUTPUT'.\n",
+        said: "ERROR: Invalid argument 'OUTPUT'.\n",
     },
     Case {
         tool: env!("CARGO_BIN_EXE_CollectMultipleMetrics"),
@@ -165,7 +165,7 @@ const CASES: &[Case] = &[
             "EXTRA_ARGUMENT=CollectInsertSizeMetrics::BLAH=58",
         ],
         exit: 1,
-        said: "\nERROR: Unrecognized option: BLAH\n",
+        said: "ERROR: Unrecognized option: BLAH\n",
     },
     Case {
         tool: env!("CARGO_BIN_EXE_CollectMultipleMetrics"),
@@ -175,7 +175,7 @@ const CASES: &[Case] = &[
             "EXTRA_ARGUMENT=CollectInsertSizeMetrics::HISTOGRAM_WIDTH=",
         ],
         exit: 1,
-        said: "\nERROR: Problem constructing Integer from the string ''.\n",
+        said: "ERROR: Problem constructing Integer from the string ''.\n",
     },
     Case {
         tool: env!("CARGO_BIN_EXE_CollectMultipleMetrics"),

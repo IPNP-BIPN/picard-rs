@@ -99,14 +99,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             return Err(format!("unknown VALIDATION_STRINGENCY: {stringency}").into());
         }
     }
+    // `customCommandLineValidation`.
+    if header_path.is_some() && check_first_n >= 0 {
+        let message = "CHECK_FIRST_N_RECORDS should no be specified when HEADER is specified";
+        picard_analysis::metrics_cli::refuse_validation("FixVcfHeader", &[message.to_string()]);
+    }
     if !output.ends_with(".vcf") && !is_compressed_vcf(&output) && !is_bcf(&output) {
         return Err("only a .vcf, .vcf.gz or .bcf OUTPUT is ported".into());
-    }
-
-    // `customCommandLineValidation`: printed after the usage, and the program exits 1.
-    if header_path.is_some() && check_first_n >= 0 {
-        eprintln!("CHECK_FIRST_N_RECORDS should no be specified when HEADER is specified");
-        std::process::exit(1);
     }
 
     let mut vcf = VcfReader::open(&input).unwrap_or_else(|exception| die(&exception));

@@ -24,6 +24,15 @@ pub enum Tool {
     TargetedPcr,
 }
 
+impl Tool {
+    fn name(self) -> &'static str {
+        match self {
+            Tool::Hs => "CollectHsMetrics",
+            Tool::TargetedPcr => "CollectTargetedPcrMetrics",
+        }
+    }
+}
+
 const PANEL_COLUMNS: [&str; 49] = [
     "TARGET_TERRITORY",
     "GENOME_SIZE",
@@ -443,15 +452,18 @@ pub fn main_for(tool: Tool) {
         }
     }
     // `customCommandLineValidation`: a per-target file is one unit's, and its GC needs bases.
+    let refuse = |message: &str| {
+        crate::metrics_cli::refuse_validation(tool.name(), &[message.to_string()]);
+    };
     if per_target_coverage.is_some() && levels != [Level::AllReads] {
-        fail("PER_TARGET_COVERAGE can be specified only when METRIC_ACCUMULATION_LEVEL is set to ALL_READS.");
+        refuse("PER_TARGET_COVERAGE can be specified only when METRIC_ACCUMULATION_LEVEL is set to ALL_READS.");
     }
     if per_target_coverage.is_some()
         && one(&args, "REFERENCE_SEQUENCE", Some("R"))
             .filter(|v| not_null(v))
             .is_none()
     {
-        fail("Must supply REFERENCE_SEQUENCE when supplying PER_TARGET_COVERAGE");
+        refuse("Must supply REFERENCE_SEQUENCE when supplying PER_TARGET_COVERAGE");
     }
     let hs = tool == Tool::Hs;
     let options = Options {
@@ -608,11 +620,7 @@ pub fn main_for(tool: Tool) {
     }
 
     let mut file = MetricsFile::new();
-    let tool_name = match tool {
-        Tool::Hs => "CollectHsMetrics",
-        Tool::TargetedPcr => "CollectTargetedPcrMetrics",
-    };
-    for header in crate::command_line::default_headers(tool_name) {
+    for header in crate::command_line::default_headers(tool.name()) {
         file.add_header(&header);
     }
     let mut histograms: Vec<(&str, &[(i64, f64)])> = Vec::new();
@@ -640,11 +648,7 @@ pub fn main_for(tool: Tool) {
         )
         .unwrap_or_else(|e| thrown(&e));
         let mut sensitivity = MetricsFile::new();
-        let tool_name = match tool {
-            Tool::Hs => "CollectHsMetrics",
-            Tool::TargetedPcr => "CollectTargetedPcrMetrics",
-        };
-        for header in crate::command_line::default_headers(tool_name) {
+        for header in crate::command_line::default_headers(tool.name()) {
             sensitivity.add_header(&header);
         }
         for row in &rows {
