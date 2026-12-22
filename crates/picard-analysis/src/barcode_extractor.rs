@@ -377,16 +377,22 @@ impl Extractor {
     }
 }
 
+/// The column a table's label names (`columnLabelIndices`): of a label given twice, the last one,
+/// as `TabbedTextFileWithHeaderParser` puts each in a map (`TabbedTextFileWithHeaderParser.java:116`).
+pub fn column_of<T: AsRef<str>>(header: &[T], label: &str) -> Option<usize> {
+    header.iter().rposition(|h| h.as_ref() == label)
+}
+
 /// `TabbedTextFileWithHeaderParser` over the barcode file, then `parseInputFile`.
 pub fn parse_input_file(
     path: &str,
     lengths: &[usize],
     messages: &mut Vec<String>,
 ) -> Vec<(String, Metric)> {
+    // `IOUtil.openFileForReading`, before any check that the file can be read.
     let text = std::fs::read_to_string(path).unwrap_or_else(|_| {
         thrown(&format!(
-            "htsjdk.samtools.SAMException: Cannot read non-existent file: file://{}",
-            reference_path(path)
+            "htsjdk.samtools.SAMException: Error opening file: {path}"
         ))
     });
     let mut lines = text.lines();
@@ -398,9 +404,9 @@ pub fn parse_input_file(
         .collect();
     // `columnLabels()` is the key set of a `HashMap`.
     let labels: Vec<String> = java_hash_order(
-        header
-            .iter()
-            .map(|h| (string_hash_code(h), h.clone()))
+        (header.iter().enumerate())
+            .filter(|(i, h)| !header[..*i].contains(h))
+            .map(|(_, h)| (string_hash_code(h), h.clone()))
             .collect(),
     );
     let mut valid: Vec<String> = labels
@@ -431,7 +437,7 @@ pub fn parse_input_file(
         Some(i) => first[..i].to_string(),
         None => first.clone(),
     };
-    let index_of = |name: &str| header.iter().position(|h| h == name);
+    let index_of = |name: &str| column_of(&header, name);
     let mut seen: Vec<String> = Vec::new();
     let mut out: Vec<(String, Metric)> = Vec::new();
     for line in lines {
@@ -599,5 +605,17 @@ impl Distance {
             "FREE" => Distance::Free,
             _ => Distance::Hamming,
         }
+    }
+}
+
+#[cfg(test)]
+mod tables {
+    /// The library parameters of Picard's own tests name `OUTPUT` twice, and mean the second.
+    #[test]
+    fn a_label_given_twice_is_its_last_column() {
+        let header = ["OUTPUT", "BARCODE_1", "OUTPUT"];
+        assert_eq!(super::column_of(&header, "OUTPUT"), Some(2));
+        assert_eq!(super::column_of(&header, "BARCODE_1"), Some(1));
+        assert_eq!(super::column_of(&header, "BARCODE_2"), None);
     }
 }

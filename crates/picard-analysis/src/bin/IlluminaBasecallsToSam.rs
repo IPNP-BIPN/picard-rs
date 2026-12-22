@@ -14,7 +14,9 @@ use htsjdk_bam::header::{ReadGroup, SamHeader};
 use htsjdk_bam::record::BamRecord;
 use htsjdk_bam::tag::{Tag, TagValue};
 use htsjdk_metrics::file::MetricsFile;
-use picard_analysis::barcode_extractor::{finalize, parse_input_file, Distance, Extractor, Metric};
+use picard_analysis::barcode_extractor::{
+    column_of, finalize, parse_input_file, Distance, Extractor, Metric,
+};
 use picard_analysis::basecalls_converter::{unexpected, ClusterData, Converter, Options};
 use picard_analysis::fingerprint::{host_path, java_hash_order, reference_path};
 use picard_analysis::illumina_files::{parse_read_structure, SegmentKind};
@@ -326,7 +328,7 @@ fn main() {
                 thrown(&format!("picard.PicardException: Column label ({column}) unrecognized.  Library params(barcode params) can only contain the columns (OUTPUT, LIBRARY_NAME, SAMPLE_ALIAS, BARCODE, BARCODE_<X> where X is a positive integer) OR two letter RG tags!"));
             }
         }
-        let column = |name: &str| header.iter().position(|h| h == name);
+        let column = |name: &str| column_of(&header, name);
         for line in lines.filter(|l| !l.is_empty()) {
             let row: Vec<&str> = line.split('\t').collect();
             let field = |name: &str| -> Option<String> {

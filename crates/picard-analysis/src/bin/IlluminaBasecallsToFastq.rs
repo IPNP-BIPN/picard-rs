@@ -14,7 +14,9 @@
 use std::io::Write;
 
 use htsjdk_metrics::file::MetricsFile;
-use picard_analysis::barcode_extractor::{finalize, parse_input_file, Distance, Extractor, Metric};
+use picard_analysis::barcode_extractor::{
+    column_of, finalize, parse_input_file, Distance, Extractor, Metric,
+};
 use picard_analysis::basecalls_converter::{unexpected, ClusterData, Converter, Options};
 use picard_analysis::fingerprint::{host_path, java_hash_order, reference_path};
 use picard_analysis::illumina_files::{parse_read_structure, SegmentKind};
@@ -445,7 +447,7 @@ fn main() {
                 missing.join(", ")
             ));
         }
-        let column = |name: &str| header.iter().position(|h| *h == name);
+        let column = |name: &str| column_of(&header, name);
         let rows: Vec<Vec<&str>> = lines
             .filter(|l| !l.is_empty())
             .map(|l| l.split('\t').collect())
