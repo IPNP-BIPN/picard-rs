@@ -147,65 +147,120 @@ use std::collections::BTreeMap;
 /// dropped with a warning rather than searched.
 pub const DEFAULT_MAX_GROUP_RATIO: i64 = 500;
 
-/// One template as the tool holds it: both ends in READ order, and where the cluster was.
+/// One template as the tool holds it: both ends in READ order, and where the cluster was. It is the
+/// bytes it has on disk, so that a run's worth of them is one allocation each.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PairedRead {
-    pub read1: Vec<u8>,
-    pub read2: Vec<u8>,
-    pub library: String,
-    pub read_group: i32,
-    pub location: Location,
-    /// `PairedReadSequenceWithBarcodes`: the three tags' `String.hashCode()`, or zero for a tag
-    /// that was not asked for or not present. They are compared for equality and nothing else.
-    pub barcodes: (i32, i32, i32),
+pub struct PairedRead(Box<[u8]>);
+
+impl PairedRead {
+    /// What comes before the bases: the length of read one, then the numbers.
+    const HEAD: usize = 31;
+
+    /// `barcodes` is `PairedReadSequenceWithBarcodes`: the three tags' `String.hashCode()`, or zero
+    /// for a tag that was not asked for or not present. They are compared for equality and nothing
+    /// else.
+    pub fn new(
+        read1: &[u8],
+        read2: &[u8],
+        read_group: i32,
+        location: Location,
+        barcodes: (i32, i32, i32),
+    ) -> PairedRead {
+        let mut bytes = Vec::with_capacity(Self::HEAD + read1.len() + read2.len());
+        bytes.extend_from_slice(&(read1.len() as u32).to_le_bytes());
+        for number in [
+            read_group, location.x, location.y, barcodes.0, barcodes.1, barcodes.2,
+        ] {
+            bytes.extend_from_slice(&number.to_le_bytes());
+        }
+        bytes.extend_from_slice(&location.tile.to_le_bytes());
+        bytes.push(u8::from(location.known));
+        bytes.extend_from_slice(read1);
+        bytes.extend_from_slice(read2);
+        PairedRead(bytes.into())
+    }
+
+    fn number(&self, at: usize) -> i32 {
+        i32::from_le_bytes(self.0[4 * at..4 * at + 4].try_into().expect("four bytes"))
+    }
+
+    /// The two ends' bases.
+    pub fn reads(&self) -> (&[u8], &[u8]) {
+        self.0[Self::HEAD..].split_at(self.number(0) as u32 as usize)
+    }
+
+    pub fn read_group(&self) -> i32 {
+        self.number(1)
+    }
+
+    fn location(&self) -> Location {
+        Location {
+            tile: i16::from_le_bytes([self.0[28], self.0[29]]),
+            x: self.number(2),
+            y: self.number(3),
+            known: self.0[30] != 0,
+        }
+    }
+
+    fn barcodes(&self) -> &[u8] {
+        &self.0[16..28]
+    }
 }
 
 /// `PairedReadComparator`: the first `seed` bases of read one, then of read two.
 ///
 /// The comparison is a BYTE SUBTRACTION in the reference, over `byte`, which is signed there. Every
 /// base is ASCII, so the sign never shows; the ordering is the unsigned one either way.
-pub fn seed_order(left: &PairedRead, right: &PairedRead, seed: usize) -> std::cmp::Ordering {
-    for index in 0..seed {
-        match left.read1[index].cmp(&right.read1[index]) {
-            std::cmp::Ordering::Equal => {}
-            other => return other,
-        }
-    }
-    for index in 0..seed {
-        match left.read2[index].cmp(&right.read2[index]) {
-            std::cmp::Ordering::Equal => {}
-            other => return other,
-        }
-    }
-    std::cmp::Ordering::Equal
+fn seed_order(left: &PairedRead, right: &PairedRead, seed: usize) -> std::cmp::Ordering {
+    let ((left1, left2), (right1, right2)) = (left.reads(), right.reads());
+    let first = left1[..seed].cmp(&right1[..seed]);
+    first.then_with(|| left2[..seed].cmp(&right2[..seed]))
 }
 
-/// `getNextGroup`: the run of pairs whose seeds equal the run's FIRST pair, which is what the sort
-/// has already put together.
-pub fn groups(pairs: &[PairedRead], seed: usize) -> Vec<std::ops::Range<usize>> {
-    let mut out = Vec::new();
-    let mut start = 0;
-    while start < pairs.len() {
-        let mut end = start + 1;
-        while end < pairs.len()
-            && same_group(
-                (&pairs[start].read1, &pairs[start].read2),
-                (&pairs[end].read1, &pairs[end].read2),
-                seed,
-            )
-        {
-            end += 1;
-        }
-        out.push(start..end);
-        start = end;
-    }
-    out
+/// The bases [`seed_order`] compares, as many as fit: all of them up to a seed of eight.
+fn seed_key(pair: &PairedRead, seed: usize) -> u128 {
+    let (read1, read2) = pair.reads();
+    let bases = read1[..seed].iter().chain(&read2[..seed]);
+    bases
+        .chain(&[0; 16])
+        .take(16)
+        .fold(0, |key, &base| key << 8 | u128::from(base))
 }
 
-/// How many pairs [`PairSorter`] holds before it spills, when `MAX_RECORDS_IN_RAM` is not given.
-/// shortcut: a fixed count (about 1 GB of 2x150 pairs), where Picard sizes it from the heap; raise
-/// it when runs of this size are too many for a whole genome.
-pub const DEFAULT_MAX_PAIRS_IN_RAM: usize = 2_000_000;
+/// A pair in its place in the order; where two are equal in it, the one of the lower run first.
+struct Keyed {
+    key: u128,
+    run: usize,
+    seed: usize,
+    pair: PairedRead,
+}
+
+impl Ord for Keyed {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        let seeds = || match self.seed {
+            0..=8 => std::cmp::Ordering::Equal,
+            seed => seed_order(&self.pair, &other.pair, seed),
+        };
+        let order = self.key.cmp(&other.key).then_with(seeds);
+        order.then(self.run.cmp(&other.run))
+    }
+}
+impl PartialOrd for Keyed {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl PartialEq for Keyed {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+impl Eq for Keyed {}
+
+/// How many pairs [`PairSorter`] holds before it spills, when `MAX_RECORDS_IN_RAM` is not given:
+/// Picard sizes it from the heap, and the order does not depend on it. Two reads of 150 bases make
+/// this about 40 MB.
+pub const DEFAULT_MAX_PAIRS_IN_RAM: usize = 100_000;
 
 /// How many runs are merged at once; past it the runs so far are merged into one first, which keeps
 /// the order since they all precede the runs still to come (as `sort_sam`'s collection does).
@@ -219,13 +274,8 @@ pub struct PairSorter {
     seed: usize,
     max_in_ram: usize,
     tmp_dir: std::path::PathBuf,
-    ram: Vec<PairedRead>,
+    ram: Vec<Keyed>,
     runs: Vec<std::fs::File>,
-}
-
-/// A pair's sort key: the first `seed` bases of each end, which compare as [`seed_order`] does.
-fn seed_key(pair: &PairedRead, seed: usize) -> Vec<u8> {
-    [&pair.read1[..seed], &pair.read2[..seed]].concat()
 }
 
 impl PairSorter {
@@ -244,17 +294,26 @@ impl PairSorter {
         if self.ram.len() == self.max_in_ram {
             self.spill()?;
         }
-        self.ram.push(pair);
+        let key = seed_key(&pair, self.seed);
+        let seed = self.seed;
+        self.ram.push(Keyed {
+            key,
+            run: 0,
+            seed,
+            pair,
+        });
         Ok(())
     }
 
     fn spill(&mut self) -> std::io::Result<()> {
-        let seed = self.seed;
-        self.ram.sort_by(|l, r| seed_order(l, r, seed));
-        let run = write_run(&self.tmp_dir, self.ram.drain(..).map(Ok))?;
+        self.ram.sort();
+        let run = write_run(
+            &self.tmp_dir,
+            self.ram.drain(..).map(|keyed| Ok(keyed.pair)),
+        )?;
         self.runs.push(run);
         if self.runs.len() == MAX_OPEN_RUNS {
-            let merged = PairMerge::new(seed, std::mem::take(&mut self.runs))?;
+            let merged = PairMerge::new(self.seed, std::mem::take(&mut self.runs))?;
             let run = write_run(&self.tmp_dir, merged)?;
             self.runs.push(run);
         }
@@ -265,15 +324,14 @@ impl PairSorter {
     pub fn into_sorted(
         mut self,
     ) -> std::io::Result<Box<dyn Iterator<Item = std::io::Result<PairedRead>>>> {
-        let seed = self.seed;
         if self.runs.is_empty() {
-            self.ram.sort_by(|l, r| seed_order(l, r, seed));
-            return Ok(Box::new(self.ram.into_iter().map(Ok)));
+            self.ram.sort();
+            return Ok(Box::new(self.ram.into_iter().map(|keyed| Ok(keyed.pair))));
         }
         if !self.ram.is_empty() {
             self.spill()?;
         }
-        Ok(Box::new(PairMerge::new(seed, self.runs)?))
+        Ok(Box::new(PairMerge::new(self.seed, self.runs)?))
     }
 }
 
@@ -298,19 +356,9 @@ fn write_run(
     std::fs::remove_file(&path)?;
     let mut out = std::io::BufWriter::new(file);
     for pair in pairs {
-        let p = pair?;
-        for bytes in [&p.read1, &p.read2, p.library.as_bytes()] {
-            out.write_all(&(bytes.len() as u32).to_le_bytes())?;
-            out.write_all(bytes)?;
-        }
-        out.write_all(&p.read_group.to_le_bytes())?;
-        out.write_all(&p.location.tile.to_le_bytes())?;
-        out.write_all(&p.location.x.to_le_bytes())?;
-        out.write_all(&p.location.y.to_le_bytes())?;
-        out.write_all(&[u8::from(p.location.known)])?;
-        for b in [p.barcodes.0, p.barcodes.1, p.barcodes.2] {
-            out.write_all(&b.to_le_bytes())?;
-        }
+        let bytes = pair?.0;
+        out.write_all(&(bytes.len() as u32).to_le_bytes())?;
+        out.write_all(&bytes)?;
     }
     let mut file = out.into_inner().map_err(|e| e.into_error())?;
     file.seek(std::io::SeekFrom::Start(0))?;
@@ -322,36 +370,11 @@ fn read_pair(reader: &mut impl std::io::BufRead) -> std::io::Result<Option<Paire
     if reader.fill_buf()?.is_empty() {
         return Ok(None);
     }
-    fn take<const N: usize>(r: &mut impl std::io::Read) -> std::io::Result<[u8; N]> {
-        let mut b = [0u8; N];
-        r.read_exact(&mut b)?;
-        Ok(b)
-    }
-    let mut bytes = || -> std::io::Result<Vec<u8>> {
-        let mut v = vec![0u8; u32::from_le_bytes(take(reader)?) as usize];
-        reader.read_exact(&mut v)?;
-        Ok(v)
-    };
-    let read1 = bytes()?;
-    let read2 = bytes()?;
-    let library = String::from_utf8(bytes()?).map_err(std::io::Error::other)?;
-    Ok(Some(PairedRead {
-        read1,
-        read2,
-        library,
-        read_group: i32::from_le_bytes(take(reader)?),
-        location: Location {
-            tile: i16::from_le_bytes(take(reader)?),
-            x: i32::from_le_bytes(take(reader)?),
-            y: i32::from_le_bytes(take(reader)?),
-            known: take::<1>(reader)?[0] != 0,
-        },
-        barcodes: (
-            i32::from_le_bytes(take(reader)?),
-            i32::from_le_bytes(take(reader)?),
-            i32::from_le_bytes(take(reader)?),
-        ),
-    }))
+    let mut length = [0; 4];
+    reader.read_exact(&mut length)?;
+    let mut bytes = vec![0; u32::from_le_bytes(length) as usize];
+    reader.read_exact(&mut bytes)?;
+    Ok(Some(PairedRead(bytes.into())))
 }
 
 /// The runs merged; of equal pairs the one from the earliest run comes first
@@ -359,26 +382,7 @@ fn read_pair(reader: &mut impl std::io::BufRead) -> std::io::Result<Option<Paire
 struct PairMerge {
     seed: usize,
     runs: Vec<std::io::BufReader<std::fs::File>>,
-    heap: std::collections::BinaryHeap<std::cmp::Reverse<(Vec<u8>, usize, Slot)>>,
-}
-
-/// A pair in the heap, ignored by its ordering: the key and the run index decide.
-struct Slot(PairedRead);
-impl PartialEq for Slot {
-    fn eq(&self, _: &Self) -> bool {
-        true
-    }
-}
-impl Eq for Slot {}
-impl PartialOrd for Slot {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for Slot {
-    fn cmp(&self, _: &Self) -> std::cmp::Ordering {
-        std::cmp::Ordering::Equal
-    }
+    heap: std::collections::BinaryHeap<std::cmp::Reverse<Keyed>>,
 }
 
 impl PairMerge {
@@ -396,8 +400,15 @@ impl PairMerge {
 
     fn refill(&mut self, run: usize) -> std::io::Result<()> {
         if let Some(pair) = read_pair(&mut self.runs[run])? {
-            let key = seed_key(&pair, self.seed);
-            self.heap.push(std::cmp::Reverse((key, run, Slot(pair))));
+            let seed = self.seed;
+            let key = seed_key(&pair, seed);
+            let keyed = Keyed {
+                key,
+                run,
+                seed,
+                pair,
+            };
+            self.heap.push(std::cmp::Reverse(keyed));
         }
         Ok(())
     }
@@ -407,7 +418,7 @@ impl Iterator for PairMerge {
     type Item = std::io::Result<PairedRead>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        let std::cmp::Reverse((_, run, Slot(pair))) = self.heap.pop()?;
+        let std::cmp::Reverse(Keyed { run, pair, .. }) = self.heap.pop()?;
         Some(self.refill(run).map(|()| pair))
     }
 }
@@ -456,11 +467,11 @@ pub fn search_duplicates(
             if claimed[right] {
                 continue;
             }
-            let same_barcodes = !use_barcodes || group[left].barcodes == group[right].barcodes;
+            let same_barcodes = !use_barcodes || group[left].barcodes() == group[right].barcodes();
             if same_barcodes
                 && matches(
-                    (&group[left].read1, &group[left].read2),
-                    (&group[right].read1, &group[right].read2),
+                    group[left].reads(),
+                    group[right].reads(),
                     seed,
                     max_diff_rate,
                     max_read_length,
@@ -482,8 +493,8 @@ pub fn search_duplicates(
         let ends: Vec<ReadEnds> = dupes
             .iter()
             .map(|index| ReadEnds {
-                location: group[*index].location,
-                read_group: group[*index].read_group,
+                location: group[*index].location(),
+                read_group: group[*index].read_group(),
                 ..ReadEnds {
                     library: "".into(),
                     read1_reference_index: -1,
@@ -530,30 +541,34 @@ mod sorter_tests {
                     .wrapping_mul(6364136223846793005)
                     .wrapping_add(1442695040888963407);
                 let base = |s: u64| b"ACGT"[(s % 4) as usize];
-                PairedRead {
-                    read1: vec![base(state >> 33), base(state >> 40), b'A', b'C'],
-                    read2: vec![base(state >> 50), b'T', b'G', b'G'],
-                    library: format!("lib{}", i % 3),
-                    read_group: i % 5,
-                    location: Location {
+                PairedRead::new(
+                    &[base(state >> 33), base(state >> 40), b'A', b'C'].repeat(3),
+                    &[base(state >> 50), b'T', b'G', b'G'].repeat(3),
+                    i % 5,
+                    Location {
                         tile: (i % 7) as i16,
                         x: i,
                         y: -i,
                         known: i % 2 == 0,
                     },
-                    barcodes: (i, i + 1, -i),
-                }
+                    (i, i + 1, -i),
+                )
             })
             .collect();
-        let mut expected = pairs.clone();
-        expected.sort_by(|l, r| seed_order(l, r, 2));
-        for max_in_ram in [1, 7, 499, 500, 10_000] {
-            let mut sorter = PairSorter::new(2, max_in_ram, std::env::temp_dir());
-            for pair in pairs.clone() {
-                sorter.add(pair).unwrap();
+        assert_eq!(pairs[7].reads().1.len(), 12);
+        assert_eq!((pairs[7].read_group(), pairs[7].location().y), (2, -7));
+        for seed in [2, 11] {
+            let mut expected = pairs.clone();
+            expected.sort_by(|l, r| seed_order(l, r, seed));
+            for max_in_ram in [1, 7, 499, 500, 10_000] {
+                let mut sorter = PairSorter::new(seed, max_in_ram, std::env::temp_dir());
+                for pair in pairs.clone() {
+                    sorter.add(pair).unwrap();
+                }
+                let got: Vec<PairedRead> =
+                    sorter.into_sorted().unwrap().map(Result::unwrap).collect();
+                assert_eq!(got, expected, "seed {seed} max_in_ram {max_in_ram}");
             }
-            let got: Vec<PairedRead> = sorter.into_sorted().unwrap().map(Result::unwrap).collect();
-            assert_eq!(got, expected, "max_in_ram {max_in_ram}");
         }
     }
 }

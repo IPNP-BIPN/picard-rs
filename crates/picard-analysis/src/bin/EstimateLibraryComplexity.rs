@@ -142,7 +142,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut records_read: i64 = 0;
 
     for input in &inputs {
-        let (header, records) = picard_analysis::bam_stream::Input::open(input)?.into_parts();
+        let mut opened = picard_analysis::bam_stream::Input::open(input)?;
+        if !use_barcodes {
+            opened = opened.keeping_tags(&[b"RG"]);
+        }
+        let (header, records) = opened.into_parts();
         all_read_groups.extend(read_groups(&header));
 
         // `pendingByName`, which pairs the two ends however far apart they lie.
@@ -156,8 +160,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         let mut pending: foldhash::HashMap<String, Pending> = foldhash::HashMap::default();
 
-        for record in records {
-            let record = &record;
+        let mut records = records.lend();
+        while let Some(record) = records.next_record() {
             if record.flags & READ_PAIRED_FLAG == 0 {
                 continue;
             }
@@ -236,22 +240,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if fresh {
                 pending.insert(record.read_name.clone(), entry);
             } else if entry.read1.is_some() && entry.read2.is_some() && entry.quality_ok {
-                let library = if entry.read_group == -1 {
-                    "Unknown".to_string()
-                } else {
-                    all_read_groups[entry.read_group as usize]
-                        .1
-                        .clone()
-                        .unwrap_or_else(|| "Unknown".to_string())
-                };
-                pairs.add(PairedRead {
-                    read1: entry.read1.take().expect("read one"),
-                    read2: entry.read2.take().expect("read two"),
-                    library,
-                    read_group: entry.read_group,
-                    location: entry.location,
-                    barcodes: entry.barcodes,
-                })?;
+                pairs.add(PairedRead::new(
+                    &entry.read1.take().expect("read one"),
+                    &entry.read2.take().expect("read two"),
+                    entry.read_group,
+                    entry.location,
+                    entry.barcodes,
+                ))?;
             }
         }
     }
@@ -267,18 +262,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         (records_read / 2) / 4i64.saturating_pow((seed as u32).saturating_mul(2)).max(1),
     );
 
-    let mut histograms: JavaHashMap<LibraryHistograms> = JavaHashMap::new();
+    // A read group's library is a number into `names`, the first being that of no group.
+    let mut names = vec!["Unknown"];
+    let library_of_group: Vec<usize> = all_read_groups
+        .iter()
+        .map(|(_, library)| {
+            let name = library.as_deref().unwrap_or("Unknown");
+            names.iter().position(|n| *n == name).unwrap_or_else(|| {
+                names.push(name);
+                names.len() - 1
+            })
+        })
+        .collect();
+    let library_of = |pair: &PairedRead| {
+        usize::try_from(pair.read_group()).map_or(0, |group| library_of_group[group])
+    };
+    let mut histograms: JavaHashMap<usize> = JavaHashMap::new();
+    let mut by_number = vec![LibraryHistograms::default(); names.len()];
     // The groups are runs of the sorted stream, each held alone, as `doWork`'s `group` list.
     let mut group: Vec<PairedRead> = Vec::new();
     while let Some(first) = sorted.next() {
         group.clear();
         group.push(first?);
         while let Some(Ok(next)) = sorted.peek() {
-            if !same_group(
-                (&group[0].read1, &group[0].read2),
-                (&next.read1, &next.read2),
-                seed,
-            ) {
+            if !same_group(group[0].reads(), next.reads(), seed) {
                 break;
             }
             group.push(sorted.next().expect("peeked")?);
@@ -289,26 +296,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         // `splitByLibrary`, whose map is a `HashMap`: the libraries of one group are searched in
         // that map's order, which is the order their names hash into.
-        let mut by_library: JavaHashMap<Vec<usize>> = JavaHashMap::new();
-        for (index, pair) in group.iter().enumerate() {
-            match by_library.remove(&pair.library) {
-                Some(mut existing) => {
-                    existing.push(index);
-                    by_library.put(&pair.library, existing);
-                }
-                None => by_library.put(&pair.library, vec![index]),
+        let mut by_library: Vec<(usize, Vec<&PairedRead>)> = Vec::new();
+        for pair in &group {
+            let library = library_of(pair);
+            match by_library.iter_mut().find(|(number, _)| *number == library) {
+                Some((_, members)) => members.push(pair),
+                None => by_library.push((library, vec![pair])),
             }
         }
-        let libraries: Vec<(String, Vec<usize>)> = by_library
-            .iter()
-            .map(|(name, members)| (name.to_string(), members.clone()))
-            .collect();
-        for (library, members) in libraries {
-            if !histograms.contains_key(&library) {
-                histograms.put(&library, LibraryHistograms::default());
+        if by_library.len() > 1 {
+            let mut order: JavaHashMap<usize> = JavaHashMap::new();
+            for (at, (library, _)) in by_library.iter().enumerate() {
+                order.put(names[*library], at);
             }
-            let mut entry = histograms.remove(&library).expect("the library");
-            let sequences: Vec<&PairedRead> = members.iter().map(|index| &group[*index]).collect();
+            let mut members: Vec<_> = by_library.into_iter().map(Some).collect();
+            by_library = order
+                .iter()
+                .filter_map(|(_, &at)| members[at].take())
+                .collect();
+        }
+        for (library, sequences) in by_library {
+            if !histograms.contains_key(names[library]) {
+                histograms.put(names[library], library);
+            }
             search_duplicates(
                 &sequences,
                 seed,
@@ -319,9 +329,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     max_set_size: max_optical_set_size,
                 },
                 use_barcodes,
-                &mut entry,
+                &mut by_number[library],
             );
-            histograms.put(&library, entry);
         }
     }
 
@@ -331,13 +340,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     // `for (final String library : duplicationHistosByLibrary.keySet())`: the rows and the
     // histogram columns come out in the map's own order, not in the order the libraries were met.
-    let libraries: Vec<(String, LibraryHistograms)> = histograms
-        .iter()
-        .map(|(name, value)| (name.to_string(), value.clone()))
-        .collect();
     let mut rows: Vec<DuplicationMetrics> = Vec::new();
     let mut out_histograms: Vec<OutHistogram> = Vec::new();
-    for (library, entry) in &libraries {
+    for (library, &number) in histograms.iter() {
+        let entry = &by_number[number];
         let bins: Vec<(i64, i64, i64)> = entry
             .duplication
             .iter()
@@ -345,7 +351,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .collect();
         let computed = metrics(&bins, min_group_count);
         rows.push(DuplicationMetrics {
-            library: library.clone(),
+            library: library.to_string(),
             read_pairs_examined: computed.read_pairs_examined,
             read_pair_duplicates: computed.read_pair_duplicates,
             read_pair_optical_duplicates: computed.read_pair_optical_duplicates,
@@ -353,7 +359,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
         out_histograms.push(OutHistogram {
             bin_label: "duplication_group_count".to_string(),
-            value_label: library.clone(),
+            value_label: library.to_string(),
             key_class: "java.lang.Integer".to_string(),
             bins: entry
                 .duplication
