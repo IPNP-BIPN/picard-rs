@@ -115,7 +115,7 @@
 //!   additions as the Java's `for` loops (`sum(int[])` and the totals in
 //!   `calculateDropoutMetrics`), not a compensated stream sum.
 
-use crate::base_class::count;
+use crate::base_class::{any, count};
 use crate::fasta_records::Stretch;
 use htsjdk_bam::sequence::bases_equal;
 use htsjdk_metrics::file::{MetricBean, Value};
@@ -313,7 +313,9 @@ pub fn calculate_ref_windows_by_gc(
     let last_window_start = length.saturating_sub(window_size);
     let mut state = CalculateGcState::default();
     let mut uncounted = Vec::new();
-    let mut bases = Vec::new();
+    let (mut bases, mut is_gc) = (Vec::new(), Vec::new());
+    // The windows by how many of their bases are a G or a C.
+    let mut by_count = vec![0; window_size + 1];
     for from in (0..length).step_by(PIECE) {
         let to = length.min(from + PIECE);
         read(from..length.min(to + window_size), &mut bases);
@@ -323,12 +325,38 @@ pub fn calculate_ref_windows_by_gc(
             let places = (from..).zip(own).filter(|(_, b)| odd.contains(b));
             uncounted.extend(places.map(|(at, _)| at));
         }
+        let no_calls = any(&bases, |b| b == b'N' || odd.contains(&b));
         for i in from.max(1)..to.min(last_window_start) {
             let at = i - from;
             let gc_bin = calculate_gc(&bases, at, at + window_size, &mut state);
             if gc_bin != -1 {
                 windows_by_gc[gc_bin as usize] += 1;
             }
+            if no_calls {
+                continue;
+            }
+            // The rest of the piece only slides over the letters of bases, whose no-calls stay as
+            // many as they are.
+            let left = to.min(last_window_start) - i - 1;
+            is_gc.clear();
+            is_gc.extend(
+                bases[at..]
+                    .iter()
+                    .map(|&b| u8::from(b == b'G' || b == b'C')),
+            );
+            let mut count = state.gc_count as usize;
+            for (&new, &prior) in is_gc[window_size..][..left].iter().zip(&is_gc) {
+                count = count + usize::from(new) - usize::from(prior);
+                by_count[count] += i32::from(gc_bin != -1);
+            }
+            state.gc_count = count as i32;
+            state.prior_base = bases[at + left];
+            break;
+        }
+    }
+    for (count, windows) in by_count.into_iter().enumerate() {
+        if windows > 0 {
+            windows_by_gc[count * 100 / window_size] += windows;
         }
     }
     WindowGcs {
@@ -455,7 +483,22 @@ mod tests {
                 b"ACGTacgtNNnRY.GC"[(state >> 16) as usize % 16]
             })
             .collect();
-        for (bases, window) in [(&bases[..], 10), (&bases[..], 100), (&bases[..50], 100)] {
+        // Pieces of letters alone, after one with a few no-calls of either kind and before one.
+        let mut letters = bases.repeat(6);
+        letters.retain(|b| b"ACGTacgtRYn".contains(b));
+        let no_call = |b: &mut u8| *b = if *b == b'n' { b'A' } else { *b };
+        letters.iter_mut().for_each(no_call);
+        for at in [50, 60, 70, 80, 90, 95, 40_000, 850_000] {
+            letters[at..at + 2].copy_from_slice(b".N");
+        }
+        assert!(letters.len() > 4 << 18);
+        for (bases, window) in [
+            (&bases[..], 10),
+            (&bases[..], 100),
+            (&bases[..50], 100),
+            (&letters[..], 100),
+            (&letters[..], 7),
+        ] {
             let last = bases.len().saturating_sub(window);
             let all = calculate_all_gcs(&bases.to_ascii_uppercase(), last, window);
             let (windows, one) = by_gc(bases, window);
