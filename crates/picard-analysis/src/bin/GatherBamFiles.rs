@@ -17,7 +17,7 @@ use htsjdk_bam::header::SamHeader;
 use htsjdk_bam::record::BamRecord;
 use htsjdk_bam::sam_file::read_sam;
 use picard_analysis::gather_bam_files::gather_bam_files_to;
-use picard_analysis::stream_output::{write_side_files, Output};
+use picard_analysis::stream_output::{index_path, write_side_files, Output};
 
 /// `IOUtil.unrollFiles(inputs, ".bam", ".sam", ".cram")`.
 fn unroll(inputs: &[String]) -> std::io::Result<Vec<String>> {
@@ -98,7 +98,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let _ = std::fs::remove_file(&output);
             return Err(e.into());
         }
-        return write_side_files(&output);
+        return write_side_files(&output, &index_path(&output));
     }
 
     let (header, _) = read_any(&inputs[0])?;

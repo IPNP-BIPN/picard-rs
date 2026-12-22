@@ -85,7 +85,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }),
     };
     match copied {
-        Ok(()) => picard_analysis::stream_output::write_side_files(&output),
+        Ok(()) => {
+            picard_analysis::stream_output::write_side_files(&output, &format!("{output}.bai"))
+        }
         Err(AddCommentsError::NewlineInComment) => refuse("Comments can not contain a new line"),
         Err(AddCommentsError::Reheader(ReheaderError::Write(e))) => Err(e.into()),
         Err(other) => Err(format!("{other:?}").into()),

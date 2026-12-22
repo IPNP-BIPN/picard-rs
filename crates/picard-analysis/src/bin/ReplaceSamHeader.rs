@@ -34,7 +34,7 @@ use htsjdk_bam::header::SamHeader;
 use htsjdk_bam::text_parse::ValidationStringency;
 use picard_analysis::args::arg;
 use picard_analysis::bam_stream::Input;
-use picard_analysis::stream_output::Output;
+use picard_analysis::stream_output::{write_side_files, Output};
 
 /// Read a SAM or BAM, told apart by the gzip magic as `SamReaderFactory` tells them apart: whether
 /// it is a BAM, and the input, its records not validated.
@@ -176,8 +176,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // writable and that its last block is a valid one, compares the sort orders on the header
     // alone, and copies the record blocks without inflating them. Anything else, and a header that
     // does not read, takes the whole read below.
-    // shortcut: CREATE_INDEX=true still re-encodes, to index as it writes; index the copy instead
-    // once there is a streaming indexer.
     if is_bam(&input)? {
         let replacement = replacement_header(&header_path)?;
         check_writable(&input);
@@ -190,11 +188,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             );
             std::process::exit(1);
         }
-        if !create_index {
-            if let Some(input_header) = picard_analysis::bam_stream::header_only(&input) {
-                check_sort_order(&input_header, &replacement);
-                return block_copy(&input, &output, &replacement);
-            }
+        if let Some(input_header) = picard_analysis::bam_stream::header_only(&input) {
+            check_sort_order(&input_header, &replacement);
+            block_copy(&input, &output, &replacement)?;
+            return write_side_files(&output, &format!("{output}.bai"));
         }
     }
 
@@ -220,8 +217,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     for record in records {
         out.write(&record)?;
     }
-    // `reheaderBamFile` is handed CREATE_INDEX, and the writer factory indexes a coordinate-sorted
-    // BAM only.
+    // The writer factory indexes a coordinate-sorted BAM only.
     out.finish(
         create_index,
         create_index && sort_order(&replacement) == "coordinate",

@@ -8,10 +8,10 @@ const SAM: &str = "@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:chr1\tLN:1000\n\
     r1\t99\tchr1\t100\t60\t4M\t=\t200\t104\tACGT\tIIII\tOQ:Z:5555\n\
     r1\t147\tchr1\t200\t60\t4M\t=\t100\t-104\tACGT\tIIII\tOQ:Z:5555\n";
 
-/// Runs `binary` from `input` to `output` in `dir`, and says whether each of the two is there. The
+/// Runs `binary` from `input` to `output` in `dir`, and lists what it left beside the output. A
 /// digest is thirty-two digits of the output's bytes, without a newline
 /// (Md5CalculatingOutputStream.java:113).
-fn beside(binary: &str, dir: &Path, input: &str, output: &str, more: &[&str]) -> (bool, bool) {
+fn beside(binary: &str, dir: &Path, input: &str, output: &str, more: &[&str]) -> Vec<String> {
     use md5::Digest;
     let file = |name: &str| dir.join(name).display().to_string();
     let mut argv = vec![
@@ -27,11 +27,14 @@ fn beside(binary: &str, dir: &Path, input: &str, output: &str, more: &[&str]) ->
         let expected: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
         assert_eq!(*digest, expected);
     }
-    let index = file(&output.replace(".bam", ".bai"));
-    (
-        digest.is_some(),
-        index != file(output) && Path::new(&index).exists(),
-    )
+    let stem = output.split('.').next().unwrap();
+    let names = std::fs::read_dir(dir).unwrap();
+    let mut names: Vec<String> = names
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .filter(|name| name.starts_with(&format!("{stem}.")) && name != output)
+        .collect();
+    names.sort();
+    names
 }
 
 fn directory(name: &str) -> std::path::PathBuf {
@@ -50,52 +53,43 @@ fn reverting_the_original_qualities_writes_both_unless_refused() {
         let tool = env!("CARGO_BIN_EXE_RevertOriginalBaseQualitiesAndAddMateCigar");
         beside(tool, &dir, "in.sam", output, more)
     };
-    assert_eq!(run("both.bam", &[]), (true, true));
-    assert!(run("text.sam", &[]).0);
+    assert_eq!(run("both.bam", &[]), ["both.bai", "both.bam.md5"]);
+    assert_eq!(run("text.sam", &[]), ["text.sam.md5"]);
     let refused = ["CREATE_INDEX=false", "CREATE_MD5_FILE=false"];
-    assert_eq!(run("alone.bam", &refused), (false, false));
+    assert!(run("alone.bam", &refused).is_empty());
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
-/// The tools that do not write through `Output`, which wrote the output alone: the two that copy a
-/// BAM's blocks (AddCommentsToBam.java:69, GatherBamFiles.java:106) and SortSam, whose writer
-/// takes the digest from the command line (CommandLineProgram.java:237).
+/// The tools that do not write through `Output`, which wrote the output alone: those that copy a
+/// BAM's blocks, whose index is named otherwise when it is reheadered (BamFileIoUtils.java:173,
+/// 219), and SortSam, whose writer takes the digest from the command line
+/// (CommandLineProgram.java:237).
 #[test]
 fn a_copied_or_sorted_bam_has_both_when_asked() {
     let dir = directory("copied");
     let asked = ["CREATE_INDEX=true", "CREATE_MD5_FILE=true"];
+    let run = |binary: &str, input: &str, output: &str, more: &[&str]| {
+        beside(binary, &dir, input, output, &[more, &asked].concat())
+    };
     let sort = env!("CARGO_BIN_EXE_SortSam");
-    let coordinate = ["SORT_ORDER=coordinate", asked[0], asked[1]];
-    let sorted = beside(sort, &dir, "in.sam", "in.bam", &coordinate);
-    assert_eq!(sorted, (true, true));
-    assert!(
-        beside(
-            sort,
-            &dir,
-            "in.sam",
-            "text.sam",
-            &["SORT_ORDER=queryname", asked[1]]
-        )
-        .0
-    );
+    let sorted = run(sort, "in.sam", "in.bam", &["SORT_ORDER=coordinate"]);
+    assert_eq!(sorted, ["in.bai", "in.bam.md5", "in.sam"]);
+    let text = run(sort, "in.sam", "text.sam", &["SORT_ORDER=queryname"]);
+    assert_eq!(text, ["text.sam.md5"]);
+
     let gather = env!("CARGO_BIN_EXE_GatherBamFiles");
-    assert_eq!(
-        beside(gather, &dir, "in.bam", "copied.bam", &asked),
-        (true, true)
-    );
-    assert_eq!(
-        beside(gather, &dir, "in.sam", "written.bam", &asked),
-        (true, true)
-    );
-    assert_eq!(
-        beside(gather, &dir, "in.bam", "alone.bam", &[]),
-        (false, false)
-    );
+    let copied = run(gather, "in.bam", "copied.bam", &[]);
+    assert_eq!(copied, ["copied.bai", "copied.bam.md5"]);
+    let written = run(gather, "in.sam", "written.bam", &[]);
+    assert_eq!(written, ["written.bai", "written.bam.md5"]);
+    assert!(beside(gather, &dir, "in.bam", "alone.bam", &[]).is_empty());
+
     let comment = env!("CARGO_BIN_EXE_AddCommentsToBam");
-    let commented = ["COMMENT=x", asked[0], asked[1]];
-    assert_eq!(
-        beside(comment, &dir, "in.bam", "commented.bam", &commented),
-        (true, true)
-    );
+    let commented = run(comment, "in.bam", "commented.bam", &["COMMENT=x"]);
+    assert_eq!(commented, ["commented.bam.bai", "commented.bam.md5"]);
+    let replace = env!("CARGO_BIN_EXE_ReplaceSamHeader");
+    let header = format!("HEADER={}", dir.join("in.sam").display());
+    let replaced = run(replace, "in.bam", "replaced.bam", &[&header]);
+    assert_eq!(replaced, ["replaced.bam.bai", "replaced.bam.md5"]);
     std::fs::remove_dir_all(&dir).unwrap();
 }

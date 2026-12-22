@@ -486,15 +486,16 @@ impl Drop for Output {
 }
 
 /// What `CREATE_INDEX` and `CREATE_MD5_FILE` leave beside a BAM whose blocks were copied
-/// (BamFileIoUtils.java:166, 210): the digest, and the index, read back from the file, unless
-/// `BAMIndexer` refuses the header's order.
-pub fn write_side_files(path: &str) -> Result<(), Box<dyn std::error::Error>> {
+/// (BamFileIoUtils.java:166, 205): the digest, and the index, read back from the file, unless
+/// `BAMIndexer` refuses the header's order. A gathered BAM's index is [`index_path`], and a
+/// reheadered one's has `.bai` after the whole name.
+pub fn write_side_files(path: &str, index_path: &str) -> Result<(), Box<dyn std::error::Error>> {
     use crate::{bam_stream::header_only, cram_output, metrics_cli::sort_order};
     let taken = |header| matches!(sort_order(&header), "coordinate" | "unsorted");
     if cram_output::create_index_argument() && header_only(path).is_some_and(taken) {
         let bam = io::BufReader::with_capacity(1 << 20, File::open(path)?);
         let index = build_bam_index_from(bam).map_err(|e| format!("{e:?}"))?;
-        std::fs::write(index_path(path), index)?;
+        std::fs::write(index_path, index)?;
     }
     Ok(cram_output::write_digest(path)?)
 }
