@@ -149,10 +149,6 @@ fn set_tag(rec: &mut BamRecord, name: &[u8; 2], value: Option<TagValue>) {
     }
 }
 
-fn tag_name(tag: &Tag) -> String {
-    tag.to_string()
-}
-
 /// `getAlignmentStart()` through the end, `getAlignmentEnd()`.
 fn alignment_end(rec: &BamRecord) -> i32 {
     rec.alignment_end()
@@ -1229,8 +1225,8 @@ struct Settings {
 }
 
 /// `isReservedTag`.
-fn is_reserved_tag(tag: &str) -> bool {
-    let first = tag.chars().next().unwrap_or(' ');
+fn is_reserved_tag(tag: [u8; 2]) -> bool {
+    let first = char::from(tag[0]);
     first.is_lowercase() || matches!(first, 'X' | 'Y' | 'Z')
 }
 
@@ -1276,12 +1272,13 @@ impl Merger<'_> {
         // Every tag of the alignment goes in: the list takes each at a binary search, where a
         // block would be copied whole for each one.
         let _ = rec.tags.len();
-        for (tag, value) in alignment.tags.iter() {
-            let name = tag_name(tag);
-            if (!is_reserved_tag(&name) || self.settings.retain.contains(&name))
-                && !self.settings.remove.contains(&name)
+        for (tag, value) in alignment.tags.decoded().into_owned() {
+            let name = tag.name();
+            let among = |tags: &[String]| tags.iter().any(|tag| tag.as_bytes() == name);
+            if (!is_reserved_tag(name) || among(&self.settings.retain))
+                && !among(&self.settings.remove)
             {
-                rec.tags.insert(*tag, value.clone());
+                rec.tags.insert(tag, value);
             }
         }
         set_flag(rec, UNMAPPED, is_unmapped(alignment));
@@ -1489,6 +1486,8 @@ impl Merger<'_> {
     fn maybe_set_pg_tag(&self, rec: &mut BamRecord) {
         if let Some(id) = &self.program_id {
             if self.settings.add_pg_tag {
+                // The list is made for the alignment's tags in any case.
+                let _ = rec.tags.len();
                 set_tag(rec, b"PG", Some(TagValue::Str(id.clone())));
             }
         }
@@ -1889,28 +1888,26 @@ fn merge_pass(
             let hits = next_aligned.take().expect("matched");
             let clone = hits.num_hits() > 1 || hits.has_supplemental_hits();
             let contaminant = settings.unmap_contaminants && merger.is_contaminant(&hits)?;
+            // The read itself where one alignment is all it goes to.
+            let copy_of = |rec: &mut BamRecord| {
+                if clone {
+                    rec.clone()
+                } else {
+                    std::mem::take(rec)
+                }
+            };
             if flag(&rec, PAIRED) {
-                let second_original = second_of_pair.clone().expect("paired");
+                let mut second = second_of_pair.take().expect("paired");
                 let mut r1_primary: Option<BamRecord> = None;
                 let mut r2_primary: Option<BamRecord> = None;
-                let mut reused_first = Some(rec.clone());
-                let mut reused_second = Some(second_original.clone());
                 for i in 0..hits.num_hits() {
                     let first_aligned = hits.first_of_pair(i);
                     let second_aligned = hits.second_of_pair(i);
                     let is_primary = first_aligned
                         .is_some_and(|r| !is_secondary_or_supplementary(r))
                         || second_aligned.is_some_and(|r| !is_secondary_or_supplementary(r));
-                    let (mut first_out, mut second_out) = if clone {
-                        (rec.clone(), second_original.clone())
-                    } else {
-                        (
-                            reused_first.take().unwrap_or_else(|| rec.clone()),
-                            reused_second
-                                .take()
-                                .unwrap_or_else(|| second_original.clone()),
-                        )
-                    };
+                    let mut first_out = copy_of(&mut rec);
+                    let mut second_out = copy_of(&mut second);
                     merger.transfer_to_pair(
                         &mut first_out,
                         &mut second_out,
@@ -1919,7 +1916,7 @@ fn merge_pass(
                         aligned_header,
                         contaminant,
                     )?;
-                    if is_primary {
+                    if is_primary && hits.has_supplemental_hits() {
                         r1_primary = Some(first_out.clone());
                         r2_primary = Some(second_out.clone());
                     }
@@ -1936,7 +1933,7 @@ fn merge_pass(
                     } else {
                         &hits.supplemental_second
                     };
-                    let source = if is_read1 { &rec } else { &second_original };
+                    let source = if is_read1 { &rec } else { &second };
                     let mate_primary = if is_read1 { &r2_primary } else { &r1_primary };
                     for supplemental in supplementals {
                         let mut out = source.clone();
@@ -1971,7 +1968,7 @@ fn merge_pass(
                             describe(fragment, aligned_header)
                         )));
                     }
-                    let mut out = rec.clone();
+                    let mut out = copy_of(&mut rec);
                     let is_primary = !is_secondary_or_supplementary(fragment);
                     merger.transfer_to_fragment(&mut out, fragment, aligned_header, contaminant)?;
                     if !is_unmapped(&out) || is_primary {
