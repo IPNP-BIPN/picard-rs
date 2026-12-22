@@ -481,7 +481,8 @@ impl DbSnpMask {
             if line.starts_with('#') || line.is_empty() {
                 return;
             }
-            let f: Vec<&str> = line.splitn(9, '\t').collect();
+            // The fixed columns, of which the last asked for is FILTER.
+            let f: Vec<&str> = crate::vcf_io::fields(line, b'\t').take(7).collect();
             if f.len() < 5 {
                 return;
             }

@@ -42,7 +42,7 @@ use picard_analysis::liftover_vcf::LineSpool;
 use picard_analysis::metrics_cli::{absolute, Args};
 use picard_analysis::sort_sam::DEFAULT_MAX_RECORDS_IN_RAM;
 use picard_analysis::vcf_io::{
-    add_other_meta_data_line, die, is_bcf, log_error, parse_sam_dictionary,
+    add_other_meta_data_line, cut, die, fields, is_bcf, log_error, parse_sam_dictionary,
     set_sequence_dictionary, Record, Sequence, VcfReader, VcfWriter, WriteError,
 };
 
@@ -398,18 +398,20 @@ fn lift_line(
         name: None,
     };
     let (target, there) = lift(&source)?;
-    let mut columns = raw.splitn(8, '\t').skip(2);
-    let fixed: [&str; 5] = std::array::from_fn(|_| columns.next().unwrap_or_default());
-    let [id, reference, alternates, qual, filter] = fixed;
-    let rest = columns.next()?;
-    let info = rest.split('\t').next()?;
+    // From the contig to the filter.
+    let (mut fixed, mut rest) = ([""; 7], raw);
+    for column in &mut fixed {
+        (*column, rest) = cut(rest, b'\t')?;
+    }
+    let [_, _, id, reference, alternates, qual, filter] = fixed;
+    let info = cut(rest, b'\t').map_or(rest, |(info, _)| info);
     let changed = |field: &str| {
-        let key = field.split_once('=').map_or(field, |(key, _)| key);
+        let key = cut(field, b'=').map_or(field, |(key, _)| key);
         [END_KEY, SWAPPED_ALLELES, REV_COMPED_ALLELES].contains(&key)
     };
     if target.negative_strand
         || !there.eq_ignore_ascii_case(reference)
-        || info.split(';').any(changed)
+        || fields(info, b';').any(changed)
     {
         return None;
     }

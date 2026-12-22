@@ -1030,7 +1030,7 @@ pub fn read_to_string(path: &str) -> std::io::Result<String> {
         bytes
     };
     // htsjdk's readers replace what does not decode; see `utf8_at`.
-    Ok(String::from_utf8_lossy(&bytes).into_owned())
+    Ok(String::from_utf8(bytes).unwrap_or_else(|e| lossy(e.as_bytes()).into_owned()))
 }
 
 /// A VCF's text, inflated when the file is gzip, which `VCFFileReader` reads whatever its name.
@@ -1043,7 +1043,7 @@ pub fn read_text(path: &str) -> Result<String, String> {
         bytes
     };
     // htsjdk's readers replace what does not decode; see `utf8_at`.
-    Ok(String::from_utf8_lossy(&bytes).into_owned())
+    Ok(String::from_utf8(bytes).unwrap_or_else(|e| lossy(e.as_bytes()).into_owned()))
 }
 
 /// `VCFFileReader.isBCF` and `VariantContextWriterBuilder.isBCF`: the name decides, not the bytes.
@@ -1214,7 +1214,7 @@ pub fn each_line(path: &str, mut on: impl FnMut(&str)) -> std::io::Result<()> {
     let mut lines = Lines::open(path)?;
     let mut line = Vec::new();
     while lines.read(&mut line).map_err(std::io::Error::other)? {
-        on(without_terminator(&String::from_utf8_lossy(&line)));
+        on(without_terminator(&lossy(&line)));
         line.clear();
     }
     Ok(())
@@ -1297,16 +1297,18 @@ fn latin1_len(text: &str) -> usize {
     }
 }
 
+/// `String::from_utf8_lossy`, the strict check first: it is the faster of the two on the valid text
+/// nearly all of it is.
+pub fn lossy(text: &[u8]) -> std::borrow::Cow<'_, str> {
+    std::str::from_utf8(text).map_or_else(|_| String::from_utf8_lossy(text), Into::into)
+}
+
 /// One line's text as htsjdk's line readers decode it: with the platform charset, UTF-8, through
 /// an `InputStreamReader` for a plain VCF and `ByteArrayOutputStream.toString()` for a block
 /// compressed one, both of which replace a sequence that does not decode with U+FFFD rather than
 /// throw. So a VCF with a bad byte reads on, and fails, if at all, as its text then fails.
 fn utf8_at(line: &[u8], _offset: u64) -> Result<std::borrow::Cow<'_, str>, String> {
-    // The strict check first: it is the faster of the two on the valid text nearly every line is.
-    Ok(match std::str::from_utf8(line) {
-        Ok(text) => std::borrow::Cow::Borrowed(text),
-        Err(_) => String::from_utf8_lossy(line),
-    })
+    Ok(lossy(line))
 }
 
 /// `str::lines`' line: without its `\n`, and without a `\r` before that.
@@ -2024,7 +2026,7 @@ impl TextSource {
                     // last, which is the one after the record handed out.
                     self.decoded |= record.raw.is_none();
                     if let Some(source) = self.genotypes.as_ref().filter(|_| self.decoded) {
-                        let text = String::from_utf8_lossy(&self.line);
+                        let text = lossy(&self.line);
                         source.advance(self.line_number, without_terminator(&text));
                     }
                     return Some(Ok(record));
