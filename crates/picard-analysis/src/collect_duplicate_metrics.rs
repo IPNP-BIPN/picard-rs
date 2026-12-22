@@ -7,7 +7,17 @@
 //! `picard.sam.DuplicationMetrics` and
 //! `picard.sam.markduplicates.util.AbstractMarkDuplicatesCommandLineProgram` in Picard 3.4.0.
 
+use htsjdk_bam::header::SamHeader;
+
+use crate::bam_stream::AsRead;
 use crate::jumping_library::estimate_library_size;
+
+const READ_PAIRED: u16 = 0x1;
+const READ_UNMAPPED: u16 = 0x4;
+const MATE_UNMAPPED: u16 = 0x8;
+const SECONDARY: u16 = 0x100;
+const DUPLICATE: u16 = 0x400;
+const SUPPLEMENTARY: u16 = 0x800;
 
 /// `LibraryIdGenerator.getLibraryName`, where the read group names no library.
 pub const UNKNOWN_LIBRARY: &str = "Unknown Library";
@@ -148,32 +158,89 @@ pub fn collect<'a>(
     header_libraries: &[String],
     records: impl IntoIterator<Item = impl std::borrow::Borrow<Record<'a>>>,
 ) -> Vec<DuplicationMetrics> {
-    let new = |library: &str| DuplicationMetrics {
-        library: library.to_string(),
-        ..Default::default()
-    };
-    let mut rows: Vec<DuplicationMetrics> = Vec::new();
-    for library in header_libraries {
-        if !rows.iter().any(|row| row.library == *library) {
-            rows.push(new(library));
-        }
-    }
+    let mut rows = Rows::new(header_libraries);
     for record in records {
-        let record = record.borrow();
-        let at = rows.iter().position(|row| row.library == record.library);
+        rows.add(record.borrow());
+    }
+    rows.finish()
+}
+
+/// The rows while the reads are counted.
+#[derive(Clone)]
+pub struct Rows<'a> {
+    /// The library of each read group, in header order.
+    header_libraries: &'a [String],
+    rows: Vec<DuplicationMetrics>,
+}
+
+impl<'a> Rows<'a> {
+    pub fn new(header_libraries: &'a [String]) -> Rows<'a> {
+        let mut rows = Rows {
+            header_libraries,
+            rows: Vec::new(),
+        };
+        for library in header_libraries {
+            rows.of(library);
+        }
+        rows
+    }
+
+    /// The row of `library`, a new one the first time.
+    fn of(&mut self, library: &str) -> &mut DuplicationMetrics {
+        let at = self.rows.iter().position(|row| row.library == library);
         let at = at.unwrap_or_else(|| {
-            rows.push(new(record.library));
-            rows.len() - 1
+            self.rows.push(DuplicationMetrics {
+                library: library.to_string(),
+                ..Default::default()
+            });
+            self.rows.len() - 1
         });
-        rows[at].add_read(record);
+        &mut self.rows[at]
+    }
+
+    fn add(&mut self, record: &Record) {
+        let row = self.of(record.library);
+        row.add_read(record);
         if record.duplicate {
-            rows[at].add_duplicate(record);
+            row.add_duplicate(record);
         }
     }
-    for row in &mut rows {
-        row.halve_the_pairs();
+
+    pub fn finish(mut self) -> Vec<DuplicationMetrics> {
+        for row in &mut self.rows {
+            row.halve_the_pairs();
+        }
+        self.rows
     }
-    rows
+}
+
+impl crate::single_pass_driver::Tally for Rows<'_> {
+    fn accept(&mut self, header: &SamHeader, read: &AsRead) -> Result<(), String> {
+        let group = read.group_place(&header.read_groups);
+        let is = |flags| read.record.flags & flags != 0;
+        let libraries = self.header_libraries;
+        self.add(&Record {
+            library: group.map_or(UNKNOWN_LIBRARY, |group| &libraries[group]),
+            duplicate: is(DUPLICATE),
+            secondary_or_supplementary: is(SECONDARY | SUPPLEMENTARY),
+            unmapped: is(READ_UNMAPPED),
+            paired: is(READ_PAIRED),
+            mate_unmapped: is(MATE_UNMAPPED),
+        });
+        Ok(())
+    }
+
+    fn merge(&mut self, other: Self) {
+        for more in other.rows {
+            let row = self.of(&more.library);
+            row.unpaired_reads_examined += more.unpaired_reads_examined;
+            row.read_pairs_examined += more.read_pairs_examined;
+            row.secondary_or_supplementary_reads += more.secondary_or_supplementary_reads;
+            row.unmapped_reads += more.unmapped_reads;
+            row.unpaired_read_duplicates += more.unpaired_read_duplicates;
+            row.read_pair_duplicates += more.read_pair_duplicates;
+        }
+    }
 }
 
 /// `finalizeAndWriteMetrics`' last step: the coverage histogram is written only for a file of ONE

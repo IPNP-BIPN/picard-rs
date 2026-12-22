@@ -18,6 +18,7 @@ use htsjdk_bam::query_name;
 use htsjdk_bam::record::BamRecord;
 use htsjdk_bam::tag::{Tag, TagValue};
 use picard_analysis::args::arg;
+use picard_analysis::bam_stream::AsRead;
 use picard_analysis::check_duplicate_marking::{is_skipped, Mode, Names, Record, Walk};
 
 const READ_PAIRED_FLAG: u16 = 0x1;
@@ -60,15 +61,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .into_parts();
     // `getSortedRecordsFromReader`: a query-name sorted file is walked as it lies.
     let sorted = header.attributes.get("SO") == Some("queryname");
-    let mut walk = Walk::default();
-    let mut names = Names::new(picard_analysis::sort_sam::sorting_args(&args)?.1);
-    let mut records = records.without_sequences().lend();
-    while let Some(record) = records.next_record() {
+    let wanted = |record: &BamRecord| {
         let flags = record.flags;
-        let duplicate = flags & DUPLICATE_FLAG != 0;
         let walked = Record {
             name: String::new(),
-            duplicate,
+            duplicate: flags & DUPLICATE_FLAG != 0,
             secondary_or_supplementary: flags & (SECONDARY_FLAG | SUPPLEMENTARY_FLAG) != 0,
             unmapped: flags & READ_UNMAPPED_FLAG != 0,
             // `getProperPairFlag()` throws on a read that is not paired, so an unpaired record
@@ -77,18 +74,36 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             // here, which is the value the mode would skip on anyway.
             proper_pair: flags & READ_PAIRED_FLAG != 0 && flags & PROPER_PAIR_FLAG != 0,
         };
-        if is_skipped(&walked, mode) {
-            continue;
+        !is_skipped(&walked, mode)
+    };
+    let tmp_dir = picard_analysis::sort_sam::sorting_args(&args)?.1;
+    let keep = |names: &Names, read: &AsRead| {
+        let record = &*read.record;
+        if !wanted(record) {
+            return Ok(());
         }
-        if sorted {
-            walk.see(&record.read_name, duplicate);
-        } else {
-            // What the comparator breaks its last tie on.
-            let hit_index = match record.tags.find(hi()).as_deref() {
-                Some(TagValue::Int(value)) => Some(*value),
-                _ => None,
-            };
-            names.add(&record.read_name, flags, hit_index)?;
+        // What the comparator breaks its last tie on.
+        let hit_index = match record.tags.find(hi()).as_deref() {
+            Some(TagValue::Int(value)) => Some(*value),
+            _ => None,
+        };
+        names.add(read.number, &record.read_name, record.flags, hit_index)
+    };
+    let mut walk = Walk::default();
+    let mut names = Names::new(tmp_dir.clone());
+    let records = records.without_sequences();
+    if sorted {
+        let mut records = records.lend();
+        while let Some(record) = records.next_record() {
+            if wanted(record) {
+                walk.see(&record.read_name, record.flags & DUPLICATE_FLAG != 0);
+            }
+        }
+    } else if let Err(records) = records.fold(false, || (), |_, read| keep(&names, read).is_ok()) {
+        names = Names::new(tmp_dir);
+        let mut records = records.lend();
+        while let Some(read) = records.next_encoded() {
+            keep(&names, &read)?;
         }
     }
 

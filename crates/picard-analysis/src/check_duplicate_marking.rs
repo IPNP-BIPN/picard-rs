@@ -9,8 +9,13 @@
 
 use std::collections::hash_map::Entry;
 use std::fs::File;
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io;
+use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock, PoisonError};
+
+use rayon::prelude::*;
 
 /// `CheckDuplicateMarking.Mode`, which decides what is skipped before anything is compared.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -115,12 +120,17 @@ const PART_BYTES: usize = 8 << 10;
 /// that a part has every record of its names and is small enough to look through in RAM.
 pub struct Names {
     tmp_dir: PathBuf,
-    /// The end of each part, still to be written.
-    ends: Vec<Vec<u8>>,
-    /// Where in the file the rest of each part is, and how long each piece is.
-    pieces: Vec<Vec<(u64, usize)>>,
-    file: Option<File>,
-    written: u64,
+    parts: Vec<Mutex<Part>>,
+    file: OnceLock<File>,
+    written: AtomicU64,
+}
+
+#[derive(Default)]
+struct Part {
+    /// The end of the part, still to be written.
+    end: Vec<u8>,
+    /// Where in the file the rest of it is, and how long each piece is.
+    pieces: Vec<(u64, usize)>,
 }
 
 /// A record as [`Names`] gives it back: its name, its flags, and its `HI` if that is a number.
@@ -130,18 +140,26 @@ impl Names {
     pub fn new(tmp_dir: PathBuf) -> Self {
         Names {
             tmp_dir,
-            ends: vec![Vec::new(); PARTS],
-            pieces: vec![Vec::new(); PARTS],
-            file: None,
-            written: 0,
+            parts: (0..PARTS).map(|_| Mutex::default()).collect(),
+            file: OnceLock::new(),
+            written: AtomicU64::new(0),
         }
     }
 
-    pub fn add(&mut self, name: &str, flags: u16, hit_index: Option<i64>) -> io::Result<()> {
+    /// The record that is at `number` in the file.
+    pub fn add(
+        &self,
+        number: u64,
+        name: &str,
+        flags: u16,
+        hit_index: Option<i64>,
+    ) -> io::Result<()> {
         use std::hash::BuildHasher;
         let hash = foldhash::fast::FixedState::default().hash_one(name);
-        let part = hash as usize % PARTS;
-        let end = &mut self.ends[part];
+        let part = &self.parts[hash as usize % PARTS];
+        let mut part = part.lock().unwrap_or_else(PoisonError::into_inner);
+        let Part { end, pieces } = &mut *part;
+        end.extend_from_slice(&number.to_le_bytes());
         end.extend_from_slice(&(name.len() as u32).to_le_bytes());
         end.extend_from_slice(&flags.to_le_bytes());
         end.push(u8::from(hit_index.is_some()));
@@ -150,70 +168,81 @@ impl Names {
         }
         end.extend_from_slice(name.as_bytes());
         if end.len() >= PART_BYTES {
-            let file = match &mut self.file {
+            let file = match self.file.get() {
                 Some(file) => file,
-                None => self
-                    .file
-                    .insert(crate::liftover_vcf::unlinked_file(&self.tmp_dir)?),
+                None => {
+                    let new = crate::liftover_vcf::unlinked_file(&self.tmp_dir)?;
+                    self.file.get_or_init(|| new)
+                }
             };
-            file.write_all(end)?;
-            self.pieces[part].push((self.written, end.len()));
-            self.written += end.len() as u64;
+            let at = self.written.fetch_add(end.len() as u64, Ordering::Relaxed);
+            file.write_all_at(end, at)?;
+            pieces.push((at, end.len()));
             end.clear();
         }
         Ok(())
     }
 
-    /// The records of every name whose records do not all have the same duplicate flag; those of a
-    /// name in the order they were added.
+    /// The records of every name whose records do not all have the same duplicate flag, in the order
+    /// of the file.
     // shortcut: these are held in RAM, where Picard's sort is on disk; a marking with hundreds of
     // millions of them would need the same of them.
-    pub fn disagreeing(mut self) -> io::Result<Vec<Named>> {
-        let mut disagreeing = Vec::new();
-        let mut part = Vec::new();
-        for (end, pieces) in self.ends.iter().zip(&self.pieces) {
-            part.clear();
-            if let Some(file) = &mut self.file {
-                for &(at, length) in pieces {
-                    file.seek(SeekFrom::Start(at))?;
-                    let from = part.len();
-                    part.resize(from + length, 0);
-                    file.read_exact(&mut part[from..])?;
-                }
+    pub fn disagreeing(self) -> io::Result<Vec<Named>> {
+        let file = self.file.get();
+        let disagreeing = self.parts.into_par_iter().map(|part| {
+            let Part { end, pieces } = part.into_inner().unwrap_or_else(PoisonError::into_inner);
+            let mut part = vec![0; pieces.iter().map(|(_, length)| length).sum()];
+            let mut rest = &mut part[..];
+            for (at, length) in pieces {
+                let (piece, after) = rest.split_at_mut(length);
+                let file = file.expect("written to");
+                file.read_exact_at(piece, at)?;
+                rest = after;
             }
-            part.extend_from_slice(end);
-            // Each name's first flag, and whether another record has the other one.
-            let mut names: foldhash::HashMap<&[u8], (bool, bool)> = Default::default();
-            for (name, flags, _) in records_of(&part) {
-                let duplicate = flags & DUPLICATE != 0;
-                match names.entry(name) {
-                    Entry::Occupied(mut seen) => {
-                        let (first, mixed) = seen.get_mut();
-                        *mixed |= *first != duplicate;
-                    }
-                    Entry::Vacant(new) => {
-                        new.insert((duplicate, false));
-                    }
-                }
+            part.extend_from_slice(&end);
+            Ok(disagreeing_of(&part))
+        });
+        let disagreeing: io::Result<Vec<Vec<(u64, Named)>>> = disagreeing.collect();
+        let mut disagreeing: Vec<_> = disagreeing?.into_iter().flatten().collect();
+        disagreeing.sort_unstable_by_key(|(number, _)| *number);
+        Ok(disagreeing.into_iter().map(|(_, named)| named).collect())
+    }
+}
+
+/// [`Names::disagreeing`] of one part, with the place of each record in the file.
+fn disagreeing_of(part: &[u8]) -> Vec<(u64, Named)> {
+    // Each name's first flag, and whether another record has the other one.
+    let mut names: foldhash::HashMap<&[u8], (bool, bool)> = Default::default();
+    for (_, name, flags, _) in records_of(part) {
+        let duplicate = flags & DUPLICATE != 0;
+        match names.entry(name) {
+            Entry::Occupied(mut seen) => {
+                let (first, mixed) = seen.get_mut();
+                *mixed |= *first != duplicate;
             }
-            if names.values().any(|(_, mixed)| *mixed) {
-                let mixed = records_of(&part).filter(|(name, ..)| names[name].1);
-                disagreeing.extend(mixed.map(|(name, flags, hit_index)| {
-                    let name = std::str::from_utf8(name).expect("a name as it was added");
-                    (name.to_string(), flags, hit_index)
-                }));
+            Entry::Vacant(new) => {
+                new.insert((duplicate, false));
             }
         }
-        Ok(disagreeing)
     }
+    if !names.values().any(|(_, mixed)| *mixed) {
+        return Vec::new();
+    }
+    let mixed = records_of(part).filter(|(_, name, ..)| names[name].1);
+    let named = mixed.map(|(number, name, flags, hit_index)| {
+        let name = std::str::from_utf8(name).expect("a name as it was added");
+        (number, (name.to_string(), flags, hit_index))
+    });
+    named.collect()
 }
 
 const DUPLICATE: u16 = 0x400;
 
 /// The records [`Names::add`] put in a part.
-fn records_of(mut part: &[u8]) -> impl Iterator<Item = (&[u8], u16, Option<i64>)> {
+fn records_of(mut part: &[u8]) -> impl Iterator<Item = (u64, &[u8], u16, Option<i64>)> {
     std::iter::from_fn(move || {
-        let (length, rest) = part.split_first_chunk()?;
+        let (number, rest) = part.split_first_chunk()?;
+        let (length, rest) = rest.split_first_chunk()?;
         let (flags, rest) = rest.split_first_chunk()?;
         let (has_hit_index, mut rest) = rest.split_first()?;
         let mut hit_index = None;
@@ -224,7 +253,8 @@ fn records_of(mut part: &[u8]) -> impl Iterator<Item = (&[u8], u16, Option<i64>)
         }
         let (name, rest) = rest.split_at(u32::from_le_bytes(*length) as usize);
         part = rest;
-        Some((name, u16::from_le_bytes(*flags), hit_index))
+        let number = u64::from_le_bytes(*number);
+        Some((number, name, u16::from_le_bytes(*flags), hit_index))
     })
 }
 
@@ -235,9 +265,10 @@ mod tests {
     /// Enough records for each part to go to disk, a third of them alone, a third in agreement.
     #[test]
     fn the_names_that_disagree_come_back_with_all_their_records() {
-        let mut names = Names::new(std::env::temp_dir());
+        let names = Names::new(std::env::temp_dir());
         let count = 200_000;
         let mut expected = Vec::new();
+        let mut number = 0;
         for round in 0..3 {
             for n in 0..count {
                 let flags = match (n % 3, round) {
@@ -247,16 +278,15 @@ mod tests {
                 };
                 let hit_index = (n % 2 == 0).then_some(round - 1);
                 let name = format!("a:read:{n}");
-                names.add(&name, flags, hit_index).unwrap();
+                names.add(number, &name, flags, hit_index).unwrap();
+                number += 1;
                 if n % 3 == 2 {
                     expected.push((name, flags, hit_index));
                 }
             }
         }
-        assert!(names.pieces.iter().all(|pieces| pieces.len() > 1));
-        let mut found = names.disagreeing().unwrap();
-        found.sort_by(|a, b| a.0.cmp(&b.0));
-        expected.sort_by(|a, b| a.0.cmp(&b.0));
-        assert!(found == expected);
+        let written = |part: &Mutex<Part>| part.lock().unwrap().pieces.len() > 1;
+        assert!(names.parts.iter().all(written));
+        assert!(names.disagreeing().unwrap() == expected);
     }
 }

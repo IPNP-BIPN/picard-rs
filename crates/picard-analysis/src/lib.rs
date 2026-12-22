@@ -110,6 +110,7 @@ pub mod fingerprint;
 pub mod fix_mate_information;
 pub mod flow_based;
 pub mod gather_bam_files;
+pub mod gather_ends;
 pub mod gc;
 pub mod gc_bias_collector;
 pub mod genotype_concordance;

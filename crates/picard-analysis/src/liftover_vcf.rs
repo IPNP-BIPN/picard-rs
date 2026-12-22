@@ -2,6 +2,8 @@
 //! `SortingCollection` the tool writes its output through. The tool itself is
 //! `bin/LiftoverVcf.rs`.
 
+use std::sync::Mutex;
+
 /// `VCFEncoder.formatVCFDouble`, which is how a computed number reaches the file.
 pub fn format_vcf_double(value: f64) -> String {
     if value < 1.0 {
@@ -107,6 +109,27 @@ impl LineSpool {
     pub fn from_args(sort: bool, args: &[String]) -> Result<Self, String> {
         let (max_records_in_ram, tmp_dir) = crate::sort_sam::sorting_args(args)?;
         Ok(LineSpool::new(sort, max_records_in_ram, tmp_dir))
+    }
+
+    /// [`Self::from_args`], shared out among as many spools as there are threads.
+    pub fn shards_from_args(args: &[String]) -> Result<Vec<Mutex<Self>>, String> {
+        let (max_records_in_ram, tmp_dir) = crate::sort_sam::sorting_args(args)?;
+        let threads = crate::bam_stream::cores();
+        let new = || LineSpool::new(true, max_records_in_ram / threads, tmp_dir.clone());
+        Ok((0..threads).map(|_| Mutex::new(new())).collect())
+    }
+
+    /// Holds a line in the one of `shards` that has all the lines of its place. Those of places near
+    /// each other are in the same one, so that threads that are at different places seldom meet.
+    pub fn add_to(
+        shards: &[Mutex<Self>],
+        contig: u32,
+        start: i64,
+        parts: &[&[u8]],
+    ) -> std::io::Result<()> {
+        let shard = &shards[((start >> 14) as usize).wrapping_add(contig as usize) % shards.len()];
+        let mut shard = shard.lock().expect("no thread has failed");
+        shard.add(contig, start, parts)
     }
 
     /// Holds the line `parts` make one after the other.

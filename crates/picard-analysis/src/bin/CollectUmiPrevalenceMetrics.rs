@@ -14,6 +14,7 @@
 use htsjdk_bam::tag::{Tag, TagValue};
 use htsjdk_metrics::file::{Histogram, MetricsFile};
 use picard_analysis::args::arg;
+use picard_analysis::bam_stream::AsRead;
 use picard_analysis::collect_umi_prevalence_metrics::{
     decode_barcode_qualities, filters_out, Arguments, Read, DEFAULT_BARCODE_QUALITY_TAG,
     DEFAULT_BARCODE_TAG, DEFAULT_MINIMUM_BARCODE_BASE_QUALITY, DEFAULT_MINIMUM_MAPPING_QUALITY,
@@ -22,6 +23,42 @@ use picard_analysis::duplicate_set::{cut_sets, read_coordinate, SetKey, PLACE};
 use picard_analysis::liftover_vcf::LineSpool;
 use picard_analysis::mark_duplicates::{Record as SetRecord, Span};
 use picard_analysis::metrics_cli::string_tag;
+use rayon::prelude::*;
+use std::collections::BTreeMap;
+use std::sync::Mutex;
+
+/// How many duplicate sets have each number of barcodes.
+fn count_sets(lines: LineSpool) -> std::io::Result<BTreeMap<usize, f64>> {
+    let mut bins = BTreeMap::new();
+    let mut count = |place: &mut [Vec<u8>]| {
+        place.sort_unstable();
+        for set in cut_sets(place) {
+            // Every read in a set is already a survivor, so the count is the set's distinct barcodes.
+            let mut barcodes: Vec<&[u8]> = set.iter().map(|line| &line[SetKey::LENGTH..]).collect();
+            barcodes.sort_unstable();
+            barcodes.dedup();
+            *bins.entry(barcodes.len()).or_insert(0.0) += 1.0;
+        }
+    };
+    // The lines of one place at a time, which no set reaches out of: the first `held` of these, the
+    // others being there for their room.
+    let (mut place, mut held) = (Vec::<Vec<u8>>::new(), 0);
+    let mut lines = lines.into_lines()?;
+    while let Some(line) = lines.next_line()? {
+        if held > 0 && place[0][..PLACE] != line[..PLACE] {
+            count(&mut place[..held]);
+            held = 0;
+        }
+        if held == place.len() {
+            place.push(Vec::new());
+        }
+        place[held].clear();
+        place[held].extend_from_slice(line);
+        held += 1;
+    }
+    count(&mut place[..held]);
+    Ok(bins)
+}
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     picard_analysis::argument_check::check("CollectUmiPrevalenceMetrics");
@@ -81,9 +118,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // `FilteringSamIterator` around the aggregate filter, which runs before the sets are cut. Each
     // kept record leaves what the sets are cut on and its barcode, sorted outside memory as
     // `DuplicateSetIterator` sorts the records.
-    let mut kept = LineSpool::from_args(true, &args)?;
-    let mut records = records.without_sequences().lend();
-    while let Some(as_read) = records.next_encoded() {
+    let keep = |spools: &[Mutex<LineSpool>], as_read: &AsRead| {
         let record = &*as_read.record;
         let mut read = Read {
             unmapped: record.flags & 0x4 != 0,
@@ -95,7 +130,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .map(|tag| decode_barcode_qualities(&tag)),
         };
         if filters_out(&read, &arguments) {
-            continue;
+            return Ok(());
         }
         let set_record = SetRecord {
             flags: record.flags,
@@ -118,41 +153,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let key = SetKey::of(&set_record, library).0;
         let barcode = read.barcode.take().unwrap_or_default();
         let contig = library * header.sequences.len() as u32 + record.reference_index as u32;
-        kept.add(
-            contig,
-            i64::from(read_coordinate(&set_record)),
-            &[&key, barcode.as_bytes()],
-        )?;
-    }
-
-    let mut bins: std::collections::BTreeMap<usize, f64> = std::collections::BTreeMap::new();
-    // The lines of one place at a time, which no set reaches out of: the first `held` of these, the
-    // others being there for their room.
-    let (mut place, mut held) = (Vec::<Vec<u8>>::new(), 0);
-    let mut count = |place: &mut [Vec<u8>]| {
-        place.sort_unstable();
-        for set in cut_sets(place) {
-            // Every read in a set is already a survivor, so the count is the set's distinct barcodes.
-            let mut barcodes: Vec<&[u8]> = set.iter().map(|line| &line[SetKey::LENGTH..]).collect();
-            barcodes.sort_unstable();
-            barcodes.dedup();
-            *bins.entry(barcodes.len()).or_insert(0.0) += 1.0;
-        }
+        let start = i64::from(read_coordinate(&set_record));
+        LineSpool::add_to(spools, contig, start, &[&key, barcode.as_bytes()])
     };
-    let mut lines = kept.into_lines()?;
-    while let Some(line) = lines.next_line()? {
-        if held > 0 && place[0][..PLACE] != line[..PLACE] {
-            count(&mut place[..held]);
-            held = 0;
+    let mut kept = LineSpool::shards_from_args(&args)?;
+    let records = records.without_sequences();
+    let shared = records.fold(false, || (), |_, read| keep(&kept, read).is_ok());
+    if let Err(records) = shared {
+        kept = LineSpool::shards_from_args(&args)?;
+        let mut records = records.lend();
+        while let Some(read) = records.next_encoded() {
+            keep(&kept, &read)?;
         }
-        if held == place.len() {
-            place.push(Vec::new());
-        }
-        place[held].clear();
-        place[held].extend_from_slice(line);
-        held += 1;
     }
-    count(&mut place[..held]);
+    let kept = kept.into_iter().map(Mutex::into_inner);
+    let kept: Vec<LineSpool> = kept.collect::<Result<_, _>>().map_err(|e| e.to_string())?;
+    let counted: Vec<_> = kept.into_par_iter().map(count_sets).collect();
+    let mut bins = BTreeMap::new();
+    for counted in counted {
+        for (barcodes, sets) in counted? {
+            *bins.entry(barcodes).or_insert(0.0) += sets;
+        }
+    }
 
     let mut file = MetricsFile::new();
     for header in picard_analysis::command_line::default_headers("CollectUmiPrevalenceMetrics") {
