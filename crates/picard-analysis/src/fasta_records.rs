@@ -3,13 +3,15 @@
 //! their records.
 
 use crate::extract_sequences::Contig;
+use flate2::read::MultiGzDecoder;
 use htsjdk_bam::fasta::FastaError;
 use htsjdk_bam::fasta_index::FastaIndex;
 use htsjdk_bam::record::BamRecord;
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{self, BufRead, BufReader, Read};
+use std::io::{self, BufRead, BufReader, Read, Seek};
 use std::ops::Range;
+use std::os::unix::fs::FileExt;
 
 /// A line of a FASTA that says something: blank ones between and inside records are skipped, as
 /// `read_fasta` skips them.
@@ -90,9 +92,27 @@ impl Reference {
     /// Where the `.fai` beside `path` says, which Picard's reader goes by too, or without one by
     /// reading the file through, which refuses what `read_fasta_file` refuses.
     pub fn open(path: &str) -> Result<Reference, FastaError> {
+        let mut file = File::open(path)?;
+        let (piped, mut head) = (!file.metadata()?.is_file(), [0; 2]);
+        let deflated = !piped && file.read_at(&mut head, 0)? == 2 && head == [0x1f, 0x8b];
+        if piped || deflated {
+            // A pipe gives its bases once, in its own order, and the index beside a compressed file
+            // says where they are once it is inflated: they are looked up in a copy.
+            // shortcut: one of the whole file; go by the `.gzi` if genomes are given like that.
+            let args = crate::sort_sam::sorting_args(&crate::args::process());
+            let (_, tmp_dir) = args.map_err(io::Error::other)?;
+            let mut copy = crate::liftover_vcf::unlinked_file(&tmp_dir)?;
+            if deflated {
+                io::copy(&mut MultiGzDecoder::new(file), &mut copy)?;
+            } else {
+                io::copy(&mut file, &mut copy)?;
+            }
+            copy.rewind()?;
+            file = copy;
+        }
         let mut reference = Reference {
             path: path.to_string(),
-            file: File::open(path)?,
+            file,
             names: Vec::new(),
             contigs: Vec::new(),
         };
