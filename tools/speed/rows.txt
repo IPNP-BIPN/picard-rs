@@ -149,3 +149,4 @@ UpdateVcfSequenceDictionary@phase1 I=$S/phase1.chr20.vcf.gz O=$O/updated.vcf.gz 
 LiftoverVcf@phase1 I=$S/phase1.chr20.vcf.gz O=$O/lifted.vcf.gz REJECT=$O/rejected.vcf.gz CHAIN=$G/identity.chain R=$R
 CollectVariantCallingMetrics@truth I=$P/truth.vcf.gz DBSNP=$N/dbsnp.vcf O=$O/cvcm SD=$D
 SortVcf@dbsnp I=$S/dbsnp138.chr20.vcf.gz O=$O/sorted.vcf.gz
+MergeSamFiles@queryname I=$Q I=$B/coord.bam O=$O/fj2.bam

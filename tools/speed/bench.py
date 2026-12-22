@@ -3,7 +3,7 @@
 
     python3 tools/speed/bench.py --port /target/dist --port-volume picperf-target \\
         --derived ../scale-derived --out speed.json [--tool SortSam ...]
-    python3 tools/speed/bench.py --table speed.json            # the ranked Markdown table
+    python3 tools/speed/bench.py --table now.json before.json  # the ranked Markdown table
     python3 tools/speed/bench.py --compare before.json after.json
 
 Ported from gatk-rs's tools/speed/bench.py, with its rules:
@@ -170,30 +170,33 @@ def verdict(entry):
     return f"port exit {port}, Picard {picard}"
 
 
-def table(document):
-    """Markdown, worst RSS ratio first."""
-    rows = document["rows"]
+def table(document, earlier):
+    """Markdown, worst RSS ratio first, with what the port took in an `earlier` document."""
+    rows, was = document["rows"], earlier["rows"]
 
     def key(item):
         entry = item[1]
         return -(entry.get("rss_ratio") or 99)
 
-    lines = ["| Row | Picard CPU s | port CPU s | CPU ratio | Picard RSS MiB | port RSS MiB | "
-             "RSS ratio | Picard wall s | port wall s | Exit |",
+    lines = ["| Row | Picard CPU s | port CPU s before | after | CPU ratio | Picard RSS MiB | "
+             "port RSS MiB before | after | RSS ratio | Exit |",
              "|---|---:|---:|---:|---:|---:|---:|---:|---:|---|"]
     for label, entry in sorted(rows.items(), key=key):
         if "picard" not in entry:
             lines.append(f"| {label} | | | | | | | | | harness error |")
             continue
         p, r = entry["picard"], entry["port"]
+        # Of the same command only, and of a run that gave an answer.
+        b = was.get(label, {})
+        b = b["port"] if b.get("command") == entry["command"] and b["port"]["exit"] == r["exit"] else {}
 
         def f(value, digits=2):
             return "" if value is None else f"{value:.{digits}f}"
 
         lines.append(
-            f"| {label} | {f(p['cpu'], 1)} | {f(r['cpu'], 1)} | {f(entry['cpu_ratio'])} | "
-            f"{f(p['rss_mib'], 0)} | {f(r['rss_mib'], 0)} | {f(entry['rss_ratio'])} | "
-            f"{f(p['wall'], 1)} | {f(r['wall'], 1)} | {verdict(entry)} |")
+            f"| {label} | {f(p['cpu'], 1)} | {f(b.get('cpu'), 1)} | {f(r['cpu'], 1)} | "
+            f"{f(entry['cpu_ratio'])} | {f(p['rss_mib'], 0)} | {f(b.get('rss_mib'), 0)} | "
+            f"{f(r['rss_mib'], 0)} | {f(entry['rss_ratio'])} | {verdict(entry)} |")
     return "\n".join(lines)
 
 
@@ -228,11 +231,12 @@ def main(argv):
     parser.add_argument("--memory", default="6g")
     parser.add_argument("--no-prep", action="store_true", help="skip the Picard-made inputs")
     parser.add_argument("--out", help="JSON to write (rows already in it are kept)")
-    parser.add_argument("--table", help="print the ranked table of this JSON")
+    parser.add_argument("--table", nargs=2, metavar=("NOW", "BEFORE"),
+                        help="print the ranked table of a JSON beside the port of an earlier one")
     parser.add_argument("--compare", nargs=2)
     options = parser.parse_args(argv)
     if options.table:
-        print(table(json.loads(Path(options.table).read_text())))
+        print(table(*(json.loads(Path(p).read_text()) for p in options.table)))
         return 0
     if options.compare:
         return 1 if compare(*options.compare) else 0
