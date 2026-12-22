@@ -162,24 +162,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             unknown_contig |= contig.is_none();
             count += 1;
             let start = variant.start;
-            let mut held = Vec::new();
+            let contig = contig.unwrap_or(0) as u32;
             if let Some(line) = &record.raw {
-                held.reserve_exact(12 + line.len());
-                held.extend_from_slice(&RAW.to_le_bytes());
-                held.extend_from_slice(&variant.stop.to_le_bytes());
-                held.extend_from_slice(line.as_bytes());
-                spool.add(contig.unwrap_or(0) as u32, start, &held)?;
+                let (raw, stop) = (RAW.to_le_bytes(), variant.stop.to_le_bytes());
+                spool.add(contig, start, &[&raw, &stop, line.as_bytes()])?;
                 continue;
             }
-            held.extend_from_slice(&(input as u32).to_le_bytes());
+            let input = (input as u32).to_le_bytes();
             match vcf.keep(record) {
-                Kept::Line(line) => held.extend_from_slice(&line),
+                Kept::Line(line) => spool.add(contig, start, &[&input, &line])?,
                 record => {
-                    held.extend_from_slice(&whole.len().to_le_bytes());
+                    spool.add(contig, start, &[&input, &whole.len().to_le_bytes()])?;
                     whole.push(Some(record));
                 }
             }
-            spool.add(contig.unwrap_or(0) as u32, start, &held)?;
         }
     }
     // A record on a contig the dictionary lacks fails any comparison, as in `sort_records`.
@@ -200,8 +196,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .iter()
         .map(htsjdk_vcf::record_parse::InfoTypes::new)
         .collect();
-    for held in spool.into_lines()? {
-        let held = held?;
+    let mut lines = spool.into_lines()?;
+    while let Some(held) = lines.next_line()? {
         let input = u32::from_le_bytes(held[..4].try_into().expect("four bytes"));
         if input == RAW {
             let stop = i64::from_le_bytes(held[4..12].try_into().expect("eight bytes"));

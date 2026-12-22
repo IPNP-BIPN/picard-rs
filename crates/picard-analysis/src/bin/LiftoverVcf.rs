@@ -609,11 +609,8 @@ impl Held {
         let Held::Lines(spool) = self else {
             unreachable!("a BCF output holds records")
         };
-        let mut held = Vec::with_capacity(8 + line.len());
-        held.extend_from_slice(&stop.to_le_bytes());
-        held.extend_from_slice(line.as_bytes());
         spool
-            .add(key.0, key.1, &held)
+            .add(key.0, key.1, &[&stop.to_le_bytes(), line.as_bytes()])
             .unwrap_or_else(|e| refuse(&format!("htsjdk.samtools.util.RuntimeIOException: {e}")));
     }
 }
@@ -644,13 +641,11 @@ fn write_all(
             let encoder = LineEncoder::new(header, MissingFields::default());
             let info_types = htsjdk_vcf::record_parse::InfoTypes::new(header);
             let raw_types = picard_analysis::vcf_io::RawTypes::new(header, header, false);
-            let lines = spool
-                .into_lines()
-                .unwrap_or_else(|e| die(&format!("htsjdk.samtools.util.RuntimeIOException: {e}")));
-            for line in lines {
-                let line = line.unwrap_or_else(|e| {
-                    die(&format!("htsjdk.samtools.util.RuntimeIOException: {e}"))
-                });
+            let unread = |e: std::io::Error| -> ! {
+                die(&format!("htsjdk.samtools.util.RuntimeIOException: {e}"))
+            };
+            let mut lines = spool.into_lines().unwrap_or_else(|e| unread(e));
+            while let Some(line) = lines.next_line().unwrap_or_else(|e| unread(e)) {
                 let (stop, line) = line.split_at(8);
                 let stop = i64::from_le_bytes(stop.try_into().expect("eight bytes"));
                 if stop != ENCODED {

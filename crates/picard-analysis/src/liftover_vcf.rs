@@ -24,8 +24,72 @@ pub struct LineSpool {
     sort: bool,
     max_records_in_ram: usize,
     tmp_dir: std::path::PathBuf,
-    ram: Vec<(u32, i64, Box<[u8]>)>,
+    ram: Lines,
     runs: Vec<std::fs::File>,
+}
+
+/// Where a line is to go: its contig and its start.
+type Place = (u32, i64);
+
+/// Lines one after the other in blocks of memory, which cost a line nothing of its own.
+#[derive(Default)]
+pub struct Lines {
+    keys: Vec<LineKey>,
+    blocks: Vec<Vec<u8>>,
+    /// The block the next line goes to.
+    filling: usize,
+}
+
+struct LineKey {
+    contig: u32,
+    start: i64,
+    block: u32,
+    at: u32,
+    length: u32,
+}
+
+impl Lines {
+    const BLOCK: usize = 1 << 20;
+
+    fn add(&mut self, (contig, start): Place, parts: &[&[u8]]) {
+        let length = parts.iter().map(|part| part.len()).sum();
+        if let Some(block) = self.blocks.get(self.filling) {
+            if block.capacity() - block.len() < length {
+                self.filling += 1;
+            }
+        }
+        if self.filling == self.blocks.len() {
+            self.blocks.push(Vec::with_capacity(Self::BLOCK));
+        }
+        let block = &mut self.blocks[self.filling];
+        self.keys.push(LineKey {
+            contig,
+            start,
+            block: self.filling as u32,
+            at: block.len() as u32,
+            length: length as u32,
+        });
+        for part in parts {
+            block.extend_from_slice(part);
+        }
+    }
+
+    fn sort(&mut self) {
+        self.keys.sort_by_key(|key| (key.contig, key.start));
+    }
+
+    fn get(&self, index: usize) -> Option<(Place, &[u8])> {
+        let key = self.keys.get(index)?;
+        let line = &self.blocks[key.block as usize][key.at as usize..][..key.length as usize];
+        Some(((key.contig, key.start), line))
+    }
+
+    /// Forgets the lines and keeps the memory they were in.
+    fn clear(&mut self) {
+        self.keys.clear();
+        self.blocks.iter_mut().for_each(Vec::clear);
+        self.filling = 0;
+    }
 }
 
 impl LineSpool {
@@ -34,7 +98,7 @@ impl LineSpool {
             sort,
             max_records_in_ram: max_records_in_ram.max(1),
             tmp_dir,
-            ram: Vec::new(),
+            ram: Lines::default(),
             runs: Vec::new(),
         }
     }
@@ -45,59 +109,74 @@ impl LineSpool {
         Ok(LineSpool::new(sort, max_records_in_ram, tmp_dir))
     }
 
-    pub fn add(&mut self, contig: u32, start: i64, line: &[u8]) -> std::io::Result<()> {
-        if self.ram.len() == self.max_records_in_ram {
+    /// Holds the line `parts` make one after the other.
+    pub fn add(&mut self, contig: u32, start: i64, parts: &[&[u8]]) -> std::io::Result<()> {
+        if self.ram.keys.len() == self.max_records_in_ram {
             self.spill()?;
         }
-        let (contig, start) = if self.sort { (contig, start) } else { (0, 0) };
-        self.ram.push((contig, start, line.into()));
+        let place = if self.sort { (contig, start) } else { (0, 0) };
+        self.ram.add(place, parts);
         Ok(())
     }
 
     fn spill(&mut self) -> std::io::Result<()> {
-        self.ram.sort_by_key(|(contig, start, _)| (*contig, *start));
-        let run = self.write_run(self.ram.iter().map(Ok::<_, std::io::Error>))?;
+        self.ram.sort();
+        let mut run = self.new_run()?;
+        for index in 0..self.ram.keys.len() {
+            let line = self.ram.get(index).expect("a line held");
+            write_spilled(&mut run, line)?;
+        }
         self.ram.clear();
-        self.runs.push(run);
+        self.runs.push(rewound(run)?);
         if self.runs.len() == MAX_OPEN_RUNS {
             let mut merged = SpoolLines::merge(std::mem::take(&mut self.runs))?;
-            let run = self.write_run(std::iter::from_fn(|| merged.next_spilled()))?;
-            self.runs.push(run);
+            let mut run = self.new_run()?;
+            while let Some(line) = merged.next_held()? {
+                write_spilled(&mut run, line)?;
+            }
+            self.runs.push(rewound(run)?);
         }
         Ok(())
     }
 
-    /// Writes sorted lines to a file of their own, rewound for reading.
-    fn write_run<L: std::borrow::Borrow<Spilled>>(
-        &self,
-        lines: impl Iterator<Item = std::io::Result<L>>,
-    ) -> std::io::Result<std::fs::File> {
-        use std::io::{Seek, Write};
-        let mut out = std::io::BufWriter::new(unlinked_file(&self.tmp_dir)?);
-        for line in lines {
-            let line = line?;
-            let (contig, start, line) = line.borrow();
-            out.write_all(&contig.to_le_bytes())?;
-            out.write_all(&start.to_le_bytes())?;
-            out.write_all(&(line.len() as u32).to_le_bytes())?;
-            out.write_all(line)?;
-        }
-        let mut file = out.into_inner().map_err(|e| e.into_error())?;
-        file.seek(std::io::SeekFrom::Start(0))?;
-        Ok(file)
+    /// A file of its own for sorted lines.
+    fn new_run(&self) -> std::io::Result<std::io::BufWriter<std::fs::File>> {
+        let file = unlinked_file(&self.tmp_dir)?;
+        Ok(std::io::BufWriter::with_capacity(1 << 17, file))
     }
 
     /// `doneAdding` and `iterator`: the lines in order, from RAM when nothing spilled.
     pub fn into_lines(mut self) -> std::io::Result<SpoolLines> {
         if self.runs.is_empty() {
-            self.ram.sort_by_key(|(contig, start, _)| (*contig, *start));
-            return Ok(SpoolLines::Ram(self.ram.into_iter()));
+            self.ram.sort();
+            return Ok(SpoolLines::Ram(self.ram, 0));
         }
-        if !self.ram.is_empty() {
+        if !self.ram.keys.is_empty() {
             self.spill()?;
         }
+        self.ram = Lines::default();
         SpoolLines::merge(self.runs)
     }
+}
+
+fn write_spilled(
+    run: &mut impl std::io::Write,
+    ((contig, start), line): (Place, &[u8]),
+) -> std::io::Result<()> {
+    let mut key = [0u8; 16];
+    key[..4].copy_from_slice(&contig.to_le_bytes());
+    key[4..12].copy_from_slice(&start.to_le_bytes());
+    key[12..].copy_from_slice(&(line.len() as u32).to_le_bytes());
+    run.write_all(&key)?;
+    run.write_all(line)
+}
+
+/// A written run, to be read from its start.
+fn rewound(run: std::io::BufWriter<std::fs::File>) -> std::io::Result<std::fs::File> {
+    use std::io::Seek;
+    let mut file = run.into_inner().map_err(|e| e.into_error())?;
+    file.seek(std::io::SeekFrom::Start(0))?;
+    Ok(file)
 }
 
 /// A file in `tmp_dir` that is gone once it is closed.
@@ -119,71 +198,90 @@ pub fn unlinked_file(tmp_dir: &std::path::Path) -> std::io::Result<std::fs::File
 /// they all come before the runs still to come.
 const MAX_OPEN_RUNS: usize = 256;
 
-type Spilled = (u32, i64, Box<[u8]>);
+/// A run on its way back, and the line it is at.
+pub struct Run {
+    file: std::io::BufReader<std::fs::File>,
+    line: Vec<u8>,
+}
 
-/// A run's next line, keyed so the heap's top is the least, ties going to the earlier run.
-type Head = std::cmp::Reverse<(u32, i64, usize, Box<[u8]>)>;
-
-fn read_spilled(run: &mut impl std::io::BufRead) -> std::io::Result<Option<Spilled>> {
-    if run.fill_buf()?.is_empty() {
-        return Ok(None);
+impl Run {
+    /// Reads the next line, and answers where it goes.
+    fn next_line(&mut self) -> std::io::Result<Option<Place>> {
+        use std::io::{BufRead, Read};
+        if self.file.fill_buf()?.is_empty() {
+            return Ok(None);
+        }
+        let mut key = [0u8; 16];
+        self.file.read_exact(&mut key)?;
+        let length = u32::from_le_bytes(key[12..].try_into().expect("four bytes"));
+        self.line.resize(length as usize, 0);
+        self.file.read_exact(&mut self.line)?;
+        Ok(Some((
+            u32::from_le_bytes(key[..4].try_into().expect("four bytes")),
+            i64::from_le_bytes(key[4..12].try_into().expect("eight bytes")),
+        )))
     }
-    let mut key = [0u8; 16];
-    run.read_exact(&mut key)?;
-    let len = u32::from_le_bytes(key[12..].try_into().expect("four bytes")) as usize;
-    let mut line = vec![0u8; len];
-    run.read_exact(&mut line)?;
-    Ok(Some((
-        u32::from_le_bytes(key[..4].try_into().expect("four bytes")),
-        i64::from_le_bytes(key[4..12].try_into().expect("eight bytes")),
-        line.into(),
-    )))
 }
 
 /// A [`LineSpool`]'s lines in order.
 pub enum SpoolLines {
-    Ram(std::vec::IntoIter<Spilled>),
+    /// Those held, and how many were given.
+    Ram(Lines, usize),
     Merge {
-        runs: Vec<std::io::BufReader<std::fs::File>>,
-        heap: std::collections::BinaryHeap<Head>,
+        runs: Vec<Run>,
+        /// Where the line of each run goes and which run it is, so that the top is the least with
+        /// ties going to the earlier run.
+        heap: std::collections::BinaryHeap<std::cmp::Reverse<(Place, usize)>>,
+        /// Whether the line at the top has been given.
+        given: bool,
     },
-}
-
-impl Iterator for SpoolLines {
-    type Item = std::io::Result<Box<[u8]>>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        Some(self.next_spilled()?.map(|(_, _, line)| line))
-    }
 }
 
 impl SpoolLines {
     fn merge(runs: Vec<std::fs::File>) -> std::io::Result<SpoolLines> {
-        let mut runs: Vec<_> = runs.into_iter().map(std::io::BufReader::new).collect();
         let mut heap = std::collections::BinaryHeap::new();
-        for (index, run) in runs.iter_mut().enumerate() {
-            if let Some((contig, start, line)) = read_spilled(run)? {
-                heap.push(std::cmp::Reverse((contig, start, index, line)));
+        let mut open = Vec::new();
+        for (index, file) in runs.into_iter().enumerate() {
+            let mut run = Run {
+                file: std::io::BufReader::with_capacity(1 << 15, file),
+                line: Vec::new(),
+            };
+            if let Some(place) = run.next_line()? {
+                heap.push(std::cmp::Reverse((place, index)));
             }
+            open.push(run);
         }
-        Ok(SpoolLines::Merge { runs, heap })
+        Ok(SpoolLines::Merge {
+            runs: open,
+            heap,
+            given: false,
+        })
     }
 
-    /// The next line with its contig and start.
-    fn next_spilled(&mut self) -> Option<std::io::Result<Spilled>> {
+    /// The next line.
+    pub fn next_line(&mut self) -> std::io::Result<Option<&[u8]>> {
+        Ok(self.next_held()?.map(|(_, line)| line))
+    }
+
+    /// The next line and where it goes.
+    fn next_held(&mut self) -> std::io::Result<Option<(Place, &[u8])>> {
+        use std::collections::binary_heap::PeekMut;
         match self {
-            SpoolLines::Ram(lines) => lines.next().map(Ok),
-            SpoolLines::Merge { runs, heap } => {
-                let std::cmp::Reverse((contig, start, index, line)) = heap.pop()?;
-                let least = (contig, start, line);
-                match read_spilled(&mut runs[index]) {
-                    Ok(Some((contig, start, next))) => {
-                        heap.push(std::cmp::Reverse((contig, start, index, next)))
+            SpoolLines::Ram(lines, next) => {
+                *next += 1;
+                Ok(lines.get(*next - 1))
+            }
+            SpoolLines::Merge { runs, heap, given } => {
+                if std::mem::replace(given, true) {
+                    if let Some(mut top) = heap.peek_mut() {
+                        match runs[top.0 .1].next_line()? {
+                            Some(place) => top.0 .0 = place,
+                            None => drop(PeekMut::pop(top)),
+                        }
                     }
-                    Ok(None) => {}
-                    Err(e) => return Some(Err(e)),
                 }
-                Some(Ok(least))
+                let top = heap.peek();
+                Ok(top.map(|top| (top.0 .0, &runs[top.0 .1].line[..])))
             }
         }
     }
@@ -194,11 +292,9 @@ mod tests {
     use super::LineSpool;
 
     fn drain(spool: LineSpool) -> Vec<String> {
-        spool
-            .into_lines()
-            .unwrap()
-            .map(|l| String::from_utf8(l.unwrap().into()).unwrap())
-            .collect()
+        let mut lines = spool.into_lines().unwrap();
+        let next = || Some(String::from_utf8(lines.next_line().unwrap()?.into()).unwrap());
+        std::iter::from_fn(next).collect()
     }
 
     #[test]
@@ -209,13 +305,33 @@ mod tests {
             let line = format!("{i}");
             let (contig, start) = key(i);
             spool
-                .add(contig as u32, start as i64, line.as_bytes())
+                .add(contig as u32, start as i64, &[line.as_bytes()])
                 .unwrap();
         }
         let mut expected: Vec<usize> = (0..600).collect();
         expected.sort_by_key(|i| key(*i));
         let expected: Vec<String> = expected.iter().map(usize::to_string).collect();
         assert_eq!(drain(spool), expected);
+    }
+
+    /// Lines longer than a block of memory, and empty ones, on their own and spilled.
+    #[test]
+    fn a_line_may_be_of_any_length() {
+        for max in [2, 100] {
+            let mut spool = LineSpool::new(true, max, std::env::temp_dir());
+            let lengths = [0, 3 << 20, 5, (1 << 20) - 5, 1, 0, 1 << 20];
+            for (i, length) in lengths.into_iter().enumerate() {
+                let line = vec![b'0' + i as u8; length];
+                let (one, other) = line.split_at(length / 3);
+                spool.add(0, -(i as i64), &[one, other]).unwrap();
+            }
+            let line = |i: usize| (b'0' + i as u8) as char;
+            let expected = (0..lengths.len()).rev();
+            let expected: Vec<String> = expected
+                .map(|i| line(i).to_string().repeat(lengths[i]))
+                .collect();
+            assert!(drain(spool) == expected, "max {max}");
+        }
     }
 
     #[test]
@@ -226,8 +342,8 @@ mod tests {
             let mut unsorted = LineSpool::new(false, max, std::env::temp_dir());
             for (i, (contig, start)) in keys.iter().enumerate() {
                 let line = format!("{contig}:{start}#{i}");
-                sorted.add(*contig, *start, line.as_bytes()).unwrap();
-                unsorted.add(*contig, *start, line.as_bytes()).unwrap();
+                sorted.add(*contig, *start, &[line.as_bytes()]).unwrap();
+                unsorted.add(*contig, *start, &[line.as_bytes()]).unwrap();
             }
             let mut expected: Vec<_> = keys.iter().enumerate().collect();
             expected.sort_by_key(|(_, k)| **k);

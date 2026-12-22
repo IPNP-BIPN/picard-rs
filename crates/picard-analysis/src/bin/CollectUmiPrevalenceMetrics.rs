@@ -115,16 +115,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         };
         let group = as_read.group_place(&header.read_groups);
         let library = group.map_or(0, |group| library_of_group[group]);
-        let mut line = SetKey::of(&set_record, library).0.to_vec();
-        line.extend_from_slice(read.barcode.take().unwrap_or_default().as_bytes());
+        let key = SetKey::of(&set_record, library).0;
+        let barcode = read.barcode.take().unwrap_or_default();
         let contig = library * header.sequences.len() as u32 + record.reference_index as u32;
-        kept.add(contig, i64::from(read_coordinate(&set_record)), &line)?;
+        kept.add(
+            contig,
+            i64::from(read_coordinate(&set_record)),
+            &[&key, barcode.as_bytes()],
+        )?;
     }
 
     let mut bins: std::collections::BTreeMap<usize, f64> = std::collections::BTreeMap::new();
-    // The lines of one place at a time, which no set reaches out of.
-    let mut place: Vec<Box<[u8]>> = Vec::new();
-    let mut count = |place: &mut Vec<Box<[u8]>>| {
+    // The lines of one place at a time, which no set reaches out of: the first `held` of these, the
+    // others being there for their room.
+    let (mut place, mut held) = (Vec::<Vec<u8>>::new(), 0);
+    let mut count = |place: &mut [Vec<u8>]| {
         place.sort_unstable();
         for set in cut_sets(place) {
             // Every read in a set is already a survivor, so the count is the set's distinct barcodes.
@@ -133,19 +138,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             barcodes.dedup();
             *bins.entry(barcodes.len()).or_insert(0.0) += 1.0;
         }
-        place.clear();
     };
-    for line in kept.into_lines()? {
-        let line = line?;
-        if place
-            .first()
-            .is_some_and(|first| first[..PLACE] != line[..PLACE])
-        {
-            count(&mut place);
+    let mut lines = kept.into_lines()?;
+    while let Some(line) = lines.next_line()? {
+        if held > 0 && place[0][..PLACE] != line[..PLACE] {
+            count(&mut place[..held]);
+            held = 0;
         }
-        place.push(line);
+        if held == place.len() {
+            place.push(Vec::new());
+        }
+        place[held].clear();
+        place[held].extend_from_slice(line);
+        held += 1;
     }
-    count(&mut place);
+    count(&mut place[..held]);
 
     let mut file = MetricsFile::new();
     for header in picard_analysis::command_line::default_headers("CollectUmiPrevalenceMetrics") {

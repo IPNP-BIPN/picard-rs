@@ -390,7 +390,7 @@ impl PlaceSpool {
             reference => reference,
         };
         let place = (i64::from(reference) << 32) + i64::from(read_coordinate(record));
-        self.spool.add(library as u32, place, line)
+        self.spool.add(library as u32, place, &[line])
     }
 
     /// The places in the order the iterator's sort has them.
@@ -407,12 +407,12 @@ impl PlaceSpool {
                     place.indices.push(index);
                     place.kept.push(kept);
                 }
-                let line = match lines.next() {
-                    Some(Ok(line)) => line,
-                    Some(Err(e)) => return Some(Err(e)),
-                    None => return (!place.records.is_empty()).then_some(Ok(place)),
+                let line = match lines.next_line() {
+                    Ok(Some(line)) => line,
+                    Ok(None) => return (!place.records.is_empty()).then_some(Ok(place)),
+                    Err(e) => return Some(Err(e)),
                 };
-                let (index, record, kept) = read_back(&line, &libraries, &mut last_group);
+                let (index, record, kept) = read_back(line, &libraries, &mut last_group);
                 let same = place.records.last().is_none_or(|last| {
                     *last.library == *record.library
                         && last.reference_index == record.reference_index
