@@ -27,6 +27,9 @@ use std::collections::HashSet;
 use std::io::Read;
 use std::sync::{Mutex, OnceLock};
 
+use crate::java_hash_map::string_hash_code;
+use crate::java_hash_table::order_of_puts;
+
 static DECLARATIONS: &[u8] = include_bytes!("../tests/data/command_line_declarations.txt.gz");
 static PROBES: &[u8] = include_bytes!("../tests/data/command_line.txt.gz");
 
@@ -40,6 +43,26 @@ const ARRAY_ONLY: &[(&str, &str)] = &[
         "FLOW-FILL-EMPTY-BINS-VALUE",
     ),
     ("CollectQualityYieldMetricsFlow", "FLOW-IGNORE-T0-TAG"),
+];
+
+/// `@Argument(minElements)`, which only the legacy parser counts: every option of Picard 3.5.0 that
+/// has one, in each tool that declares or inherits it.
+const MIN_ELEMENTS: &[(&str, &str, usize)] = &[
+    ("AccumulateQualityYieldMetrics", "INPUT", 1),
+    ("AccumulateVariantCallingMetrics", "INPUT", 1),
+    ("CheckIlluminaDirectory", "LANES", 1),
+    ("CollectHsMetrics", "BAIT_INTERVALS", 1),
+    ("CollectHsMetrics", "TARGET_INTERVALS", 1),
+    ("CollectTargetedPcrMetrics", "TARGET_INTERVALS", 1),
+    ("CompareGtcFiles", "INPUT", 2),
+    ("CompareMetrics", "INPUT", 2),
+    ("CrosscheckFingerprints", "INPUT", 1),
+    ("CrosscheckReadGroupFingerprints", "INPUT", 1),
+    ("IntervalListTools", "INPUT", 1),
+    ("MakeVcfSampleNameMap", "INPUT", 1),
+    ("MergeSamFiles", "INPUT", 1),
+    ("MergeVcfs", "INPUT", 1),
+    ("SamToFastqWithTags", "SEQUENCE_TAG_GROUP", 1),
 ];
 
 const SYNTAX_TRANSITION_URL: &str =
@@ -74,12 +97,22 @@ pub fn check(tool: &str) {
     // `--NAME value`, and says so: the two parsers disagree on what is required.
     let barclay_syntax =
         std::env::var_os("PICARD_RS_BARCLAY_SYNTAX").is_some() || !is_legacy_style(&args);
-    if let Some(answer) =
-        answer(tool, &args).or_else(|| barclay_syntax.then(|| missing(tool, &args)).flatten())
-    {
+    let missing = if barclay_syntax {
+        missing
+    } else {
+        legacy_missing
+    };
+    if let Some(answer) = answer(tool, &args).or_else(|| missing(tool, &args)) {
         print!("{}", answer.stdout);
         eprint!("{}", answer.stderr);
         std::process::exit(answer.exit);
+    }
+    // `CommandLineProgram.instanceMain` keeps the line it parsed as a metrics header, and
+    // `StringHeader` takes no newline.
+    if args.iter().any(|arg| arg.contains('\n')) {
+        crate::metrics_cli::thrown(
+            "java.lang.IllegalArgumentException: Supplied String contains illegal character '\n'.",
+        );
     }
 }
 
@@ -283,6 +316,15 @@ pub fn probe_args(name: &str) -> &'static [&'static str] {
 /// What Picard 3.5.0 does with `args` for `tool` before the tool runs, or `None` when it goes on to
 /// run the tool.
 pub fn answer(tool: &str, args: &[String]) -> Option<Answer> {
+    refused_word(tool, args).or_else(|| {
+        args.iter()
+            .any(|a| a.starts_with('-'))
+            .then(|| validate(tool, &crate::args::from_barclay(tool, args)))?
+    })
+}
+
+/// What the parser refuses in the words themselves, whatever else the line should have held.
+pub fn refused_word(tool: &str, args: &[String]) -> Option<Answer> {
     let declared = declared(tool)?;
     let dashed = args.iter().any(|a| a.starts_with('-'));
     if legacy_words(args) && !dashed {
@@ -302,7 +344,6 @@ pub fn answer(tool: &str, args: &[String]) -> Option<Answer> {
         });
     }
     barclay(tool, &declared, args)
-        .or_else(|| validate(tool, &crate::args::from_barclay(tool, args)))
 }
 
 /// What `LegacyCommandLineArgumentParser.parseOption` checks of one option's value, from the
@@ -428,6 +469,105 @@ fn legacy(tool: &str, declared: &Declared, args: &[String]) -> Option<Answer> {
         }
     }
     None
+}
+
+/// `LegacyCommandLineArgumentParser.checkNumArguments`: what a `NAME=value` line is held to once
+/// every word of it has parsed. Per option, in the parser's order: a mutex partner given with it, a
+/// collection short of its `minElements`, a scalar left without a value or a partner. A required
+/// collection that names no minimum may stay empty, where Barclay refuses it.
+///
+/// shortcut: the `validate` rows have no row for an optional option that only its partner calls
+/// exclusive, so that pair is refused at the partner; dump every option if a report shows it.
+pub fn legacy_missing(tool: &str, args: &[String]) -> Option<Answer> {
+    // The full names given, each with how many values it holds: `null` empties a collection.
+    let mut given: Vec<(&'static str, usize)> = Vec::new();
+    for (name, value) in args.iter().filter_map(|arg| arg.split_once('=')) {
+        // An options file holds words this cannot see, so it does not count them.
+        if name.eq_ignore_ascii_case("OPTIONS_FILE") {
+            return None;
+        }
+        let Some(full) = full_name(tool, &name.to_uppercase()) else {
+            continue;
+        };
+        let held = given.iter().find(|(n, _)| *n == full).map_or(0, |g| g.1);
+        given.retain(|(n, _)| *n != full);
+        given.push((full, if value == "null" { 0 } else { held + 1 }));
+    }
+    let values = |name: &str| given.iter().find(|(n, _)| *n == name).map(|g| g.1);
+    let rows: Vec<Vec<&str>> = gunzip(DECLARATIONS)
+        .lines()
+        .map(|line| line.split('\t').collect::<Vec<_>>())
+        .filter(|f| f.len() == 7 && f[0] == "validate" && f[1] == tool)
+        .collect();
+    let refused = |(at, f): (usize, &Vec<&str>)| {
+        let (name, starts_empty) = (f[2], f[5] == "true");
+        // The annotation's names, then those of the options declared later that name this one, in
+        // the order of the `HashSet` they are held in.
+        let mut mutex: Vec<&str> = f[6].split(',').filter(|m| !m.is_empty()).collect();
+        for later in &rows[at + 1..] {
+            if later[6].split(',').any(|m| m == name) && !mutex.contains(&later[2]) {
+                mutex.push(later[2]);
+            }
+        }
+        let mutex = order_of_puts(mutex.into_iter().map(|m| (string_hash_code(m), m)), 16);
+        let provided: Vec<&str> = mutex
+            .iter()
+            .copied()
+            .filter(|m| values(m).is_some())
+            .collect();
+        if values(name).is_some() && !provided.is_empty() {
+            let provided = provided.join(" ");
+            return Some(format!(
+                "Option '{name}' cannot be used in conjunction with option(s) {provided}"
+            ));
+        }
+        if f[3] == "true" {
+            let least = MIN_ELEMENTS.iter().find(|m| (m.0, m.1) == (tool, name))?.2;
+            return (starts_empty && values(name).unwrap_or(0) < least)
+                .then(|| format!("Option '{name}' must be specified at least {least} times."));
+        }
+        // The legacy parser calls an option optional when it has a default.
+        if f[4] == "true" || !starts_empty || values(name).is_some() || !provided.is_empty() {
+            return None;
+        }
+        Some(if mutex.is_empty() {
+            format!("Option '{name}' is required.")
+        } else {
+            let mutex = mutex.join(", ");
+            format!("Option '{name}' is required unless any of [{mutex}] are specified.")
+        })
+    };
+    let words = args.iter().filter(|a| !a.contains('=')).count();
+    let message = rows.iter().enumerate().find_map(refused).or_else(|| {
+        let least = min_positional(tool).filter(|&least| words < least)?;
+        Some(format!(
+            "At least {least} positional arguments must be specified."
+        ))
+    })?;
+    // The usage after it is the one that follows a refused word, which a tool that takes words has
+    // no probe of.
+    let (probe, recorded) = match min_positional(tool) {
+        None => ("legacy_word", "ERROR: Invalid argument 'picard_rs_probe'."),
+        Some(_) => (
+            "legacy_unknown",
+            "ERROR: Unrecognized option: PICARD_RS_PROBE",
+        ),
+    };
+    Some(reworded(
+        tool,
+        probe,
+        recorded,
+        args,
+        &format!("ERROR: {message}"),
+    ))
+}
+
+/// How many positional words `tool` asks for, `None` when it takes none.
+fn min_positional(tool: &str) -> Option<usize> {
+    gunzip(DECLARATIONS).lines().find_map(|line| {
+        let f: Vec<&str> = line.split('\t').collect();
+        (f.len() >= 3 && f[0] == "positional" && f[1] == tool).then(|| f[2].parse().ok())?
+    })
 }
 
 fn barclay(tool: &str, declared: &Declared, args: &[String]) -> Option<Answer> {
@@ -574,11 +714,8 @@ pub fn missing(tool: &str, args: &[String]) -> Option<Answer> {
         return None;
     }
     let bare = args.iter().filter(|a| !a.contains('=')).count();
-    let min: Option<usize> = gunzip(DECLARATIONS).lines().find_map(|line| {
-        let f: Vec<&str> = line.split('\t').collect();
-        (f.len() >= 3 && f[0] == "positional" && f[1] == tool).then(|| f[2].parse().ok())?
-    });
-    min.filter(|&min| bare < min)
+    min_positional(tool)
+        .filter(|&min| bare < min)
         .map(|min| {
             barclay_refusal(
                 tool,

@@ -13,7 +13,9 @@
 use std::io::Read;
 use std::path::Path;
 
-use picard_analysis::argument_check::{answer, declared, missing, probe_args, unescape, Answer};
+use picard_analysis::argument_check::{
+    answer, declared, legacy_missing, missing, probe_args, unescape, Answer,
+};
 
 fn gunzip(name: &str) -> String {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -216,6 +218,48 @@ fn a_required_argument_left_unset_is_refused_as_barclay_refuses_it() {
                     got.stderr
                 );
             }
+        }
+    }
+}
+
+/// What Picard 3.5.0 answered the `NAME=value` lines of its own tests (RevertSamTest,
+/// SamToFastqWithTagsTest, CollectDuplicateMetricsTest among them), which its legacy parser reads
+/// and `checkNumArguments` closes.
+#[test]
+fn a_name_value_line_is_refused_as_the_legacy_parser_refuses_it() {
+    let cases = [
+        (
+            "RevertSam",
+            "INPUT=in.sam OUTPUT_BY_READGROUP=true O=d OUTPUT_MAP=m",
+            Some("ERROR: Option 'OUTPUT' cannot be used in conjunction with option(s) OUTPUT_MAP"),
+        ),
+        (
+            "SamToFastqWithTags",
+            "INPUT=in.sam FASTQ=1.fq SECOND_END_FASTQ=2.fq",
+            Some("ERROR: Option 'SEQUENCE_TAG_GROUP' must be specified at least 1 times."),
+        ),
+        (
+            "CollectDuplicateMetrics",
+            "INPUT=in.sam",
+            Some("ERROR: Option 'METRICS_FILE' is required."),
+        ),
+        // A default is enough for the legacy parser, where Barclay wants ALIGNMENT_STATUS given.
+        ("ViewSam", "INPUT=in.sam", None),
+        ("RevertSam", "INPUT=in.sam OUTPUT_MAP=m", None),
+        ("SortSam", "OPTIONS_FILE=options.txt", None),
+    ];
+    for (tool, line, expected) in cases {
+        let args: Vec<String> = line.split(' ').map(str::to_string).collect();
+        let got = legacy_missing(tool, &args);
+        assert_eq!(got.is_some(), expected.is_some(), "{tool} {line}");
+        if let (Some(got), Some(message)) = (got, expected) {
+            assert_eq!(got.exit, 1, "{tool} {line}");
+            assert!(
+                got.stderr
+                    .contains(&format!("\n{message}\n\nUSAGE: {tool} ")),
+                "{tool} {line}: {}",
+                got.stderr
+            );
         }
     }
 }
