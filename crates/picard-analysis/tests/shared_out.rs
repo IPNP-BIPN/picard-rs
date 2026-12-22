@@ -13,7 +13,7 @@ macro_rules! runs {
 
 /// `in.bam` is by coordinate, `names.bam` by name, `marked.bam` has its duplicates marked and
 /// `one.bam` is of one library. `back.bam` is not in the order it says it is, which is refused.
-const RUNS: [(&str, &str, &str); 63] = runs![
+const RUNS: [(&str, &str, &str); 65] = runs![
     "AddOATag" "I=in.bam O=out/a.bam",
     "AddOATag" "I=back.bam O=out/a.bam",
     "AddOrReplaceReadGroups" "I=in.bam O=out/a.bam RGLB=l RGPL=p RGPU=u RGSM=s",
@@ -45,6 +45,8 @@ const RUNS: [(&str, &str, &str); 63] = runs![
     "EstimateLibraryComplexity" "I=in.bam O=out/a.txt BARCODE_TAG=RX MAX_RECORDS_IN_RAM=3000",
     "FilterSamReads" "I=names.bam O=out/a.bam FILTER=includeAligned",
     "FilterSamReads" "I=names.bam O=out/a.bam FILTER=excludeAligned SO=coordinate",
+    "FilterSamReads" "I=in.bam O=out/a.bam FILTER=includePairedIntervals INTERVAL_LIST=../targets.interval_list",
+    "FilterSamReads" "I=in.bam O=out/a.bam FILTER=includeTagValues TAG=RX TAG_VALUE=ACGT",
     "FixMateInformation" "I=in.bam O=out/a.bam",
     "FixMateInformation" "I=names.bam O=out/a.bam SO=coordinate CREATE_INDEX=true",
     "MarkDuplicates" "I=in.bam O=out/a.bam M=out/a.txt CREATE_INDEX=true TAGGING_POLICY=All",

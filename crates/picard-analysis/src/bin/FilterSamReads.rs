@@ -342,6 +342,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 None => records.keeping_tags(&[b"HI"]),
             }
         }
+        "includePairedIntervals" => records.keeping_tags(&[b"HI", b"MC"]),
         _ => records.keeping_tags(&[b"HI"]),
     };
     let records = match filter.as_str() {
@@ -472,7 +473,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .expect("built above")
                 .accept_read(record, &input_header)
                 .map_err(|_| String::new()),
-            _ => keeps(record),
+            // What it refuses it shows, all of it.
+            _ => keeps(record).or_else(|_| keeps(&held.whole())),
         };
         match keep {
             Ok(true) => {
