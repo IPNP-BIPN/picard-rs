@@ -7,8 +7,8 @@
 //! * `QUALITY_FORMAT`, when given, is a CLAIM about the file, and `QualityEncodingDetector`
 //!   checks it against the first 10000 records; left out, the detector picks the format, as it
 //!   does for a regular file only (a pipe must name one);
-//! * `USE_SEQUENTIAL_FASTQS` reads the FASTQ's NAME rather than its content: the file must end in
-//!   `_001` and one of five extensions so that the next file in the series can be found. The
+//! * `USE_SEQUENTIAL_FASTQS` reads the FASTQ's NAME before its content: the file must end in
+//!   `_001` and one of five extensions so that the next files in the series can be found. The
 //!   corpus's `reads_1.fastq` does not, and the refusal quotes the whole list it expected.
 
 use htsjdk_bam::query_name;
@@ -20,7 +20,24 @@ use picard_analysis::fastq_to_sam::{
     ReadAhead, MAX_RECORDS_TO_ITERATE,
 };
 use picard_analysis::sort_sam::SortingCollection;
-use picard_analysis::stream_output::Output;
+use picard_analysis::stream_output::{check_file_is_readable, Output};
+
+/// `getSequentialFileList`, less the file itself: the readable ones numbered on from it.
+fn next_in_sequence(fastq: &str) -> Result<Vec<String>, String> {
+    let (stem, extension) = [".fastq", ".fastq.gz", ".fq", ".fq.gz", ".bfq"]
+        .into_iter()
+        .find_map(|e| Some((fastq.strip_suffix(e)?.strip_suffix("_001")?, e)))
+        .ok_or_else(|| {
+            format!(
+                "picard.PicardException: Could not parse the FASTQ extension (expected '_001' + \
+                 '[FASTQ, FASTQ_GZ, FQ, FQ_GZ, BFQ]'): {fastq}"
+            )
+        })?;
+    Ok((2..)
+        .map(|number| format!("{stem}_{number:03}{extension}"))
+        .take_while(|path| check_file_is_readable(path).is_ok())
+        .collect())
+}
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     picard_analysis::argument_check::check("FastqToSam");
@@ -125,30 +142,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // An empty input never reads a quality, so the format it is converted with does not matter.
     let format = format.unwrap_or_else(|| "Standard".to_string());
 
-    // `getSequentialFileList`, which reads the NAME rather than the content. It is checked
-    // AFTER the quality format, which is why a row that gets both wrong is refused for the
-    // quality and not for the name.
+    // The names are checked AFTER the quality format, which is why a row that gets both wrong is
+    // refused for the quality and not for the name.
+    let mut sources = vec![(first_source, second_source)];
     if flag("USE_SEQUENTIAL_FASTQS=", false) {
-        let name = fastq
-            .rsplit('/')
-            .next()
-            .unwrap_or(&fastq)
-            .to_ascii_uppercase();
-        let sequential = [
-            "_001.FASTQ",
-            "_001.FASTQ.GZ",
-            "_001.FQ",
-            "_001.FQ.GZ",
-            "_001.BFQ",
-        ]
-        .iter()
-        .any(|suffix| name.ends_with(suffix));
-        if !sequential {
-            eprintln!(
-                "Exception in thread \"main\" picard.PicardException: Could not parse the FASTQ \
-                 extension (expected '_001' + '[FASTQ, FASTQ_GZ, FQ, FQ_GZ, BFQ]'): {fastq}"
-            );
-            std::process::exit(1);
+        let next = |path: &str| next_in_sequence(path).unwrap_or_else(|t| refuse(t));
+        let firsts = next(&fastq);
+        let seconds = second.as_deref().map(next);
+        if let Some(seconds) = seconds.as_ref().filter(|s| s.len() != firsts.len()) {
+            refuse(format!(
+                "picard.PicardException: Found {} files for FASTQ and {} files for FASTQ2.",
+                firsts.len() + 1,
+                seconds.len() + 1
+            ));
+        }
+        for (at, first) in firsts.iter().enumerate() {
+            let second = seconds.as_ref().map(|seconds| source(&seconds[at]));
+            sources.push((source(first)?, second.transpose()?));
         }
     }
 
@@ -185,8 +195,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         quality_format: format,
         allow_and_ignore_empty_lines: skip_blank_lines,
     };
-    let records = fastq_records(&first_source, second_source.as_ref(), &options)
-        .unwrap_or_else(|thrown| refuse(thrown));
+    // Every file is opened before the first record is made.
+    let records = sources
+        .iter()
+        .map(|(first, second)| fastq_records(first, second.as_ref(), &options))
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap_or_else(|thrown| refuse(thrown))
+        .into_iter()
+        .flatten();
     // A queryname output is sorted through a SortingCollection, and any other is written in the
     // FASTQ's order; either way a refused record leaves no output.
     let sorted: Box<dyn Iterator<Item = Result<BamRecord, String>>> =
