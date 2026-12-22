@@ -155,6 +155,20 @@ fn a_violation_is_named_as_well_as_counted() {
     assert_eq!(violations, vec![Violation::HomRefHomVarHom]);
 }
 
+/// `FindMendelianViolationsTest.testFindMedelianViolations`: chrX:155701382 of
+/// `CEUTrio_plus_FAKE.vcf`, whose father is not called. Picard leaves it out of `FAKE.vcf`, though
+/// a son has his X from his mother (MendelianViolationDetector.java:126).
+#[test]
+fn a_parent_that_is_not_called_takes_the_trio_out_even_where_the_child_is_haploid() {
+    let judged = |father: &str| {
+        let site = site("chrX", genotype(father), genotype("0/0"), genotype("1/1"));
+        collect(&[site], &trio(Sex::Male), &Options::default()).1
+    };
+    assert_eq!(judged("./."), vec![]);
+    let kinds: Vec<Violation> = judged("0/0").into_iter().map(|(_, kind)| kind).collect();
+    assert_eq!(kinds, vec![Violation::HaploidDenovo]);
+}
+
 /// The floor that a de-novo call is judged by is the likelihood, not the quality.
 #[test]
 fn the_quality_floor_reads_the_likelihood() {
