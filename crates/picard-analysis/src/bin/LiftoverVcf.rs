@@ -381,6 +381,58 @@ fn lift_variant(
     Some((vc, touched))
 }
 
+/// The line of a record that lifting moves and does not otherwise change, into `out`, and where to:
+/// one that lands on the forward strand on the bases its REF has. `raw` is the line the encoder
+/// writes for it where it is. `None` when anything else would be written, whatever that is.
+fn lift_line(
+    raw: &str,
+    variant: &VariantContext,
+    out: &mut String,
+    lift: impl FnOnce(&Interval) -> Option<(Interval, String)>,
+) -> Option<Interval> {
+    let source = Interval {
+        contig: variant.contig.clone(),
+        start: variant.start as i32,
+        end: variant.stop as i32,
+        negative_strand: false,
+        name: None,
+    };
+    let (target, there) = lift(&source)?;
+    let mut columns = raw.splitn(8, '\t').skip(2);
+    let fixed: [&str; 5] = std::array::from_fn(|_| columns.next().unwrap_or_default());
+    let [id, reference, alternates, qual, filter] = fixed;
+    let rest = columns.next()?;
+    let info = rest.split('\t').next()?;
+    let changed = |field: &str| {
+        let key = field.split_once('=').map_or(field, |(key, _)| key);
+        [END_KEY, SWAPPED_ALLELES, REV_COMPED_ALLELES].contains(&key)
+    };
+    if target.negative_strand
+        || !there.eq_ignore_ascii_case(reference)
+        || info.split(';').any(changed)
+    {
+        return None;
+    }
+    // An unfiltered source comes out as PASS.
+    let filter = if filter == "." { "PASS" } else { filter };
+    let start = target.start.to_string();
+    out.clear();
+    for column in [
+        &target.contig,
+        &start,
+        id,
+        reference,
+        alternates,
+        qual,
+        filter,
+    ] {
+        out.push_str(column);
+        out.push('\t');
+    }
+    out.push_str(rest);
+    Some(target)
+}
+
 /// `LiftoverUtils.swapRefAlt`.
 fn swap_ref_alt(vc: &VariantContext, to_reverse: &[String], to_drop: &[String]) -> VariantContext {
     let mut swapped = vc.clone();
@@ -519,6 +571,9 @@ impl LineEncoder {
     }
 }
 
+/// In place of a held line's stop: the line is one the writer has yet to look at.
+const ENCODED: i64 = i64::MIN;
+
 /// One output's records until the input is read: encoded lines, or for a `.bcf` the records
 /// themselves.
 enum Held {
@@ -544,13 +599,22 @@ impl Held {
 
     fn add(&mut self, key: (u32, i64), record: Record, line: &str) {
         match self {
-            Held::Lines(spool) => spool
-                .add(key.0, key.1, line.as_bytes())
-                .unwrap_or_else(|e| {
-                    refuse(&format!("htsjdk.samtools.util.RuntimeIOException: {e}"))
-                }),
+            Held::Lines(_) => self.add_line(key, line, ENCODED),
             Held::Records(records) => records.push((key.0, key.1, record)),
         }
+    }
+
+    /// A line and the `stop` of its record, which makes it one to write as it is, or [`ENCODED`].
+    fn add_line(&mut self, key: (u32, i64), line: &str, stop: i64) {
+        let Held::Lines(spool) = self else {
+            unreachable!("a BCF output holds records")
+        };
+        let mut held = Vec::with_capacity(8 + line.len());
+        held.extend_from_slice(&stop.to_le_bytes());
+        held.extend_from_slice(line.as_bytes());
+        spool
+            .add(key.0, key.1, &held)
+            .unwrap_or_else(|e| refuse(&format!("htsjdk.samtools.util.RuntimeIOException: {e}")));
     }
 }
 
@@ -587,15 +651,22 @@ fn write_all(
                 let line = line.unwrap_or_else(|e| {
                     die(&format!("htsjdk.samtools.util.RuntimeIOException: {e}"))
                 });
+                let (stop, line) = line.split_at(8);
+                let stop = i64::from_le_bytes(stop.try_into().expect("eight bytes"));
+                if stop != ENCODED {
+                    let line = std::str::from_utf8(line).expect("a line held as text");
+                    writer.add_line(line, stop).unwrap_or_else(|e| fail(e));
+                    continue;
+                }
                 // A line this tool encoded is mostly written back as it is, where the raw path's
                 // grammar proves the encoder would write it so.
-                let raw = std::str::from_utf8(&line)
+                let raw = std::str::from_utf8(line)
                     .ok()
                     .zip(raw_types.as_ref())
                     .and_then(|(text, types)| {
                         picard_analysis::vcf_io::raw_record(text, header, types)
                     });
-                let record = raw.unwrap_or_else(|| encoder.decode(&info_types, &line, version));
+                let record = raw.unwrap_or_else(|| encoder.decode(&info_types, line, version));
                 writer.add(&record).unwrap_or_else(|e| fail(e));
             }
         }
@@ -839,7 +910,7 @@ fn main() {
     };
     let out_encoder = LineEncoder::new(&out_header, lifted_missing);
     let reject_encoder = LineEncoder::new(&reject_header, MissingFields::Allow);
-    let mut add_lifted = |record: Record, line: &mut String| {
+    let add_lifted = |lifted: &mut Held, record: Record, line: &mut String| {
         if let Err(e) = out_encoder.encode(&record, line) {
             refuse(&e.exception());
         }
@@ -858,8 +929,36 @@ fn main() {
         r
     };
 
+    // Into a text output, a line that is lifted by its position alone is held as it will be
+    // written. Any other is decoded.
+    if !is_bcf(&output) && !write_original_position {
+        vcf.raw_lines(&out_header);
+    }
+    let in_types = htsjdk_vcf::record_parse::InfoTypes::new(&file.header);
     while let Some(record) = vcf.try_next() {
-        let record = &record.unwrap_or_else(|exception| die(&exception));
+        let mut record = record.unwrap_or_else(|exception| die(&exception));
+        if let Some(raw) = &record.raw {
+            let lifts = lift_line(raw, &record.variant, &mut line, |source| {
+                let target = lift_over.lift_over_with_min_match(source, min_match)?;
+                let contig = *ref_seqs.get(&target.contig[..])?;
+                let length = contigs.length(contig);
+                let bases = Bases {
+                    spots: &spots,
+                    contig,
+                    length,
+                };
+                let there = slice(&bases, target.start.into(), target.end.into());
+                Some((target, there))
+            });
+            if let Some(target) = lifts {
+                let key = (index_of(&target.contig), target.start.into());
+                lifted.add_line(key, &line, target.end.into());
+                continue;
+            }
+            let kept = vcf.keep(record);
+            record = vcf.restore(kept, &in_types);
+        }
+        let record = &record;
         let ctx = &record.variant;
         let source = Interval {
             contig: ctx.contig.clone(),
@@ -922,6 +1021,7 @@ fn main() {
                 && recover_swapped
             {
                 add_lifted(
+                    &mut lifted,
                     Record {
                         variant: swap_ref_alt(&vc, &tags_to_reverse, &tags_to_drop),
                         lazy_genotypes: None,
@@ -966,6 +1066,7 @@ fn main() {
                 record.lazy_genotypes.clone()
             };
             add_lifted(
+                &mut lifted,
                 Record {
                     variant: vc,
                     lazy_genotypes,
