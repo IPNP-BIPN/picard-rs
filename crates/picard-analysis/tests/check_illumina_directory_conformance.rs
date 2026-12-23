@@ -266,6 +266,8 @@ fn a_directory_that_is_not_there_is_refused_before_anything_is_logged() {
     ];
     let (code, log) = check(&std::env::temp_dir(), &args);
     assert_eq!(code, Some(1));
+    // Only the notice of the old syntax goes before it.
+    let log = &log[log.iter().rposition(String::is_empty).unwrap() + 1..];
     let refusal = "Exception in thread \"main\" htsjdk.samtools.SAMException: \
                    Directory does not exist: /nowhere/at/all";
     assert_eq!(log, [refusal]);

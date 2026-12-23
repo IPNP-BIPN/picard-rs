@@ -62,7 +62,7 @@ RUN_FRAME = re.compile(
 # container and compares all of what it holds; `mask` sets something aside, and gatk-rs's
 # tools/reports/generate.py counts it against the tool's 100% unless a limit in its
 # tools/reports/limits.json names it, on the proof prove_masks.py measures here. The summary line
-# prints those that fired. The last five are picard_tests.py's, whose docstring says why.
+# prints those that fired. The last four are picard_tests.py's, whose docstring says why.
 NORMALISATIONS = {
     "bgzf-content": ("decode", "a BGZF file compared as the bytes it inflates to (decisions 0001, 0029)"),
     "start-time": ("mask", "a metrics file's `# Started on` line"),
@@ -71,7 +71,6 @@ NORMALISATIONS = {
     "run-frame": ("mask", "the run's banners, memory report and help footer around a log answer"),
     "stderr-frame": ("mask", "the frame lines around an answer printed on stderr"),
     "hashset-order": ("mask", "a Java HashSet printed in a refusal or a command line, compared as a set"),
-    "legacy-notice": ("mask", "the notice Picard logs before a `NAME=value` run, in an answer printed on stderr"),
     "bam-index-content": ("decode", "a BAM index's offsets, as positions in the inflated BAM (htsjdk-rs decision 0056)"),
     "tribble-time": ("mask", "the indexed file's time stamp in a Tribble index"),
     "pdf-pages": ("mask", "a chart, compared by the number and the size of its pages (docs/plots.md)"),

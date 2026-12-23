@@ -20,9 +20,9 @@ use crate::barclay::{java_lines, java_trim};
 fn printed(tool: &str, name: &str, message: &str) -> (String, String) {
     let recorded = probe(tool, name).expect("every tool's probes are in the golden");
     let words: Vec<String> = probe_args(name).iter().map(|w| w.to_string()).collect();
-    let rest = recorded
+    let (_, rest) = recorded
         .stderr
-        .strip_prefix(banner(tool, &words).as_str())
+        .split_once(&(banner(tool, &words) + "\n"))
         .expect("the probe's banner is the one this port builds");
     let (log, usage) = rest
         .split_once(&format!("ERROR: {message}\n\n"))

@@ -27,6 +27,14 @@ fn run_tool(tool: &str, words: &[String]) -> Answer {
     }
 }
 
+/// The answer with the time of its log lines set to the golden's.
+fn without_clock(mut answer: Answer) -> Answer {
+    let time = regex::Regex::new(r"(?m)^(INFO|WARNING|ERROR)\t[-0-9]{10} [:0-9]{8}\t").unwrap();
+    let time = time.replace_all(&answer.stderr, "$1\t1970-01-01 00:00:00\t");
+    answer.stderr = time.into_owned();
+    answer
+}
+
 /// One test only: it runs in a directory of its own, which holds the files the lines name.
 #[test]
 fn every_line_is_read_or_refused_as_picard_does() {
@@ -73,7 +81,7 @@ fn every_line_is_read_or_refused_as_picard_does() {
                 by_the_tool += 1;
                 run_tool(tool, &words)
             });
-            (Err(port), Err(answer))
+            (Err(without_clock(port)), Err(answer))
         };
         if port != picard {
             failures.push(format!("{line}\n{}", difference(&port, &picard)));

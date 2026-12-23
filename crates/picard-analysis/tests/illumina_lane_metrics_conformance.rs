@@ -270,13 +270,16 @@ fn files_of_two_versions_are_refused() {
     ];
     let (ran, rows) = nova_seq("mixed", &files);
     assert_eq!((ran.code, rows.len()), (1, 0));
-    let said: Vec<&str> = ran.said.lines().collect();
+    let mut said = ran
+        .said
+        .lines()
+        .skip_while(|line| !line.starts_with("ERROR\t"));
+    let said = [said.next().unwrap(), said.next().unwrap()];
     assert!(
-        said[0].starts_with("ERROR\t")
-            && said[0].ends_with(
-                "\tIlluminaLaneMetricsCollector\tFile {}/run/InterOp/C2.1/TileMetricsOut.bin \
+        said[0].ends_with(
+            "\tIlluminaLaneMetricsCollector\tFile {}/run/InterOp/C2.1/TileMetricsOut.bin \
                  version 3 does not match expected version 2."
-            ),
+        ),
         "{}",
         said[0]
     );

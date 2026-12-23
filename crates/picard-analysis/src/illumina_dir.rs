@@ -478,7 +478,7 @@ fn fake_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     writer.finish().map(drop)
 }
 
-/// An `htsjdk.samtools.util.Log` line at INFO, with a clock the harness drops.
+/// An `htsjdk.samtools.util.Log` line at INFO.
 pub fn log_info(class: &str, message: &str) {
-    eprintln!("INFO\t1970-01-01 00:00:00\t{class}\t{message}");
+    crate::vcf_io::log("INFO", class, message);
 }

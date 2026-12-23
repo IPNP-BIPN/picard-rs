@@ -193,12 +193,8 @@ fn every_case_ends_as_the_reference_ended() {
         std::fs::write(dir.join("in.sam"), input).unwrap();
         let run = Command::new(env!("CARGO_BIN_EXE_UmiAwareMarkDuplicatesWithMateCigar"))
             .current_dir(&dir)
-            .args([
-                "I=in.sam",
-                &format!("O={output}"),
-                "M=metrics.txt",
-                "UMI_METRICS=umi.txt",
-            ])
+            .args(["-I", "in.sam", "-O", output, "-M", "metrics.txt"])
+            .args(["-UMI_METRICS", "umi.txt"])
             .output()
             .unwrap();
         let out = dir.join(output);

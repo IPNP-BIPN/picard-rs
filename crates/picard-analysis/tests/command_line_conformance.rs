@@ -28,6 +28,40 @@ fn gunzip(name: &str) -> String {
     text
 }
 
+/// The text with the time of its log lines set to the golden's.
+fn without_clock(log: &str) -> String {
+    let time = regex::Regex::new(r"(?m)^(INFO|WARNING|ERROR)\t[-0-9]{10} [:0-9]{8}\t").unwrap();
+    let log = time.replace_all(log, "$1\t1970-01-01 00:00:00\t");
+    log.into_owned()
+}
+
+/// `CommandLineProgram.instanceMain` logs it before it parses the line, whether or not the tool then
+/// runs (CommandLineProgram.java:189-207).
+#[test]
+fn a_line_in_the_old_syntax_is_noted_before_the_tool_runs() {
+    let logged = |words: &[&str]| {
+        let (words, mut log): (Vec<_>, _) =
+            (words.iter().map(|w| w.to_string()).collect(), String::new());
+        read("BamIndexStats", &words, &mut log).expect("the tool runs");
+        without_clock(&log)
+    };
+    assert_eq!(
+        logged(&["INPUT=a.bam", "QUIET=true"]),
+        "INFO\t1970-01-01 00:00:00\tBamIndexStats\t\n\n\
+         ********** NOTE: Picard's command line syntax is changing.\n\
+         **********\n\
+         ********** For more information, please see:\n\
+         ********** \n\
+         https://github.com/broadinstitute/picard/wiki/Command-Line-Syntax-Transition-For-Users-(Pre-Transition)\n\
+         **********\n\
+         ********** The command line looks like this in the new syntax:\n\
+         **********\n\
+         **********    BamIndexStats -INPUT a.bam -QUIET true\n\
+         **********\n\n\n"
+    );
+    assert_eq!(logged(&["--INPUT", "a.bam"]), "");
+}
+
 #[test]
 fn every_probe_is_answered_as_the_reference_answered_it() {
     let golden = gunzip("command_line.txt.gz");
@@ -45,8 +79,9 @@ fn every_probe_is_answered_as_the_reference_answered_it() {
             !words.is_empty(),
             "a probe this test does not know: {probe}"
         );
-        let port = read(tool, &words, &mut String::new())
+        let mut port = read(tool, &words, &mut String::new())
             .expect_err(&format!("{tool} {probe} is not refused"));
+        port.stderr = without_clock(&port.stderr);
         assert_eq!(port.exit, expected.exit, "{tool} {probe}: exit");
         assert_eq!(port.stdout, expected.stdout, "{tool} {probe}: stdout");
         if port.stderr != expected.stderr {

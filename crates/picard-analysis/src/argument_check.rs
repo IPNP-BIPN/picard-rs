@@ -162,6 +162,9 @@ pub fn read(tool: &str, words: &[String], log: &mut String) -> Result<Parsed, An
     let legacy = is_legacy_style(words);
     // `isLegacyPicardStyle` runs in `instanceMain` too, and warns each time.
     log.push_str(&mixed_warning(tool, words));
+    if legacy {
+        *log += &(crate::vcf_io::log_line("INFO", tool, &banner(tool, words)) + "\n");
+    }
     let read = parse(tool, words, log).and_then(|parsed| {
         if legacy {
             crate::legacy::validate(tool, &parsed)?;
@@ -172,9 +175,6 @@ pub fn read(tool: &str, words: &[String], log: &mut String) -> Result<Parsed, An
     });
     read.map_err(|stop| {
         let mut answer = stop.answer(tool, legacy);
-        if legacy {
-            log.push_str(&banner(tool, words));
-        }
         answer.stderr.insert_str(0, log);
         answer
     })
@@ -369,7 +369,7 @@ pub fn banner(tool: &str, words: &[String]) -> String {
             Some((name, value)) => format!("-{name} {value}"),
         })
         .collect();
-    let message = [
+    [
         "",
         "",
         "********** NOTE: Picard's command line syntax is changing.",
@@ -385,8 +385,7 @@ pub fn banner(tool: &str, words: &[String]) -> String {
         "",
         "",
     ]
-    .join("\n");
-    format!("INFO\t1970-01-01 00:00:00\t{tool}\t{message}\n")
+    .join("\n")
 }
 
 /// The words `CommandLineDump` put after the tool's name for each probe.

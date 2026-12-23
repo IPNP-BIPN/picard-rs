@@ -169,8 +169,6 @@ pub fn refuse_chart_without_r(tool: &str, chart_requested: bool) {
 /// one message per line.
 pub fn refuse_validation(tool: &str, messages: &[String]) -> ! {
     if crate::args::line().is_some_and(|line| !line.barclay) {
-        let words: Vec<String> = std::env::args().skip(1).collect();
-        eprint!("{}", crate::argument_check::banner(tool, &words));
         eprint!("{}", crate::legacy::usage(tool));
     } else {
         eprint!("{}", crate::argument_check::usage(tool));

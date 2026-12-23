@@ -2606,6 +2606,11 @@ pub fn log_error(tool: &str, message: &str) {
 
 /// The same line at another of `Log.LogLevel`'s levels, named as the enum names it (`WARNING`).
 pub fn log(level: &str, tool: &str, message: &str) {
+    eprintln!("{}", log_line(level, tool, message));
+}
+
+/// What [`log`] prints, without the line's end.
+pub fn log_line(level: &str, tool: &str, message: &str) -> String {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
@@ -2621,12 +2626,12 @@ pub fn log(level: &str, tool: &str, message: &str) {
     let day = doy - (153 * mp + 2) / 5 + 1;
     let month = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = yoe + era * 400 + i64::from(month <= 2);
-    eprintln!(
+    format!(
         "{level}\t{year:04}-{month:02}-{day:02} {:02}:{:02}:{:02}\t{tool}\t{message}",
         seconds / 3_600,
         seconds % 3_600 / 60,
         seconds % 60
-    );
+    )
 }
 
 /// Print the line the JVM prints for an uncaught exception, and exit the way it does.

@@ -27,12 +27,11 @@ included (both sides are given the same words at the same paths), but for three 
 is compared by what it answers: its virtual offsets are resolved in the BAM beside it, whose
 blocks the two sides deflate with other libraries (htsjdk-rs decision 0056). A PDF is compared by
 its pages, since the port draws them with scripts of its own (docs/plots.md). A Tribble index's
-time stamp is masked. Where the answer is what the tool prints on standard error, the notice Picard
-logs before every `NAME=value` run is left out, since the port logs it only before a refusal. A row
-that differs is run once more by the reference with HotSpot's `Math` intrinsics off, which is Java's
-fdlibm on every other platform and the port's on all of them (htsjdk-rs decision 0052): one that
-matches then is counted, and counted again as `fdlibm`. All five are declared in
-`run_array.NORMALISATIONS`, and `normalised` lists the rules a row or a tool went through.
+time stamp is masked. A row that differs is run once more by the reference with HotSpot's `Math`
+intrinsics off, which is Java's fdlibm on every other platform and the port's on all of them
+(htsjdk-rs decision 0052): one that matches then is counted, and counted again as `fdlibm`. All four
+are declared in `run_array.NORMALISATIONS`, and `normalised` lists the rules a row or a tool went
+through.
 
     # the captured blobs, by content digest (two release assets; see the workflow's job)
     python3 tools/coverage/picard_tests.py run --picard picard-src --inputs picard-inputs \
@@ -415,8 +414,6 @@ def pdf_pages(raw):
 
 ANSWER = threading.Lock()
 
-LEGACY_NOTICE = re.compile(r"(?m)^INFO\t[^\n]*\t\n(\n|\*{10}[^\n]*\n|https://[^\n]*\n)+")
-
 
 def side_answer(start, out_dir, entry):
     """(exit code, the answer compared, the declared rules it went through), read as `run_array.py`
@@ -434,7 +431,6 @@ def side_answer(start, out_dir, entry):
         else:
             text = written(out_dir, before)
             if entry.get("output") == "stderr":
-                result.stderr = run_array.noted("legacy-notice", result.stderr, LEGACY_NOTICE.sub("", result.stderr))
                 text = run_array.stream_answer(result, "stderr") + text
             elif result.stdout:  # a tool given no output file prints its answer (ValidateSamFile's report)
                 text += f"== <stdout>\n{result.stdout}\n"
@@ -656,8 +652,6 @@ def self_check():
     two = [b"".join([*index, *(((at << 16) + 10).to_bytes(8, "little") for at in ends), bytes(4)]) for ends in ((30, 60), (28, 56))]
     ends = [bam_index(raw, {0: 0, size: 100, 2 * size: 200}) for raw, size in zip(two, (30, 28))]
     assert ends[0] == ends[1] != bam_index(two[0], {0: 0, 28: 100, 56: 200})
-    notice = "INFO\t2026-01-01 00:00:00\tT\t\n\n********** NOTE: x\n********** \nhttps://y\n**********\n\n\nINFO\t2026-01-01 00:00:00\tT\tz\n"
-    assert LEGACY_NOTICE.sub("", notice) == "INFO\t2026-01-01 00:00:00\tT\tz\n"
     assert pdf_pages(b"%PDF-1.4 /Type /Pages /MediaBox [0 0 504 504] /Type /Page\n/Type /Page\n") == "PDF pages=2 sizes=['0 0 504 504']"
 
 

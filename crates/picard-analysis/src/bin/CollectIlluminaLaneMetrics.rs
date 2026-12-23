@@ -193,7 +193,7 @@ fn tiles_of_version_two(
                     );
                     if pa.is_none() && pb.is_none() && !strict {
                         if lenient {
-                            eprintln!("WARN\t1970-01-01 00:00:00\tTileMetricsUtil\t{message}");
+                            picard_analysis::vcf_io::log("WARNING", "TileMetricsUtil", &message);
                         }
                         (0.0, 0.0)
                     } else {
