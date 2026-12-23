@@ -687,6 +687,10 @@ impl IndividualCollector {
             // The usual block: no bisulfite question, and every index below in range. This is the
             // hottest loop of the tool, and the counters need not be touched once per base.
             let in_reference = (block.length as usize).min(ref_length.saturating_sub(ref_index));
+            // A block beyond the end of the contig, which a CIGAR may have where it is not refused.
+            if in_reference == 0 {
+                continue;
+            }
             let read_end = read_index + in_reference;
             if !opts.is_bisulfite_sequenced
                 && read_end <= read_bases.len()
@@ -1354,6 +1358,22 @@ mod tests {
         c.finish(&opts).unwrap();
         assert_eq!(c.metrics.bad_cycles, 2);
         assert_eq!(c.metrics.pf_hq_median_mismatches, 2.0);
+    }
+
+    /// Bases are counted as far as the contig goes, also where a whole block is beyond its end.
+    #[test]
+    fn a_block_beyond_the_contig_counts_nothing() {
+        let read = rec(&[(10, Op::M), (5, Op::D), (10, Op::M)], &[b'A'; 20], 0);
+        for (length, counted) in [(25, 20), (18, 13), (15, 10), (12, 10), (0, 0)] {
+            let mut c = IndividualCollector::new(Category::Unpaired);
+            c.accept(
+                &read,
+                Some((&[b'A'; 25][..length]).into()),
+                &Options::default(),
+                &AdapterUtility::with_defaults(),
+            );
+            assert_eq!(c.metrics.pf_aligned_bases, counted, "a contig of {length}");
+        }
     }
 
     /// The 3' soft clip latch: a leading clip never counts, a trailing one does, and on the
