@@ -160,24 +160,45 @@ fn boolean_argument(prefix: &str) -> bool {
 /// With `CREATE_MD5_FILE`, the digest of the finished file beside it as `Md5CalculatingOutputStream`
 /// leaves it: thirty-two lower-case hex digits and no newline. Only a regular file has one.
 pub fn write_digest(path: &str) -> std::io::Result<()> {
-    use md5::{Digest, Md5};
     use std::io::BufRead;
-    if !boolean_argument("CREATE_MD5_FILE=") || !std::fs::metadata(path)?.is_file() {
+    let mut digest = Digest::asked();
+    if digest.0.is_none() || !std::fs::metadata(path)?.is_file() {
         return Ok(());
     }
-    let mut md5 = Md5::new();
     let mut file = std::io::BufReader::with_capacity(1 << 20, std::fs::File::open(path)?);
     loop {
         let bytes = file.fill_buf()?;
         if bytes.is_empty() {
             break;
         }
-        md5.update(bytes);
+        digest.update(bytes);
         let read = bytes.len();
         file.consume(read);
     }
-    let digest: String = md5.finalize().iter().map(|b| format!("{b:02x}")).collect();
-    std::fs::write(format!("{path}.md5"), digest)
+    digest.write_beside(path)
+}
+
+/// The digest `CREATE_MD5_FILE` asks for, of the bytes given to it: a gzipped FASTQ's is its text's,
+/// since `Md5CalculatingOutputStream` is put around the stream that compresses (IOUtil.java:872).
+pub struct Digest(Option<md5::Md5>);
+
+impl Digest {
+    pub fn asked() -> Digest {
+        Digest(boolean_argument("CREATE_MD5_FILE=").then(md5::Md5::default))
+    }
+
+    pub fn update(&mut self, bytes: &[u8]) {
+        if let Some(md5) = &mut self.0 {
+            md5::Digest::update(md5, bytes);
+        }
+    }
+
+    pub fn write_beside(self, path: &str) -> std::io::Result<()> {
+        let Some(md5) = self.0 else { return Ok(()) };
+        let digest = md5::Digest::finalize(md5);
+        let digest: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+        std::fs::write(format!("{path}.md5"), digest)
+    }
 }
 
 /// `header` and `records` written to `path` as a CRAM.

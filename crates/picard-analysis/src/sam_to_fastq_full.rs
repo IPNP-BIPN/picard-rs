@@ -25,6 +25,7 @@ use std::os::unix::fs::FileExt;
 
 use crate::bam_pieces::{Relay, Work};
 use crate::bam_stream::{cores, AsRead, Records};
+use crate::cram_output::{write_digest, Digest};
 
 const READ_PAIRED: u16 = 0x1;
 const READ_NEGATIVE_STRAND: u16 = 0x10;
@@ -162,7 +163,7 @@ pub struct Outputs {
 
 enum Sink {
     Text(BufWriter<File>),
-    Gzip(Box<BgzfWriter<BufWriter<File>>>),
+    Gzip(Box<BgzfWriter<BufWriter<File>>>, Digest),
     Failed(io::Error),
 }
 
@@ -173,7 +174,7 @@ impl Outputs {
                 crate::stream_output::track(&path);
                 let file = BufWriter::with_capacity(1 << 18, file);
                 if path.ends_with(".gz") {
-                    Sink::Gzip(Box::new(crate::output::bgzf_writer(file)))
+                    Sink::Gzip(Box::new(crate::output::bgzf_writer(file)), Digest::asked())
                 } else {
                     Sink::Text(file)
                 }
@@ -188,7 +189,10 @@ impl Outputs {
         let sink = &mut self.files[index].1;
         let written = match sink {
             Sink::Text(out) => out.write_all(text),
-            Sink::Gzip(out) => out.write_all(text),
+            Sink::Gzip(out, digest) => {
+                digest.update(text);
+                out.write_all(text)
+            }
             Sink::Failed(_) => Ok(()),
         };
         if let Err(e) = written {
@@ -229,11 +233,14 @@ impl Outputs {
                 continue;
             }
             let closed = match sink {
-                Sink::Text(out) => out.into_inner().map_err(|e| e.into_error()).map(drop),
-                Sink::Gzip(out) => out
+                Sink::Text(out) => out
+                    .into_inner()
+                    .map_err(|e| e.into_error())
+                    .and_then(|_| write_digest(&path)),
+                Sink::Gzip(out, digest) => out
                     .into_inner()
                     .and_then(|out| out.into_inner().map_err(|e| e.into_error()))
-                    .map(drop),
+                    .and_then(|_| digest.write_beside(&path)),
                 Sink::Failed(e) => Err(e),
             };
             if let Err(e) = closed {
@@ -943,17 +950,15 @@ fn write_in_pieces(records: Records, layout: &Layout, out: &mut Outputs) -> Resu
         })
 }
 
-/// `doWork`, from the writers to the `MATE_NOT_FOUND` check. `strict` is whether
-/// `VALIDATION_STRINGENCY` is `STRICT`, which is the only stringency that turns reads left without
-/// a mate into a failure, and only once everything has been written.
+/// `doWork`, up to the closing of the writers: the reads left without their mate, or what is
+/// thrown.
 pub fn run(
     header: &SamHeader,
     records: Records,
     opts: &Options,
-    strict: bool,
-) -> (Outputs, Result<(), String>) {
+) -> (Outputs, Result<usize, String>) {
     let mut out = Outputs::default();
-    let result = run_into(header, records, opts, strict, &mut out);
+    let result = run_into(header, records, opts, &mut out);
     (out, result)
 }
 
@@ -961,9 +966,8 @@ fn run_into(
     header: &SamHeader,
     records: Records,
     opts: &Options,
-    strict: bool,
     out: &mut Outputs,
-) -> Result<(), String> {
+) -> Result<usize, String> {
     let groups = &header.read_groups;
     let rg_tag = opts.rg_tag.as_deref().unwrap_or("null");
     // `generateWriters`: the key `None` is the reads without a read group.
@@ -1085,16 +1089,8 @@ fn run_into(
         writers,
         tag_writers,
     };
-    let waiting = match write_in_pieces(records.keeping_tags(keep.leak()), &layout, out) {
-        Ok(waiting) => waiting,
-        Err(records) => write_in_turn(records, &layout, out)?,
-    };
-    if waiting != 0 && strict {
-        return Err(format!(
-            "htsjdk.samtools.SAMFormatException: SAM validation error: ERROR::MATE_NOT_FOUND:Found {waiting} unpaired mates"
-        ));
-    }
-    Ok(())
+    write_in_pieces(records.keeping_tags(keep.leak()), &layout, out)
+        .or_else(|records| write_in_turn(records, &layout, out))
 }
 
 /// The runnable binary, for both tools: `NAME=value` arguments in, the files and the exit code
@@ -1172,20 +1168,27 @@ pub fn main_with(with_tags: bool) -> ! {
             std::process::exit(1);
         }
     };
-    let (outputs, result) = run(&header, records, &opts, stringency == "STRICT");
-    // The reference throws out of writers it never closes.
-    if let Err(thrown) = &result {
-        outputs.abandon_unclosed();
-        eprintln!("Exception in thread \"main\" {thrown}");
-        std::process::exit(1);
-    }
+    let (outputs, result) = run(&header, records, &opts);
+    let waiting = match result {
+        Ok(waiting) => waiting,
+        Err(thrown) => {
+            // The reference throws out of writers it never closes.
+            outputs.abandon_unclosed();
+            crate::metrics_cli::thrown(&thrown)
+        }
+    };
     if let Err(failed) = outputs.finish() {
         eprintln!("{failed}");
         std::process::exit(1);
     }
-    if let Err(thrown) = result {
-        eprintln!("Exception in thread \"main\" {thrown}");
-        std::process::exit(1);
+    // `SAMUtils.processValidationError`, once every writer is closed.
+    let error = format!("ERROR::MATE_NOT_FOUND:Found {waiting} unpaired mates");
+    match stringency.as_str() {
+        "STRICT" if waiting != 0 => crate::metrics_cli::thrown(&format!(
+            "htsjdk.samtools.SAMFormatException: SAM validation error: {error}"
+        )),
+        "LENIENT" if waiting != 0 => eprintln!("Ignoring SAM validation error: {error}"),
+        _ => {}
     }
     std::process::exit(0);
 }
@@ -1223,8 +1226,8 @@ mod tests {
             ("a", 141),
             ("c", 141),
         ]);
-        let (out, result) = run(&header, records, &opts, true);
-        result.unwrap();
+        let (out, result) = run(&header, records, &opts);
+        assert_eq!(result, Ok(0));
         out.finish().unwrap();
         let first = std::fs::read_to_string(dir.join("1.fq")).unwrap();
         let names: Vec<&str> = first.lines().step_by(4).collect();
@@ -1234,10 +1237,8 @@ mod tests {
             (&[("a", 77), ("b", 77), ("b", 141)], 1),
         ] {
             let (header, records) = sam(input);
-            let (_, result) = run(&header, records, &opts, true);
-            assert!(result
-                .unwrap_err()
-                .ends_with(&format!("Found {unpaired} unpaired mates")));
+            let (_, result) = run(&header, records, &opts);
+            assert_eq!(result, Ok(unpaired));
         }
         std::fs::remove_dir_all(&dir).ok();
     }
