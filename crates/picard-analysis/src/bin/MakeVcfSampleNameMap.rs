@@ -10,19 +10,7 @@
 
 use picard_analysis::args::{arg, every};
 use picard_analysis::make_vcf_sample_name_map::{build, render, wrong_sample_count_message, Entry};
-
-/// The `#CHROM` line's sample columns, which is `VCFHeader.getGenotypeSamples`.
-fn samples_of(text: &str) -> Vec<String> {
-    for line in text.lines() {
-        if line.starts_with("#CHROM") {
-            return line.split('\t').skip(9).map(str::to_string).collect();
-        }
-        if !line.starts_with('#') {
-            break;
-        }
-    }
-    Vec::new()
-}
+use picard_analysis::vcf_io::{die, VcfReader};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     picard_analysis::argument_check::check("MakeVcfSampleNameMap");
@@ -37,8 +25,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let mut entries = Vec::with_capacity(inputs.len());
     for path in &inputs {
-        let text = std::fs::read_to_string(path)?;
-        let samples = samples_of(&text);
+        let vcf = VcfReader::open(path).unwrap_or_else(|exception| die(&exception));
+        let samples = &vcf.file.header.samples;
         if samples.len() != 1 {
             eprintln!(
                 "Exception in thread \"main\" picard.PicardException: {}",

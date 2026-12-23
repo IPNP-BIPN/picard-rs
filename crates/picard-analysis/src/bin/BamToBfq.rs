@@ -28,6 +28,7 @@ use std::io::Write;
 
 use htsjdk_bam::record::BamRecord;
 use htsjdk_bam::tag::{Tag, TagValue};
+use picard_analysis::bam_stream::{Lent, Records};
 use picard_analysis::bam_to_bfq::{
     encode_base_and_quality, gzip_writer, MAX_SEED_REGION_NOCALL_FIXES,
 };
@@ -199,9 +200,6 @@ fn assert_file_is_writable(path: &str) {
     }
 }
 
-/// `IOUtil.compressionLevel`, which `instanceMain` sets from `COMPRESSION_LEVEL`.
-static LEVEL: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-
 /// One `.bfq` being written: a gzip stream, which `BinaryCodec` writes little-endian into.
 struct Codec {
     writer: flate2::write::GzEncoder<std::io::BufWriter<File>>,
@@ -216,7 +214,10 @@ impl Codec {
             ))
         });
         Codec {
-            writer: gzip_writer(std::io::BufWriter::new(file), *LEVEL.get().unwrap_or(&5)),
+            writer: gzip_writer(
+                std::io::BufWriter::new(file),
+                picard_analysis::output::current().0,
+            ),
         }
     }
 
@@ -234,6 +235,23 @@ impl Codec {
     }
 }
 
+/// A base's two bits, or what else it is.
+const CODES: [u8; 256] = {
+    let mut codes = [UNKNOWN; 256];
+    let mut i = 0;
+    while i < 4 {
+        codes[b"ACGT"[i] as usize] = i as u8;
+        codes[b"acgt"[i] as usize] = i as u8;
+        i += 1;
+    }
+    codes[b'N' as usize] = NO_CALL;
+    codes[b'n' as usize] = NO_CALL;
+    codes[b'.' as usize] = NO_CALL;
+    codes
+};
+const NO_CALL: u8 = 4;
+const UNKNOWN: u8 = 5;
+
 struct BfqWriter {
     input: String,
     output_prefix: String,
@@ -247,6 +265,8 @@ struct BfqWriter {
     wrote: i32,
     codec1: Option<Codec>,
     codec2: Option<Codec>,
+    /// The record being written, reused.
+    block: Vec<u8>,
 }
 
 impl BfqWriter {
@@ -267,19 +287,15 @@ impl BfqWriter {
     /// `writeFastqRecord` into codec 1 or 2.
     fn write_record(&mut self, to_first: bool, record: &BamRecord, name: &str) {
         let name = name.strip_prefix(self.name_prefix.as_str()).unwrap_or(name);
-        let mut out: Vec<u8> = Vec::new();
+        let out = &mut self.block;
+        out.clear();
         let name_length = name.encode_utf16().count() as i32 + 1;
         out.extend_from_slice(&name_length.to_le_bytes());
         out.extend(name.chars().map(|c| c as u32 as u8));
         out.push(0);
 
         let seqs = &record.read_bases;
-        // `getBaseQualityString`: FASTQ-encoded.
-        let quals: Vec<i32> = record
-            .base_qualities
-            .iter()
-            .map(|q| i32::from(*q) + 33)
-            .collect();
+        let quals = &record.base_qualities;
         let mut retained = seqs.len();
         if self.clip_adapters {
             if let Some(trim) = int_tag(record, b"XT") {
@@ -293,45 +309,36 @@ impl BfqWriter {
         if length < 0 {
             thrown(&format!("java.lang.NegativeArraySizeException: {length}"));
         }
-        let mut encoded = vec![0u8; length as usize];
+        let bases = out.len();
+        out.resize(bases + length as usize, 0);
+        let encoded = &mut out[bases..];
         let mut fixes = 0;
         for i in 0..retained.min(encoded.len()) {
-            let mut quality = (quals[i] - 33).min(63);
-            let base = match seqs[i] {
-                b'A' | b'a' => 0,
-                b'C' | b'c' => 1,
-                b'G' | b'g' => 2,
-                b'T' | b't' => 3,
-                b'N' | b'n' | b'.' => {
-                    if i < SEED_REGION_LENGTH {
-                        if fixes < MAX_SEED_REGION_NOCALL_FIXES {
-                            quality = 1;
-                            fixes += 1;
-                        } else {
-                            quality = 0;
-                        }
-                    } else {
-                        quality = 1;
-                    }
-                    0
+            let quality = quals[i].min(63);
+            let (base, quality) = match CODES[seqs[i] as usize] {
+                NO_CALL if i >= SEED_REGION_LENGTH => (0, 1),
+                NO_CALL if fixes < MAX_SEED_REGION_NOCALL_FIXES => {
+                    fixes += 1;
+                    (0, 1)
                 }
-                other => thrown(&format!(
+                NO_CALL => (0, 0),
+                UNKNOWN => thrown(&format!(
                     "picard.PicardException: Unknown base when writing bfq file: {}",
-                    other as char
+                    seqs[i] as char
                 )),
+                base => (base, quality),
             };
-            encoded[i] = encode_base_and_quality(base, quality as u8);
+            encoded[i] = encode_base_and_quality(base, quality);
         }
         for byte in encoded.iter_mut().skip(retained) {
             *byte = encode_base_and_quality(0, 1);
         }
-        out.extend_from_slice(&encoded);
         let codec = if to_first {
             self.codec1.as_mut()
         } else {
             self.codec2.as_mut()
         };
-        codec.expect("the codec is open").write(&out);
+        codec.expect("the codec is open").write(out);
     }
 
     /// After a record is written: count it, and roll the files over at a chunk boundary.
@@ -343,13 +350,12 @@ impl BfqWriter {
         }
     }
 
-    fn write_single_end(&mut self, records: impl IntoIterator<Item = BamRecord>) {
+    fn write_single_end(&mut self, mut records: Lent) {
         let mut file_index = 0;
         self.next_files(file_index);
         file_index += 1;
         let mut count: i32 = 0;
-        for record in records {
-            let record = &record;
+        while let Some(record) = records.next_record() {
             if is_noise(record)
                 || whole_read_clipped(record)
                 || (!self.include_non_pf && fails_vendor_quality(record))
@@ -365,21 +371,21 @@ impl BfqWriter {
         }
     }
 
-    fn write_paired_end(&mut self, records: impl IntoIterator<Item = BamRecord>) {
+    fn write_paired_end(&mut self, mut records: Lent) {
         let mut file_index = 0;
         self.next_files(file_index);
         file_index += 1;
         let mut count: i32 = 0;
-        let mut iter = records.into_iter();
-        while let Some(first) = iter.next() {
+        let mut first = BamRecord::default();
+        while records.advance() {
+            std::mem::swap(records.current().record, &mut first);
             let first = &first;
-            let Some(second) = iter.next() else {
+            let Some(second) = records.next_record() else {
                 thrown(&format!(
                     "picard.PicardException: Mismatched number of records in {}",
                     absolute(&self.input)
                 ));
             };
-            let second = &second;
             if second.read_name != first.read_name || first_of_pair(first) == first_of_pair(second)
             {
                 thrown(&format!(
@@ -415,7 +421,7 @@ impl BfqWriter {
 fn count_writable_records(
     input: &str,
     header: &htsjdk_bam::header::SamHeader,
-    records: impl IntoIterator<Item = BamRecord>,
+    mut records: Lent,
     paired: bool,
     include_non_pf: bool,
 ) -> i32 {
@@ -427,20 +433,20 @@ fn count_writable_records(
     }
     let mut count = 0;
     if !paired {
-        for record in records {
-            let record = &record;
+        while let Some(record) = records.next_record() {
             if is_noise(record) || (!include_non_pf && fails_vendor_quality(record)) {
                 continue;
             }
             count += 1;
         }
     } else {
-        let mut iter = records.into_iter();
-        while let Some(first) = iter.next() {
-            let Some(second) = iter.next() else {
+        let mut first = BamRecord::default();
+        while records.advance() {
+            std::mem::swap(records.current().record, &mut first);
+            let first = &first;
+            let Some(second) = records.next_record() else {
                 thrown("java.util.NoSuchElementException");
             };
-            let (first, second) = (&first, &second);
             if has_tag(first, b"XN") && has_tag(second, b"XN") {
                 continue;
             }
@@ -466,11 +472,6 @@ fn main() {
     picard_analysis::argument_check::check("BamToBfq");
     picard_analysis::output::install();
     let args = CommandLine::from_env();
-    let _ = LEVEL.set(
-        args.get("COMPRESSION_LEVEL")
-            .and_then(|level| level.parse().ok())
-            .unwrap_or(5),
-    );
     validate(&args);
 
     let input = args.get("INPUT").unwrap_or("null").to_string();
@@ -520,7 +521,9 @@ fn main() {
     }
     let opened = open_input(&input);
     let streamed = opened.streams();
-    let (header, mut records) = opened.into_parts();
+    let lent = |records: Records| records.keeping_tags(&[b"XN", b"XT"]).lend();
+    let (header, records) = opened.into_parts();
+    let mut records = lent(records);
 
     let mut increment = 1;
     if let Some(total) = reads_to_align {
@@ -528,10 +531,12 @@ fn main() {
         // sees the field's initial `false`, whatever was asked for. The count reads the input
         // through once, and the records are read again for the writing.
         let writable = count_writable_records(&input, &header, records, paired, false);
-        records = picard_analysis::bam_stream::Input::reopen(&input, streamed)
-            .unwrap_or_else(|e| picard_analysis::metrics_cli::fail(&e.message()))
-            .into_parts()
-            .1;
+        records = lent(
+            picard_analysis::bam_stream::Input::reopen(&input, streamed)
+                .unwrap_or_else(|e| picard_analysis::metrics_cli::fail(&e.message()))
+                .into_parts()
+                .1,
+        );
         increment = java_floor_to_int(f64::from(writable) / f64::from(total));
         if increment == 0 {
             increment = 1;
@@ -551,6 +556,7 @@ fn main() {
         wrote: 0,
         codec1: None,
         codec2: None,
+        block: Vec::new(),
     };
     if paired {
         writer.write_paired_end(records);

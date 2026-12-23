@@ -19,7 +19,7 @@ use std::sync::Arc;
 use htsjdk_bam::record::BamRecord;
 use htsjdk_bam::tag::{Tag, TagValue};
 use picard_analysis::args::arg;
-use picard_analysis::bam_stream::{Input, Records};
+use picard_analysis::bam_stream::{Input, Kept, Records};
 use picard_analysis::mark_duplicates::{
     base_quality_score, Options, Record, ScoringStrategy, Span, TaggingPolicy,
 };
@@ -28,19 +28,10 @@ use picard_analysis::mate_cigar_duplicates::{
     refuse_up_front, skips, MateCigarOptions, Refusal, SortOrder as MateSortOrder,
 };
 use picard_analysis::mate_cigar_iterator::{Queue, Resolved};
-use picard_analysis::metrics_cli::string_tag;
+use picard_analysis::metrics_cli::{group_place, string_tag};
 use picard_analysis::stream_output::Output;
 
 const DUPLICATE_READ: u16 = 0x400;
-
-/// `setAttribute(tag, null)`, which makes a record stale whether or not it holds the tag: a block
-/// read that is not canonical is written back canonical. Any other record is written the same with
-/// or without the call, and a list for it costs more than looking.
-fn remove_tag(record: &mut BamRecord, tag: Tag) {
-    if record.tags.holds_raw() || record.tags.contains(tag) {
-        record.tags.remove(tag);
-    }
-}
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     picard_analysis::argument_check::check("MarkDuplicatesWithMateCigar");
@@ -170,7 +161,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         })
         .collect();
     let library_of = |id: Option<&str>| -> (Arc<str>, i32) {
-        let position = id.and_then(|id| header.read_groups.iter().position(|group| group.id == id));
+        let position = id.and_then(|id| group_place(&header.read_groups, id));
         match position {
             Some(position) => (libraries[position].clone(), position as i32),
             None => (unknown_library.clone(), -1),
@@ -278,42 +269,43 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         assume_mate_cigar: true,
         ..options.clone()
     };
-    let mut queue: Queue<BamRecord> = Queue::new(base.clone(), mate_options.minimum_distance);
+    let mut queue: Queue<Kept> = Queue::new(base.clone(), mate_options.minimum_distance);
     let mut tally = Tally::default();
     let mut out = Output::create(&output, &out_header, false)?;
     let mut emit =
-        |done: Resolved<BamRecord>, out: &mut Output| -> Result<(), Box<dyn std::error::Error>> {
+        |done: Resolved<Kept>, out: &mut Output| -> Result<(), Box<dyn std::error::Error>> {
             let (tag, kept) = tally.add(&done.record, &base, done.duplicate, done.optical);
             if !kept {
                 return Ok(());
             }
             let mut written = done.payload;
-            written.flags &= !DUPLICATE_READ;
+            let record = &mut written.record;
+            record.flags &= !DUPLICATE_READ;
             if done.duplicate {
-                written.flags |= DUPLICATE_READ;
+                record.flags |= DUPLICATE_READ;
             }
-            remove_tag(&mut written, Tag::new(b"DT"));
-            if let Some(code) = tag {
-                written.tags.insert(Tag::new(b"DT"), TagValue::Str(code));
-            }
+            let mut edits = vec![(Tag::new(b"DT"), tag.map(TagValue::Str))];
             // `updateProgramRecord` only CHAINS: a record with no `PG`, or with one the chain does
             // not hold (an id some other record follows), is left as it is, with a warning.
             if let (true, Some(chained)) = (add_pg_tag, &chained) {
-                let old = string_tag(&written, b"PG");
+                let old = string_tag(record, b"PG");
                 if let Some(id) = old
                     .as_deref()
                     .and_then(|old| picard_analysis::command_line::chained_id(chained, Some(old)))
                 {
-                    written
-                        .tags
-                        .insert(Tag::new(b"PG"), TagValue::Str(id.to_string()));
+                    edits.push((Tag::new(b"PG"), Some(TagValue::Str(id.to_string()))));
                 }
             }
-            out.write(&written)?;
-            Ok(())
+            out.write_edited(&mut written.as_read(), &edits)
         };
-    for written in records {
-        let record = to_record(&written);
+    // What the pass reads of a record, but for a barcode's tag.
+    let records = match barcode_tag {
+        Some(_) => records,
+        None => records.keeping_tags(&[b"RG", b"DT", b"MC", b"PG"]),
+    };
+    let mut records = records.lend_encoded(out.takes_encoded());
+    while let Some(mut read) = records.next_encoded() {
+        let record = to_record(read.record);
         let skip = match skips(&record, &mate_options) {
             Ok(skip) => skip,
             Err(refusal) => {
@@ -323,23 +315,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 refuse(refusal);
             }
         };
-        if let Err(close) = queue.push(record, written, skip) {
+        let mut held = Kept::default();
+        read.keep(&mut held);
+        if let Err(close) = queue.push(record, held, skip) {
             // As a refusal above: the whole-file read refused before the writer was opened.
             drop(out);
             let _ = std::fs::remove_file(&output);
             // Both records are still held, and are printed whole.
-            let other = queue.payload(close.other);
+            let other = queue.payload(close.other).whole();
             // `getSAMString` ends the line.
-            let other_line = picard_analysis::view_sam::sam_string(&header, other) + "\n";
+            let other_line = picard_analysis::view_sam::sam_string(&header, &other) + "\n";
             let spliced = other
                 .cigar
                 .elements
                 .iter()
                 .any(|e| e.op == htsjdk_bam::cigar::Op::N);
             if !spliced {
-                let current =
-                    picard_analysis::view_sam::sam_string(&header, queue.payload(close.current))
-                        + "\n";
+                let current = picard_analysis::view_sam::sam_string(
+                    &header,
+                    &queue.payload(close.current).whole(),
+                ) + "\n";
                 eprint!("record #1: {other_line}record #2: {current}");
             }
             eprintln!(

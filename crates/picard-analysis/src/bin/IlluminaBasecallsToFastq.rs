@@ -24,6 +24,7 @@ use picard_analysis::mark_illumina_adapters::{
     substring_and_remove_trailing_ns, NO_MATCH,
 };
 use picard_analysis::metrics_cli::{refuse_validation, thrown, Args};
+use picard_analysis::vcf_io::push_int;
 
 const TOOL: &str = "IlluminaBasecallsToFastq";
 
@@ -83,27 +84,6 @@ struct FastqWriter {
     template: Vec<Out>,
     sample: Vec<Out>,
     molecular: Vec<Out>,
-}
-
-/// `value` in decimal, as `Display` writes it, for a name built once per read.
-fn push_int(out: &mut String, value: i64) {
-    let mut digits = [0u8; 20];
-    let mut at = digits.len();
-    let mut rest = value.unsigned_abs();
-    loop {
-        at -= 1;
-        digits[at] = b'0' + (rest % 10) as u8;
-        rest /= 10;
-        if rest == 0 {
-            break;
-        }
-    }
-    if value < 0 {
-        out.push('-');
-    }
-    for &digit in &digits[at..] {
-        out.push(digit as char);
-    }
 }
 
 /// A FASTQ file, plain or BGZF (`BlockCompressedOutputStream`, which ends with its empty block).

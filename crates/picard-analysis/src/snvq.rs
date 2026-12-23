@@ -16,14 +16,16 @@
 //! base at that position, the corresponding tag's quality is one SNVQ observation. A non-`ACGT`
 //! base (an `N`) is unequal to all four, so it contributes four SNVQ observations.
 
-use std::collections::BTreeMap;
+use crate::bam_stream::AsRead;
+use crate::base_class::ByteCounts;
+use std::borrow::Cow;
 
+use htsjdk_bam::header::SamHeader;
 use htsjdk_bam::record::BamRecord;
 use htsjdk_bam::tag::{Tag, TagValue};
 use htsjdk_metrics::file::{Histogram, MetricBean, Value};
 
 use crate::quality_yield_flow::integer_histogram;
-use crate::series_stats::SeriesStats;
 
 const SECONDARY_ALIGNMENT: u16 = 0x100;
 const READ_FAILS_VENDOR_QUALITY: u16 = 0x200;
@@ -150,51 +152,132 @@ impl MetricBean for SnvqMetrics {
 /// The collector. `INCLUDE_SECONDARY_ALIGNMENTS`/`INCLUDE_SUPPLEMENTAL_ALIGNMENTS` default false,
 /// as in the tool; the default (`ALTERNATE_QUALITY_ATTRIBUTE = null`) quality source is the read's
 /// own base qualities.
-/// How many qualities of each value were seen, `[pf][quality]`: the Q20/Q30/Q40 counters are
-/// derived from it once, in `finish`, rather than counted per base.
-struct QualityCounts([[i64; 256]; 2]);
+/// How many qualities there are, and how many of 20, 30 and 40 at least.
+type Tally = [i64; 4];
 
-impl Default for QualityCounts {
-    fn default() -> Self {
-        QualityCounts([[0; 256]; 2])
-    }
-}
-
-impl QualityCounts {
-    /// (all, Q20, Q30, Q40) over the reads that pass the vendor filter or over every read.
-    fn tally(&self, pf_only: bool) -> (i64, i64, i64, i64) {
-        let mut sums = (0, 0, 0, 0);
-        for (pf, counts) in self.0.iter().enumerate() {
-            if pf_only && pf == 0 {
-                continue;
-            }
-            for (q, &n) in counts.iter().enumerate() {
-                sums.0 += n;
-                sums.1 += if q >= 20 { n } else { 0 };
-                sums.2 += if q >= 30 { n } else { 0 };
-                sums.3 += if q >= 40 { n } else { 0 };
-            }
+/// Adds to `sums` those of the qualities `text` spells from `first` up, of the bases that are not
+/// `own`: many at a time, in as many as a byte counts.
+fn tally(sums: &mut Tally, text: &[u8], first: u8, bases: &[u8], own: Option<u8>) {
+    for (text, bases) in text.chunks(255).zip(bases.chunks(255)) {
+        let mut few = [0u8; 4];
+        for (&c, &base) in text.iter().zip(bases) {
+            let counts = own.map_or(1, |own| u8::from(base != own));
+            let quality = c.wrapping_sub(first);
+            few[0] += counts;
+            few[1] += counts & u8::from(quality >= 20);
+            few[2] += counts & u8::from(quality >= 30);
+            few[3] += counts & u8::from(quality >= 40);
         }
-        sums
+        for (sum, few) in sums.iter_mut().zip(few) {
+            *sum += i64::from(few);
+        }
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct SnvqCollector {
-    base_counts: QualityCounts,
-    snvq_counts: QualityCounts,
+    /// Those of every read, and of the reads that pass the vendor filter.
+    base_tallies: [Tally; 2],
+    snvq_tallies: [Tally; 2],
     include_secondary: bool,
     include_supplemental: bool,
     metrics: SnvqMetrics,
     /// `ALTERNATE_QUALITY_ATTRIBUTE`: a tag of FASTQ-encoded qualities read instead of the base
     /// qualities.
     alternate_quality_attribute: Option<String>,
-    /// `INCLUDE_BQ_HISTOGRAM`.
+    /// `INCLUDE_BQ_HISTOGRAM`: how often each quality is met, and each of the bases a read does not
+    /// have, those of each base apart.
     include_histogram: bool,
-    quality_histogram: BTreeMap<i64, i64>,
-    snvq_histogram: BTreeMap<i64, i64>,
-    read_position_quality_stats: Vec<SeriesStats>,
-    read_position_snvq_stats: Vec<SeriesStats>,
+    base_counts: ByteCounts<256>,
+    snvq_counts: [ByteCounts<256>; 4],
+    /// The same two at each position of the read.
+    quality_by_position: ByPosition,
+    snvq_by_position: ByPosition,
+    /// The qualities of a read's bases that are not one base, reused.
+    others: Vec<u8>,
+}
+
+/// The sums and the counts `SeriesStats.getMean` divides, at each position of a read: whole numbers
+/// as its doubles are.
+#[derive(Clone, Default)]
+struct ByPosition {
+    /// Of the last reads, as many as two bytes hold the sums of.
+    few: Vec<(u16, u16)>,
+    reads: u32,
+    all: Vec<(i64, i64)>,
+}
+
+impl ByPosition {
+    /// The four qualities of a base add up to 4 * 93 at most, and one to 255.
+    const READS: u32 = u16::MAX as u32 / (4 * 93);
+
+    /// Makes room for a read of `length`.
+    fn next_read(&mut self, length: usize) {
+        if self.few.len() < length {
+            self.few.resize(length, (0, 0));
+            self.all.resize(length, (0, 0));
+        }
+        if self.reads == Self::READS {
+            self.add_up();
+        }
+        self.reads += 1;
+    }
+
+    fn add_up(&mut self) {
+        for (all, few) in self.all.iter_mut().zip(&mut self.few) {
+            let (total, count) = std::mem::take(few);
+            all.0 += i64::from(total);
+            all.1 += i64::from(count);
+        }
+        self.reads = 0;
+    }
+
+    fn merge(&mut self, mut other: ByPosition) {
+        self.add_up();
+        other.add_up();
+        if self.all.len() < other.all.len() {
+            self.few.resize(other.all.len(), (0, 0));
+            self.all.resize(other.all.len(), (0, 0));
+        }
+        for (all, more) in self.all.iter_mut().zip(other.all) {
+            all.0 += more.0;
+            all.1 += more.1;
+        }
+    }
+
+    fn means(mut self) -> impl Iterator<Item = f64> {
+        self.add_up();
+        let mean = |(total, count)| total as f64 / count as f64;
+        self.all.into_iter().map(mean)
+    }
+}
+
+/// What a base's own character is counted as, being none: more than any FASTQ character gives.
+const OWN_BASE: usize = 255;
+
+impl crate::single_pass_driver::Tally for SnvqCollector {
+    fn accept(&mut self, _: &SamHeader, read: &AsRead) -> Result<(), String> {
+        self.try_accept(read.record)
+    }
+
+    fn merge(&mut self, other: Self) {
+        let (all, more) = (&mut self.metrics, other.metrics);
+        all.total_reads += more.total_reads;
+        all.pf_reads += more.pf_reads;
+        all.total_bases += more.total_bases;
+        all.pf_bases += more.pf_bases;
+        let tallies = self.base_tallies.iter_mut().chain(&mut self.snvq_tallies);
+        let others = other.base_tallies.iter().chain(&other.snvq_tallies);
+        for (sum, more) in tallies.flatten().zip(others.flatten()) {
+            *sum += more;
+        }
+        self.base_counts.merge(&other.base_counts);
+        for (counts, more) in self.snvq_counts.iter_mut().zip(&other.snvq_counts) {
+            counts.merge(more);
+        }
+        self.quality_by_position.merge(other.quality_by_position);
+        self.snvq_by_position.merge(other.snvq_by_position);
+    }
 }
 
 impl SnvqCollector {
@@ -222,17 +305,6 @@ impl SnvqCollector {
         }
     }
 
-    fn tag_bytes<'a>(rec: &'a BamRecord, name: &[u8; 2]) -> Result<&'a [u8], String> {
-        match rec.tags.get(Tag::new(name)) {
-            Some(TagValue::Str(s)) => Ok(s.as_bytes()),
-            _ => Err(
-                "java.lang.NullPointerException: Cannot invoke \"String.getBytes()\" because the \
-                 return value of \"htsjdk.samtools.SAMRecord.getStringAttribute(String)\" is null"
-                    .to_string(),
-            ),
-        }
-    }
-
     pub fn accept(&mut self, rec: &BamRecord) {
         self.try_accept(rec)
             .unwrap_or_else(|message| panic!("{message}"));
@@ -253,10 +325,11 @@ impl SnvqCollector {
                 let tag = name.as_bytes();
                 let text =
                     match (tag.len() == 2)
-                        .then(|| rec.tags.get(Tag::new(&[tag[0], tag[1]])))
+                        .then(|| rec.tags.find(Tag::new(&[tag[0], tag[1]])))
                         .flatten()
+                        .map(Cow::into_owned)
                     {
-                        Some(TagValue::Str(s)) => s.as_bytes(),
+                        Some(TagValue::Str(s)) => s.into_bytes(),
                         _ => return Err(
                             "java.lang.NullPointerException: Cannot invoke \"String.getBytes()\" \
                              because the return value of \
@@ -265,7 +338,7 @@ impl SnvqCollector {
                         ),
                     };
                 let mut phred = Vec::with_capacity(text.len());
-                for &b in text {
+                for b in text {
                     if !(33..=126).contains(&b) {
                         return Err(format!(
                             "java.lang.IllegalArgumentException: Invalid fastq character: {}",
@@ -286,97 +359,124 @@ impl SnvqCollector {
                     .to_string(),
             );
         }
-        let snvq: [&[u8]; 4] = [
-            Self::tag_bytes(rec, SNVQ_TAGS[0])?,
-            Self::tag_bytes(rec, SNVQ_TAGS[1])?,
-            Self::tag_bytes(rec, SNVQ_TAGS[2])?,
-            Self::tag_bytes(rec, SNVQ_TAGS[3])?,
-        ];
+        rec.tags.with_strs(SNVQ_TAGS.map(Tag::new), |texts| {
+            let mut snvq: [&[u8]; 4] = [&[]; 4];
+            for (snvq, text) in snvq.iter_mut().zip(texts) {
+                *snvq = text
+                    .ok_or(
+                        "java.lang.NullPointerException: Cannot invoke \"String.getBytes()\" \
+                         because the return value of \
+                         \"htsjdk.samtools.SAMRecord.getStringAttribute(String)\" is null",
+                    )?
+                    .as_bytes();
+            }
+            self.count(
+                rec.flags & READ_FAILS_VENDOR_QUALITY == 0,
+                bases,
+                quals,
+                snvq,
+            )
+        })
+    }
 
-        let length = rec.read_length() as i64;
+    /// One read that counts, `snvq` being its `qa`, `qc`, `qg` and `qt`.
+    fn count(
+        &mut self,
+        is_pf: bool,
+        bases: &[u8],
+        quals: &[u8],
+        snvq: [&[u8]; 4],
+    ) -> Result<(), String> {
+        for (own, text) in BASE_ORDER.into_iter().zip(snvq) {
+            // Whether a base other than `own` has no character, or one `fastqToPhred` refuses.
+            let short = bases.get(text.len()..).unwrap_or(&[]);
+            let refused = bases.iter().zip(text).fold(0, |refused, (&base, &c)| {
+                refused | u8::from(base != own) & u8::from(!(33..=126).contains(&c))
+            });
+            if refused != 0 || short.iter().any(|&base| base != own) {
+                return Err(refusal(bases, snvq));
+            }
+        }
+
+        let length = bases.len() as i64;
         let m = &mut self.metrics;
         m.total_reads += 1;
         m.total_bases += length;
-
-        let is_pf = rec.flags & READ_FAILS_VENDOR_QUALITY == 0;
         if is_pf {
             m.pf_reads += 1;
             m.pf_bases += length;
         }
 
-        let pf = usize::from(is_pf);
-        for (read_position, &qb) in quals.iter().enumerate() {
-            let qual = qb as i32;
-            self.base_counts.0[pf][qb as usize] += 1;
+        let passes = 1 + usize::from(is_pf);
+        let (mut of_bases, mut of_snvqs) = ([0; 4], [0; 4]);
+        tally(&mut of_bases, quals, 0, bases, None);
+        for (own, text) in BASE_ORDER.into_iter().zip(snvq) {
+            tally(&mut of_snvqs, text, 33, bases, Some(own));
+        }
+        for (tallies, read) in [
+            (&mut self.base_tallies, of_bases),
+            (&mut self.snvq_tallies, of_snvqs),
+        ] {
+            for tally in &mut tallies[..passes] {
+                for (sum, read) in tally.iter_mut().zip(read) {
+                    *sum += read;
+                }
+            }
+        }
+        if !self.include_histogram {
+            return Ok(());
+        }
 
-            let base = bases[read_position];
-            for i in 0..BASE_ORDER.len() {
-                if base != BASE_ORDER[i] {
-                    // fastqToPhred: the FASTQ character minus 33, which refuses a character
-                    // outside the printable range.
-                    let character = *snvq[i].get(read_position).ok_or_else(|| {
-                        format!(
-                            "java.lang.ArrayIndexOutOfBoundsException: Index {read_position} \
-                             out of bounds for length {}",
-                            snvq[i].len()
-                        )
-                    })?;
-                    if !(33..=126).contains(&character) {
-                        return Err(format!(
-                            "java.lang.IllegalArgumentException: Invalid fastq character: {}",
-                            character as char
-                        ));
-                    }
-                    let q = character as i32 - 33;
-                    self.snvq_counts.0[pf][q as usize] += 1;
-                    if self.include_histogram {
-                        *self.snvq_histogram.entry(i64::from(q)).or_insert(0) += 1;
-                        while self.read_position_snvq_stats.len() <= read_position {
-                            self.read_position_snvq_stats.push(SeriesStats::new());
-                        }
-                        self.read_position_snvq_stats[read_position].add(f64::from(q));
-                    }
-                }
+        self.base_counts.add(quals);
+        self.quality_by_position.next_read(bases.len());
+        for (sum, &q) in self.quality_by_position.few.iter_mut().zip(quals) {
+            sum.0 += u16::from(q);
+            sum.1 += 1;
+        }
+        self.snvq_by_position.next_read(bases.len());
+        for ((own, text), counts) in BASE_ORDER.into_iter().zip(snvq).zip(&mut self.snvq_counts) {
+            let mut others = std::mem::take(&mut self.others);
+            others.clear();
+            let quality = |(&base, &c): (&u8, &u8)| match base == own {
+                true => OWN_BASE as u8,
+                false => c.wrapping_sub(33),
+            };
+            others.extend(bases.iter().zip(text).map(quality));
+            counts.add(&others);
+            for (sum, &quality) in self.snvq_by_position.few.iter_mut().zip(&others) {
+                let other = u16::from(quality != OWN_BASE as u8);
+                sum.0 += u16::from(quality) & other.wrapping_neg();
+                sum.1 += other;
             }
-            if self.include_histogram {
-                *self.quality_histogram.entry(i64::from(qual)).or_insert(0) += 1;
-                while self.read_position_quality_stats.len() <= read_position {
-                    self.read_position_quality_stats.push(SeriesStats::new());
-                }
-                self.read_position_quality_stats[read_position].add(f64::from(qual));
-            }
+            self.others = others;
         }
         Ok(())
     }
 
     /// `finish` and `addHistograms`: the metrics, and with `INCLUDE_BQ_HISTOGRAM` the four
     /// histograms the tool adds to its file, in its order.
-    pub fn finish_with_histograms(self) -> (SnvqMetrics, Vec<Histogram>) {
+    pub fn finish_with_histograms(mut self) -> (SnvqMetrics, Vec<Histogram>) {
         let mut histograms = Vec::new();
         if self.include_histogram {
-            let counts = |label: &str, map: &BTreeMap<i64, i64>| {
-                integer_histogram(label, map.iter().map(|(k, v)| (*k, *v as f64)).collect())
-            };
-            let means = |label: &str, stats: &[SeriesStats]| {
+            let counts = |label: &str, counts: &[ByteCounts<256>], below: usize| {
+                let of = |q| counts.iter().map(|counts| counts.of(q)).sum::<i64>();
+                let bins = (0..below).map(|q| (q as i64, of(q)));
                 integer_histogram(
                     label,
-                    stats
-                        .iter()
-                        .enumerate()
-                        .map(|(i, s)| (i as i64, s.mean()))
+                    bins.filter(|(_, n)| *n != 0)
+                        .map(|(q, n)| (q, n as f64))
                         .collect(),
                 )
             };
-            histograms.push(counts("BQ_COUNT", &self.quality_histogram));
-            histograms.push(counts("SNVQ_COUNT", &self.snvq_histogram));
-            histograms.push(means(
-                "READ_INDEX_MEAN_BQ",
-                &self.read_position_quality_stats,
-            ));
-            histograms.push(means(
-                "READ_INDEX_MEAN_SNVQ",
-                &self.read_position_snvq_stats,
-            ));
+            let means = |label: &str, sums: &mut ByPosition| {
+                let means = std::mem::take(sums).means();
+                integer_histogram(label, (0..).zip(means).collect())
+            };
+            let own = std::slice::from_ref(&self.base_counts);
+            histograms.push(counts("BQ_COUNT", own, 256));
+            histograms.push(counts("SNVQ_COUNT", &self.snvq_counts, OWN_BASE));
+            histograms.push(means("READ_INDEX_MEAN_BQ", &mut self.quality_by_position));
+            histograms.push(means("READ_INDEX_MEAN_SNVQ", &mut self.snvq_by_position));
         }
         (self.finish(), histograms)
     }
@@ -384,13 +484,13 @@ impl SnvqCollector {
     /// `calculateDerivedFields`: the ratios and the floored mean read length.
     pub fn finish(mut self) -> SnvqMetrics {
         let m = &mut self.metrics;
-        let (_, q20, q30, q40) = self.base_counts.tally(false);
+        let [_, q20, q30, q40] = self.base_tallies[0];
         (m.q20_bases, m.q30_bases, m.q40_bases) = (q20, q30, q40);
-        let (_, q20, q30, q40) = self.base_counts.tally(true);
+        let [_, q20, q30, q40] = self.base_tallies[1];
         (m.pf_q20_bases, m.pf_q30_bases, m.pf_q40_bases) = (q20, q30, q40);
-        let (all, q20, q30, q40) = self.snvq_counts.tally(false);
+        let [all, q20, q30, q40] = self.snvq_tallies[0];
         (m.total_snvq, m.q20_snvq, m.q30_snvq, m.q40_snvq) = (all, q20, q30, q40);
-        let (all, q20, q30, q40) = self.snvq_counts.tally(true);
+        let [all, q20, q30, q40] = self.snvq_tallies[1];
         (m.pf_snvq, m.pf_q20_snvq, m.pf_q30_snvq, m.pf_q40_snvq) = (all, q20, q30, q40);
         m.read_length = if m.total_reads == 0 {
             0
@@ -426,6 +526,33 @@ impl SnvqCollector {
     }
 }
 
+/// What the reference throws of a read [`SnvqCollector::count`] refuses: the first of its bases,
+/// and of the bases it is not, whose character is missing or out of range.
+fn refusal(bases: &[u8], snvq: [&[u8]; 4]) -> String {
+    for (position, &base) in bases.iter().enumerate() {
+        for (own, text) in BASE_ORDER.into_iter().zip(snvq) {
+            match text.get(position) {
+                _ if base == own => {}
+                None => {
+                    return format!(
+                        "java.lang.ArrayIndexOutOfBoundsException: Index {position} out of bounds \
+                         for length {}",
+                        text.len()
+                    )
+                }
+                Some(c) if !(33..=126).contains(c) => {
+                    return format!(
+                        "java.lang.IllegalArgumentException: Invalid fastq character: {}",
+                        *c as char
+                    )
+                }
+                Some(_) => {}
+            }
+        }
+    }
+    unreachable!("only a read with such a base is refused")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -443,6 +570,33 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(c.finish().read_length, 5);
+    }
+
+    /// The bases a read has do not count, whatever their character, and the others do.
+    #[test]
+    fn a_read_counts_the_bases_it_does_not_have() {
+        let mut c = SnvqCollector::with_options(None, false, false, true);
+        let read = |c: &mut SnvqCollector, a: &[u8]| {
+            c.count(true, b"ANA", &[30; 3], [a, b"5+?", b"555", b"??5"])
+        };
+        // The A at the last position has no character and needs none.
+        assert_eq!(read(&mut c, b" !"), Ok(()));
+        let answer = read(&mut c, b"! ");
+        assert_eq!(
+            answer,
+            Err("java.lang.IllegalArgumentException: Invalid fastq character:  ".into())
+        );
+        let answer = read(&mut c, b"!");
+        assert!(answer
+            .unwrap_err()
+            .ends_with("Index 1 out of bounds for length 1"));
+
+        let (m, histograms) = c.finish_with_histograms();
+        assert_eq!((m.total_reads, m.total_bases), (1, 3));
+        assert_eq!((m.total_snvq, m.q20_snvq, m.q30_snvq), (10, 8, 3));
+        let bins = |i: usize| histograms[i].bins.iter().map(|b| b.1).collect::<Vec<f64>>();
+        assert_eq!(bins(1), [1.0, 1.0, 5.0, 3.0]);
+        assert_eq!(bins(3), [70.0 / 3.0, 60.0 / 4.0, 70.0 / 3.0]);
     }
 
     #[test]

@@ -330,3 +330,35 @@ fn the_quality_tag_is_fastq() {
     assert_eq!(decode_barcode_qualities("I I"), vec![40, 40]);
     assert_eq!(decode_barcode_qualities(""), Vec::<i32>::new());
 }
+
+/// The runs its barcodes are sorted in are in one file for each thread, not in one each.
+#[test]
+fn it_sorts_with_few_files_open() {
+    let dir = std::env::temp_dir().join(format!("umi-few-files-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut sam = "@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:c\tLN:9000\n".to_string();
+    for at in 1..=4000 {
+        sam += &format!("r{at}\t67\tc\t{at}\t60\t4M\t=\t{at}\t4\tACGT\tIIII\tRX:Z:AC\tMC:Z:4M\n");
+    }
+    std::fs::write(dir.join("in.sam"), sam).unwrap();
+    let ran = std::process::Command::new("sh")
+        .args(["-c", "ulimit -n 64; exec \"$@\"", "sh"])
+        .arg(env!("CARGO_BIN_EXE_CollectUmiPrevalenceMetrics"))
+        .args([
+            "I=in.sam",
+            "O=out.txt",
+            "TMP_DIR=.",
+            "MAX_RECORDS_IN_RAM=50",
+        ])
+        .env("RAYON_NUM_THREADS", "4")
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    assert!(ran.status.success(), "{ran:?}");
+    let written = std::fs::read_to_string(dir.join("out.txt")).unwrap();
+    assert!(
+        written.contains("numUmis\tduplicateSets\n1\t4000\n"),
+        "{written}"
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}

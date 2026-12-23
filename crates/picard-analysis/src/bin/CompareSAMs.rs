@@ -14,13 +14,13 @@ use htsjdk_bam::sam_file::read_sam_with;
 use htsjdk_bam::text_parse::ValidationStringency;
 use htsjdk_metrics::file::{Histogram, MetricsFile};
 use picard_analysis::args::arg;
-use picard_analysis::compare_sams::SamComparisonMetric;
-use picard_analysis::compare_sams::{compare_records, CompareError, CompareOptions};
+use picard_analysis::bam_stream::{self, AsRead};
+use picard_analysis::compare_sams::{
+    compare_reads, compare_records, CompareError, CompareOptions, Reads, SamComparisonMetric,
+};
 use std::sync::mpsc;
 
-/// How many records a decoding thread hands over at a time, and how many handfuls it may get
-/// ahead of the comparison.
-const BATCH: usize = 4096;
+/// How many handfuls of records there may be ahead of the comparison.
 const AHEAD: usize = 4;
 
 /// A file as `CompareSAMs` reads it: a BAM (or a CRAM, decoded as one) as its records decode, a
@@ -68,57 +68,50 @@ fn streamed(
         }
     }
     std::thread::scope(|scope| {
-        let (h1, left, left_clean) = decode(scope, files[0]);
-        let (h2, right, right_clean) = decode(scope, files[1]);
-        // The closure owns the record channels, and dropping them lets the decoders run on to
-        // their answers whether or not the comparison read every record.
-        let metric = (move || {
-            Some(compare_records(
-                &h1?, left, &h2?, right, names[0], names[1], options,
-            ))
-        })();
+        let (h1, left, left_clean) = decode(scope, files[0], options)?;
+        let (h2, right, right_clean) = decode(scope, files[1], options)?;
+        // It takes the records' channels, and dropping them lets the decoders run on to their
+        // answers whether or not the comparison read every record.
+        let metric = compare_reads(&h1, left, &h2, right, names[0], names[1], options);
         let clean = left_clean.join().expect("the left decoder");
         let clean = right_clean.join().expect("the right decoder") && clean;
-        metric.filter(|_| clean)
+        clean.then_some(metric)
     })
 }
 
-/// One BAM decoded on its own thread: its header, its records as they decode, and whether the
+/// One BAM decoded on threads of its own: its header, its records as they decode, and whether the
 /// single pass vouched for them. The records are dropped once the comparison stops reading them,
 /// and the rest of the file is still decoded for its errors.
 fn decode<'scope>(
     scope: &'scope std::thread::Scope<'scope, '_>,
     path: &'scope str,
-) -> (
-    Option<SamHeader>,
-    impl Iterator<Item = BamRecord> + 'scope,
+    options: &'scope CompareOptions,
+) -> Option<(
+    SamHeader,
+    impl Iterator<Item = Reads> + 'scope,
     std::thread::ScopedJoinHandle<'scope, bool>,
-) {
-    let (header_tx, header_rx) = mpsc::sync_channel(1);
-    let (tx, rx) = mpsc::sync_channel::<Vec<BamRecord>>(AHEAD);
+)> {
+    let input = bam_stream::Input::open_to_fold(path).ok()?;
+    let (header, mut records) = Some(input).filter(|input| input.streams())?.into_parts();
+    if !options.lenient_dup {
+        // The tags and the bases are read only of the records `LENIENT_DUP` keeps.
+        records = records.keeping_tags(&[]).without_sequences();
+    }
+    let (send, receive) = mpsc::sync_channel(AHEAD);
     let decoder = scope.spawn(move || {
-        let mut batch = Vec::with_capacity(BATCH);
-        let mut sending = true;
-        let clean = picard_analysis::bam_stream::one_pass(
-            path,
-            |header| drop(header_tx.send(header.clone())),
-            |record| {
-                if !sending {
-                    return;
-                }
-                batch.push(record);
-                if batch.len() == BATCH {
-                    let full = std::mem::replace(&mut batch, Vec::with_capacity(BATCH));
-                    sending = tx.send(full).is_ok();
-                }
-            },
-        );
-        if sending && !batch.is_empty() {
-            let _ = tx.send(batch);
-        }
-        clean
+        let look = |own: &mut Reads, read: &mut AsRead| {
+            own.add(read.record, options);
+            true
+        };
+        let hand_over = |own: &mut Reads, send: &mut Option<mpsc::SyncSender<Reads>>| {
+            let reads = std::mem::take(own);
+            *send = send.take().filter(|send| send.send(reads).is_ok());
+            true
+        };
+        let done = records.fold_in_turn(Reads::default, look, Some(send), hand_over, |_| true);
+        done.is_ok()
     });
-    (header_rx.recv().ok(), rx.into_iter().flatten(), decoder)
+    Some((header, receive.into_iter(), decoder))
 }
 
 /// Both files read whole, at once, one on its own thread; the left one's failure is still the one
@@ -136,12 +129,8 @@ fn whole(
     let (left, right) = (left.map_err(unsend)?, right.map_err(unsend)?);
     let (left, right) = (parsed(left)?, parsed(right)?);
     Ok(compare_records(
-        &left.0,
-        left.1.into_iter(),
-        &right.0,
-        right.1.into_iter(),
-        names[0],
-        names[1],
+        [(&left.0, &left.1), (&right.0, &right.1)],
+        names,
         options,
     ))
 }

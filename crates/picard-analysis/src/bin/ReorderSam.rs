@@ -15,12 +15,15 @@
 //! not carry a dictionary, so the `.dict` beside it is what is opened. Passing `ref.fasta` and
 //! reading `ref.dict` is not a shortcut here, it is the reference's own rule.
 
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+
 use htsjdk_bam::record::BamRecord;
 use htsjdk_bam::text_parse::ValidationStringency;
 use picard_analysis::args::{arg, flag};
-use picard_analysis::bam_stream::{Input, Records};
-use picard_analysis::reorder_sam::{reorder_header, reorder_record, Options};
-use picard_analysis::sort_sam::SortingCollection;
+use picard_analysis::bam_stream::{AsRead, Input};
+use picard_analysis::reorder_sam::{reorder_header, reorder_record, stays, Options};
+use picard_analysis::rewrite::Put;
+use picard_analysis::sort_sam::{sorting_args, Sorting};
 use picard_analysis::stream_output::Output;
 
 /// The text of a SAM or BAM input's header, for a dictionary read from one. Its records are read
@@ -48,6 +51,21 @@ fn read_dictionary(path: &str) -> Result<String, Box<dyn std::error::Error>> {
     read_as_sam(path)
 }
 
+/// [`reorder_record`]; the whole record where more of it changes than its references' indices.
+fn reorder(read: &mut AsRead, new_index: &[i32]) -> Option<BamRecord> {
+    let mut whole = (!stays(read.record, new_index)).then(|| read.take_whole());
+    reorder_record(whole.as_mut().unwrap_or(read.record), new_index);
+    whole
+}
+
+/// Records that one thread had in turn: the first, the last, and the number of the one after.
+#[derive(Clone)]
+struct Stretch {
+    next: u64,
+    first: BamRecord,
+    last: BamRecord,
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     picard_analysis::argument_check::check("ReorderSam");
     picard_analysis::output::install();
@@ -68,47 +86,73 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let dict = read_dictionary(&dictionary)?;
     let (out_header, new_index, sort) =
         reorder_header(header, &dict, &options).map_err(|e| format!("{e:?}"))?;
-    let reordered = |records: Records| {
-        records.map(|mut record| {
-            reorder_record(&mut record, &new_index);
-            record
-        })
-    };
-
     // `SAMFileWriterFactory.makeWriter` decides by the output's name: `.sam` is text, a CRAM name
     // is CRAM, anything else is a BAM, including the `output.txt` the arrays pass.
     let mut out = Output::create(&output, &out_header, false)?;
     // The presorted=false writer re-sorts by the header's sort order, stably, so records already
     // in that order are written as they come. One that is not starts the output again, sorted.
-    let mut previous: Option<BamRecord> = None;
-    let mut in_order = true;
-    for record in reordered(records) {
-        if let (Some(compare), Some(previous)) = (sort, &previous) {
-            if compare(previous, &record) == std::cmp::Ordering::Greater {
-                in_order = false;
-                break;
-            }
+    let turned = AtomicBool::new(false);
+    let after = |before: &BamRecord, record: &BamRecord| {
+        sort.is_some_and(|order| order.comparator()(before, record) == std::cmp::Ordering::Greater)
+    };
+    let in_order = |stretches: &mut Vec<Stretch>, read: &mut AsRead, out: &mut dyn Put| {
+        let whole = reorder(read, &new_index);
+        let record = whole.as_ref().unwrap_or(read.record);
+        let last = stretches.last_mut().filter(|last| last.next == read.number);
+        if turned.load(Relaxed) || last.as_ref().is_some_and(|last| after(&last.last, record)) {
+            turned.store(true, Relaxed);
+            return Err("not in order".into());
         }
-        out.write(&record)?;
-        previous = Some(record);
+        match &whole {
+            Some(whole) => out.put(whole)?,
+            None => out.put_as_read(read)?,
+        }
+        let mut record = whole.unwrap_or_else(|| std::mem::take(read.record));
+        match last {
+            Some(last) => {
+                std::mem::swap(&mut last.last, &mut record);
+                last.next += 1;
+                *read.record = record;
+            }
+            None => stretches.push(Stretch {
+                next: read.number + 1,
+                first: record.clone(),
+                last: record,
+            }),
+        }
+        Ok(())
+    };
+    let records = records.keeping_tags(&[b"HI"]).without_sequences();
+    let poured = out.pour(records, true, Vec::new(), in_order);
+    if !turned.load(Relaxed) {
+        let mut stretches = poured?.concat();
+        stretches.sort_unstable_by_key(|stretch| stretch.next);
+        let turns = stretches
+            .windows(2)
+            .any(|two| after(&two[0].last, &two[1].first));
+        turned.store(turns, Relaxed);
     }
-    if !in_order {
+    if turned.load(Relaxed) {
         drop(out);
-        let compare = sort.expect("only a sorting writer finds records out of order");
-        let mut sorting = SortingCollection::from_args(compare, &args)?;
+        let order = sort.expect("only a sorting writer finds records out of order");
+        let sorting = Sorting::new(order, &output, &out_header, sorting_args(&args)?);
         let again = if streamed {
             Input::reopen(&input, true)?
         } else {
             Input::open_with(&input, ValidationStringency::Lenient)?
         };
-        for record in reordered(again.into_parts().1) {
-            sorting.add(record)?;
-        }
-        let sorted = sorting.into_sorted()?;
+        let records = again.into_parts().1.keeping_tags(&[b"HI"]);
+        let (sorted, _) =
+            sorting.pour(
+                records.without_sequences(),
+                (),
+                |_, read, sorting| match reorder(read, &new_index) {
+                    Some(whole) => sorting.put(&whole),
+                    None => sorting.put_as_read(read),
+                },
+            )?;
         out = Output::create(&output, &out_header, false)?;
-        for record in sorted {
-            out.write(&record?)?;
-        }
+        sorted.write_to(&mut out)?;
     }
     out.finish_create_index()?;
     Ok(())

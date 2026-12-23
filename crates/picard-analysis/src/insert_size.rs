@@ -7,6 +7,9 @@
 //! measurement in `docs/decisions/0001`. It is ported at full price so `CollectRnaSeqMetrics`
 //! and `CollectAlignmentSummaryMetrics` can be measured against it.
 
+use crate::alignment_summary::Tally;
+use crate::bam_stream::AsRead;
+use htsjdk_bam::header::SamHeader;
 use htsjdk_bam::record::BamRecord;
 use htsjdk_metrics::file::{Histogram as OutHistogram, MetricBean, Value};
 use htsjdk_metrics::histogram::Histogram;
@@ -103,14 +106,32 @@ pub fn forward_mate_five_prime(rec: &BamRecord) -> i64 {
 
 /// `SAMUtils.getMateCigar`: reads the "MC" tag's reference length, or `None` when absent.
 pub fn mate_cigar_reference_length(rec: &BamRecord) -> Option<i32> {
-    use htsjdk_bam::tag::{Tag, TagValue};
-    let tag = Tag::new(b"MC");
-    match rec.tags.find(tag).as_deref() {
-        Some(TagValue::Str(s)) => htsjdk_bam::text_parse::parse_cigar(s)
-            .ok()
-            .map(|c| c.reference_length() as i32),
-        _ => None,
+    let tag = htsjdk_bam::tag::Tag::new(b"MC");
+    rec.tags.with_str(tag, |text| reference_length(text?))
+}
+
+/// The reference length of the CIGAR `text` spells: without the list `parse_cigar` makes for lengths
+/// and operators that follow one another, and as it answers for anything else.
+fn reference_length(text: &str) -> Option<i32> {
+    let (mut total, mut length) = (0u32, 0u32);
+    for byte in text.bytes() {
+        match byte {
+            b'0'..=b'9' if length < 10_000_000 => length = 10 * length + u32::from(byte - b'0'),
+            b'M' | b'D' | b'N' | b'=' | b'X' if length > 0 && total < 1 << 30 => {
+                total += std::mem::take(&mut length);
+            }
+            b'I' | b'S' | b'H' | b'P' if length > 0 => length = 0,
+            _ => {
+                length = 1;
+                break;
+            }
+        }
     }
+    if length > 0 || text.is_empty() {
+        let cigar = htsjdk_bam::text_parse::parse_cigar(text).ok()?;
+        return Some(cigar.reference_length() as i32);
+    }
+    Some(total as i32)
 }
 
 /// `InsertSizeMetrics`, with the column order HotSpot's `Class.getFields()` produces.
@@ -243,9 +264,12 @@ impl Default for Options {
 }
 
 /// `PerUnitInsertSizeMetricsCollector`: one unit's three histograms, named for the unit.
+#[derive(Clone)]
 pub struct InsertSizeMetricsCollector {
     options: Options,
     histograms: [Histogram; 3],
+    /// What `histograms` have yet to be given.
+    tallies: [Tally; 3],
     sample: Option<String>,
     library: Option<String>,
     read_group: Option<String>,
@@ -280,6 +304,7 @@ impl InsertSizeMetricsCollector {
                 mk(PairOrientation::Rf),
                 mk(PairOrientation::Tandem),
             ],
+            tallies: Default::default(),
             sample,
             library,
             read_group,
@@ -304,9 +329,21 @@ impl InsertSizeMetricsCollector {
         {
             return;
         }
-        let insert_size = rec.inferred_insert_size.unsigned_abs() as f64;
-        let orientation = pair_orientation(rec);
-        self.histograms[orientation as usize].increment(insert_size);
+        let insert_size = i64::from(rec.inferred_insert_size.unsigned_abs());
+        let orientation = pair_orientation(rec) as usize;
+        self.tallies[orientation].increment(&mut self.histograms[orientation], insert_size);
+    }
+
+    /// Adds what a copy, taken before the first record, collected of other records.
+    fn merge(&mut self, other: Self) {
+        for (tally, more) in self.tallies.iter_mut().zip(other.tallies) {
+            tally.merge(&more);
+        }
+        for (histogram, more) in self.histograms.iter_mut().zip(other.histograms) {
+            for (size, count) in more.bins() {
+                histogram.increment_by(size, count);
+            }
+        }
     }
 
     /// `PerUnitInsertSizeMetricsCollector.addMetricsToFile`.
@@ -314,6 +351,9 @@ impl InsertSizeMetricsCollector {
     /// Returns one metric and one histogram per orientation that clears `MINIMUM_PCT`, in
     /// `EnumMap` order.
     pub fn finish(mut self) -> Vec<(InsertSizeMetrics, OutHistogram)> {
+        for (histogram, tally) in self.histograms.iter_mut().zip(&mut self.tallies) {
+            tally.add_to(histogram);
+        }
         let total_inserts: f64 = self.histograms.iter().map(|h| h.count()).sum();
         if total_inserts == 0.0 {
             return Vec::new();
@@ -383,27 +423,26 @@ impl InsertSizeMetricsCollector {
 fn widths(histogram: &Histogram, total: f64, m: &mut InsertSizeMetrics) {
     const THRESHOLDS: [f64; 11] = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 0.95, 0.99];
     let mut widths = [0i32; 11];
-    let median = histogram.median();
-    let (min, max) = (
-        histogram.min().unwrap_or(0.0),
-        histogram.max().unwrap_or(0.0),
-    );
+    // `histogram.get((int) low)` truncates, so a median of 300.5 probes 300 first. Only a distance at
+    // which there is a bin can reach a threshold, so the loop goes from one bin to the next: a bin is
+    // an insert size, 1 at least, and the largest is often as far as the contig is long.
+    let middle = histogram.median() as i64;
+    let bins: Vec<(i64, f64)> = histogram.bins().map(|(k, v)| (k as i64, v)).collect();
+    let (below, above) = bins.split_at(bins.partition_point(|&(bin, _)| bin < middle));
+    let (mut below, mut above) = (below.iter().rev().peekable(), above.iter().peekable());
     let mut covered = 0.0;
-    let mut low = median;
-    let mut high = median;
-
-    while low >= min - 1.0 || high <= max + 1.0 {
-        // `histogram.get((int) low)` truncates toward zero, so a median of 300.5 probes 300.
-        if let Some(v) = histogram.get(low as i64 as f64) {
-            covered += v;
-        }
-        if low != high {
-            if let Some(v) = histogram.get(high as i64 as f64) {
-                covered += v;
-            }
-        }
+    loop {
+        let low = below.peek().map(|(bin, _)| middle - bin);
+        let high = above.peek().map(|(bin, _)| bin - middle);
+        let Some(away) = low.into_iter().chain(high).min() else {
+            break;
+        };
+        let low = below.next_if(|_| low == Some(away));
+        let high = above.next_if(|_| high == Some(away));
+        covered += low.map_or(0.0, |&(_, count)| count);
+        covered += high.map_or(0.0, |&(_, count)| count);
         let percent_covered = covered / total;
-        let distance = (high - low) as i32 + 1;
+        let distance = (2 * away) as i32 + 1;
 
         // The eleven near-identical Java lines, kept as a table so the thresholds stay
         // readable side by side. Each field is set once, at the first distance that reaches
@@ -413,9 +452,6 @@ fn widths(histogram: &Histogram, total: f64, m: &mut InsertSizeMetrics) {
                 *slot = distance;
             }
         }
-
-        low -= 1.0;
-        high += 1.0;
     }
 
     let [w10, w20, w30, w40, w50, w60, w70, w80, w90, w95, w99] = widths;
@@ -450,17 +486,33 @@ fn width_to_trim_to(m: &InsertSizeMetrics, options: &Options) -> i32 {
 /// `MultiLevelCollector`'s distributors, in output order: all reads, then one collector per
 /// sample, library and platform unit the header names, in header order, plus an `unknown` one
 /// made the first time a read has no read group or the group lacks the field.
+#[derive(Clone)]
 pub struct Distributors {
     options: Options,
     levels: Vec<(&'static str, Vec<(String, InsertSizeMetricsCollector)>)>,
 }
 
+impl crate::single_pass_driver::Tally for Distributors {
+    fn accept(&mut self, header: &SamHeader, read: &AsRead) -> Result<(), String> {
+        self.accept(header, read.record)
+    }
+
+    fn merge(&mut self, other: Self) {
+        self.merge(other);
+    }
+
+    /// The first read on no reference is the last that counts, but an unmapped one is no insert.
+    fn in_any_order(&self, read: &AsRead) -> bool {
+        read.record.reference_index != -1 || read.record.flags & READ_UNMAPPED != 0
+    }
+
+    fn uses_no_ref_reads(&self) -> bool {
+        false
+    }
+}
+
 impl Distributors {
-    pub fn new(
-        levels: &[String],
-        header: &htsjdk_bam::header::SamHeader,
-        options: Options,
-    ) -> Self {
+    pub fn new(levels: &[String], header: &SamHeader, options: Options) -> Self {
         let mut out = Vec::new();
         for level in ["ALL_READS", "SAMPLE", "LIBRARY", "READ_GROUP"] {
             if !levels.iter().any(|l| l == level) {
@@ -495,26 +547,13 @@ impl Distributors {
         }
     }
 
-    pub fn accept(
-        &mut self,
-        header: &htsjdk_bam::header::SamHeader,
-        record: &BamRecord,
-    ) -> Result<(), String> {
-        let group = match record
-            .tags
-            .find(htsjdk_bam::tag::Tag::new(b"RG"))
-            .as_deref()
-        {
-            Some(htsjdk_bam::tag::TagValue::Str(id)) => {
-                header.read_groups.iter().find(|g| g.id == *id)
-            }
-            _ => None,
-        };
+    pub fn accept(&mut self, header: &SamHeader, record: &BamRecord) -> Result<(), String> {
         for (level, collectors) in self.levels.iter_mut() {
             if *level == "ALL_READS" {
                 collectors[0].1.accept(record);
                 continue;
             }
+            let group = crate::metrics_cli::read_group(header, record);
             let tag = match *level {
                 "SAMPLE" => "SM",
                 "LIBRARY" => "LB",
@@ -547,6 +586,19 @@ impl Distributors {
             collectors[position].1.accept(record);
         }
         Ok(())
+    }
+
+    /// Adds what others, made with the same arguments, collected of other records.
+    pub fn merge(&mut self, other: Distributors) {
+        for ((_, collectors), (_, more)) in self.levels.iter_mut().zip(other.levels) {
+            for (key, collector) in more {
+                // The unit of no name may have been met by one of the two only.
+                match collectors.iter_mut().find(|(k, _)| *k == key) {
+                    Some((_, all)) => all.merge(collector),
+                    None => collectors.push((key, collector)),
+                }
+            }
+        }
     }
 
     pub fn finish(self) -> Vec<(InsertSizeMetrics, OutHistogram)> {
@@ -690,6 +742,30 @@ mod tests {
     /// Only the second read of a pair is counted. Counting both would double every number and
     /// leave the shape, the median and every width intact, so it would look right.
     #[test]
+    fn a_reference_length_is_that_of_the_parsed_cigar() {
+        for text in [
+            "150M",
+            "3S47M2I98M",
+            "10M1000N140M",
+            "5H5S20M3D1P20=2X",
+            "",
+            "*",
+            "0M",
+            "M",
+            "12",
+            "10M5",
+            "10Q",
+            "3S",
+            "268435455M268435455M",
+            "99999999999M",
+        ] {
+            let parsed = htsjdk_bam::text_parse::parse_cigar(text).ok();
+            let parsed = parsed.map(|cigar| cigar.reference_length() as i32);
+            assert_eq!(reference_length(text), parsed, "{text}");
+        }
+    }
+
+    #[test]
     fn only_the_second_read_of_a_pair_is_counted() {
         let records = pair(1000, 300, PairOrientation::Fr, 0);
         assert_eq!(records.len(), 2);
@@ -782,6 +858,49 @@ mod tests {
     }
 
     /// The width scan starts at the median with low == high, so the narrowest width is 1.
+    /// The Java's loop, one base at a time.
+    #[test]
+    fn the_widths_are_those_of_every_distance_walked() {
+        let mut state = 5u32;
+        let mut any = |n: u32| {
+            state = state.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            (state >> 16) % n
+        };
+        for _ in 0..300 {
+            let mut histogram = Histogram::new("insert_size", "count");
+            for _ in 0..1 + any(9) {
+                histogram.increment_by(f64::from(1 + any(40)), f64::from(1 + any(9)));
+            }
+            let total = histogram.count();
+            let mut m = InsertSizeMetrics::default();
+            widths(&histogram, total, &mut m);
+
+            let (median, mut covered) = (histogram.median(), 0.0);
+            let mut first = [0; 3];
+            for away in 0..60 {
+                let (low, high) = (median - f64::from(away), median + f64::from(away));
+                covered += histogram.get(low as i64 as f64).unwrap_or(0.0);
+                if away > 0 {
+                    covered += histogram.get(high as i64 as f64).unwrap_or(0.0);
+                }
+                for (slot, threshold) in first.iter_mut().zip([0.1, 0.5, 0.99]) {
+                    if *slot == 0 && covered / total >= threshold {
+                        *slot = (high - low) as i32 + 1;
+                    }
+                }
+            }
+            assert_eq!(
+                [
+                    m.width_of_10_percent,
+                    m.width_of_50_percent,
+                    m.width_of_99_percent
+                ],
+                first,
+                "{histogram:?}"
+            );
+        }
+    }
+
     #[test]
     fn the_narrowest_width_is_one_bin_not_zero() {
         let mut records = Vec::new();

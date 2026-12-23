@@ -12,13 +12,14 @@
 
 use std::io::Read;
 
-use htsjdk_bam::fasta::read_fasta_file;
 use htsjdk_bam::interval::IntervalList;
 use htsjdk_metrics::file::{MetricBean, MetricsFile, Value};
 use htsjdk_metrics::format::format_double;
 
+use crate::bam_stream::Spares;
+use crate::fasta_records::places;
 use crate::wgs_walk::{
-    uniqued, walk, wgs_metrics, Source, WalkOptions, WgsMetricsRow, WGS_COLUMNS,
+    uniqued, walk, walk_shared, wgs_metrics, Source, WalkOptions, WgsMetricsRow, WGS_COLUMNS,
 };
 
 /// Which of the three tools is running.
@@ -292,7 +293,8 @@ pub fn main_for(tool: Tool) {
 
     let opened = crate::bam_stream::Input::open(&input).unwrap_or_else(|e| fail(&e.message()));
     let streams = opened.streams();
-    let (header, records) = opened.into_parts();
+    // The walk reads no tag.
+    let (header, records) = opened.keeping_tags(&[]).into_parts();
     let indexed = !is_sam(&input) && has_index(&input);
 
     // CollectWgsMetricsWithNonZeroCoverage builds its collector up front, so the collector's own
@@ -304,7 +306,8 @@ pub fn main_for(tool: Tool) {
         locus_accumulation_cap = coverage_cap;
     }
 
-    let contigs = read_fasta_file(&reference).unwrap_or_else(|e| fail(&format!("{e:?}")));
+    let contigs = crate::fasta_records::Reference::open(&reference)
+        .unwrap_or_else(|e| fail(&format!("{e:?}")));
 
     // AbstractLocusIterator's constructor: an unsorted header is a warning, any order but
     // coordinate a refusal.
@@ -346,14 +349,14 @@ pub fn main_for(tool: Tool) {
         }
         let list = IntervalList::parse_body(names.clone(), &text)
             .unwrap_or_else(|e| fail(&format!("{e:?}")));
+        let places = places(&names);
         let triples = list
             .intervals
             .iter()
             .map(|iv| {
-                let seq = names
-                    .iter()
-                    .position(|n| *n == iv.contig)
-                    .unwrap_or_else(|| fail(&format!("unknown contig {}", iv.contig)));
+                let Some(&seq) = places.get(iv.contig.as_str()) else {
+                    fail(&format!("unknown contig {}", iv.contig));
+                };
                 (seq as i32, iv.start, iv.end)
             })
             .collect::<Vec<_>>();
@@ -362,11 +365,11 @@ pub fn main_for(tool: Tool) {
 
     // SequenceDictionaryUtils.assertSequenceDictionariesEqual(input, reference).
     if !header.sequences.is_empty() {
-        let same = contigs.len() == header.sequences.len()
-            && contigs
-                .iter()
-                .zip(&header.sequences)
-                .all(|(c, s)| c.name == s.name && c.bases.len() as i32 == s.length);
+        let same =
+            contigs.names().len() == header.sequences.len()
+                && header.sequences.iter().enumerate().all(|(i, s)| {
+                    contigs.names()[i] == s.name && contigs.length(i) as i32 == s.length
+                });
         if !same {
             thrown(&format!(
                 "picard.PicardException: Sequence dictionary for ({}) does not match sequence \
@@ -380,7 +383,6 @@ pub fn main_for(tool: Tool) {
         thrown("java.lang.IllegalArgumentException: Coverage cap must be positive.");
     }
 
-    let references: Vec<Vec<u8>> = contigs.into_iter().map(|c| c.bases).collect();
     let options = WalkOptions {
         minimum_mapping_quality,
         minimum_base_quality,
@@ -399,18 +401,34 @@ pub fn main_for(tool: Tool) {
             indexed,
         },
     };
-    // `queryOverlapping` on an indexed BAM reads the regions' chunks alone. A file the stream
-    // could not take is read as before, whole, for the answer the whole-file read gives.
+    // `queryOverlapping` on an indexed BAM reads the regions' chunks alone, which is less work than
+    // to share out the whole file only where they are not most of it. A file the stream could not
+    // take is read as before, whole, for the answer the whole-file read gives.
+    let bases = |list: &[(i32, i32, i32)]| -> i64 {
+        (list
+            .iter()
+            .map(|&(_, start, end)| i64::from(end) - i64::from(start) + 1))
+        .sum()
+    };
+    let genome: i64 = lengths.iter().map(|&length| i64::from(length)).sum();
     let queried = match &intervals {
-        Some(list) if indexed && streams => crate::bam_query::Query::open(&input, &header, list),
+        Some(list) if indexed && streams && 2 * bases(list) < genome => {
+            crate::bam_query::Query::open(&input, &header, list)
+        }
         _ => None,
     };
-    let records: Box<dyn Iterator<Item = htsjdk_bam::record::BamRecord>> = match queried {
-        Some(query) => Box::new(query),
-        None => Box::new(records),
+    let spares = Spares::default();
+    let result = match queried {
+        Some(query) => walk(query, spares, &contigs, &lengths, source, &options),
+        None => match walk_shared(records, &contigs, &lengths, source, &options) {
+            Ok(result) => result,
+            Err(records) => {
+                let records = records.lend().taken(&spares);
+                walk(records, spares, &contigs, &lengths, source, &options)
+            }
+        },
     };
-    let result =
-        walk(records, &references, &lengths, source, &options).unwrap_or_else(|e| thrown(&e));
+    let result = result.unwrap_or_else(|e| thrown(&e));
 
     let class_name = tool.class_name();
     let mut columns: Vec<&'static str> = Vec::new();

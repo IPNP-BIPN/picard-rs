@@ -8,6 +8,7 @@
 //! (which the reference writes by reflection over its own fields, USAGE strings included), the
 //! design FASTA, and the pools, as FASTA and as Agilent tables.
 
+use htsjdk_bam::fasta::FastaError;
 use std::io::Write;
 
 use htsjdk_bam::interval::{Interval, IntervalList};
@@ -16,6 +17,7 @@ use picard_analysis::bait_designer::{
     design_target, masked_base_count, prepare_targets, reverse_complement, Bait, Options, Strategy,
     Target,
 };
+use picard_analysis::fasta_records::Reference;
 use picard_analysis::metrics_cli::{
     absolute, fail, refuse_validation, thrown, Args, ReferenceWalker,
 };
@@ -100,25 +102,6 @@ impl Header {
     fn names(&self) -> Vec<String> {
         self.sequences.iter().map(|(n, _, _)| n.clone()).collect()
     }
-}
-
-/// The contigs of a FASTA, in file order, with their bases as stored (case included).
-fn read_fasta(path: &str) -> Vec<(String, Vec<u8>)> {
-    let text = std::fs::read(path).unwrap_or_else(|e| fail(&format!("{e}")));
-    let mut records: Vec<(String, Vec<u8>)> = Vec::new();
-    for line in text.split(|b| *b == b'\n') {
-        if let Some(name) = line.strip_prefix(b">") {
-            let name = String::from_utf8_lossy(name);
-            records.push((
-                name.split_whitespace().next().unwrap_or("").to_string(),
-                Vec::new(),
-            ));
-        } else if let Some(last) = records.last_mut() {
-            last.1
-                .extend(line.iter().copied().filter(|b| !b.is_ascii_whitespace()));
-        }
-    }
-    records
 }
 
 fn make_target(i: &Interval) -> Target {
@@ -264,7 +247,11 @@ fn main() {
     merge_options.padding = 0;
     let targets = prepare_targets(&padded, i32::MAX, &merge_options);
 
-    let reference = read_fasta(&reference_path);
+    let reference = Reference::open(&reference_path).unwrap_or_else(|e| match e {
+        FastaError::Io(e) => fail(&format!("{e}")),
+        e => fail(&format!("{e:?}")),
+    });
+    let mut reference = reference.walk();
     let mut walker = ReferenceWalker::default();
     let mut baits: Vec<Bait> = Vec::new();
     for target in &targets {
@@ -275,10 +262,9 @@ fn main() {
             .map(|i| i as i32)
             .unwrap_or(-1);
         walker.get(index);
-        let bases = &reference
-            .get(index.max(0) as usize)
-            .unwrap_or_else(|| thrown("java.lang.NullPointerException"))
-            .1;
+        let bases = reference
+            .bases(index.max(0))
+            .unwrap_or_else(|| thrown("java.lang.NullPointerException"));
         for bait in design_target(target, bases, &options) {
             if bait.length() != options.bait_size {
                 thrown(&format!(

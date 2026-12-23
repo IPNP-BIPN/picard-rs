@@ -207,6 +207,7 @@ fn gather_conventionally(
 /// caller logs it and deletes the output. A write error is the writer's, thrown as it was.
 fn write_conventionally(
     writer: &mut VcfWriter,
+    header: &htsjdk_vcf::header::VcfHeader,
     comparator: &VariantContextComparator,
     paths: &[String],
 ) -> Result<Result<(), WriteError>, Failure> {
@@ -215,6 +216,8 @@ fn write_conventionally(
     for path in paths {
         // Opened once already, so a failure now is the file changing underneath.
         let mut reader = VcfReader::open_deferred(path).unwrap_or_else(|exception| die(&exception));
+        // Nothing of a record changes, and a `.bcf` output was refused.
+        reader.raw_lines(header);
         let mut next = reader.try_next().transpose().map_err(Failure::Caught)?;
         if let (Some(last_context), Some(first)) = (&last, &next) {
             if compare(comparator, &first.variant, &last_context.variant)? <= 0 {
@@ -424,7 +427,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let mut writer =
                 VcfWriter::create(&output, &header, index_dictionary, MissingFields::default())
                     .or_else(thrown)?;
-            match write_conventionally(&mut writer, &comparator, &paths) {
+            match write_conventionally(&mut writer, &header, &comparator, &paths) {
                 Ok(Ok(())) => writer.finish().or_else(thrown)?,
                 Ok(Err(error)) => return Err(error.into()),
                 Err(failure) => {

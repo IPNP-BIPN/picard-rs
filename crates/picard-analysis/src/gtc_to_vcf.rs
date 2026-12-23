@@ -14,6 +14,7 @@
 //! `picard.arrays.illumina.InfiniumVcfFields` in Picard 3.4.0.
 
 use crate::liftover_vcf::format_vcf_double;
+use crate::vcf_io::push_int;
 
 /// A call file's genotype codes.
 pub const NO_CALL: u8 = 0;
@@ -199,19 +200,41 @@ pub fn polar_to_euclidean(r: f32, dev_r: f32, theta: f32, dev_theta: f32) -> Euc
 /// `formatFloatForVcf`: three decimal places at most, no grouping, and a dot for anything that is
 /// not a number.
 pub fn format_float_for_vcf(value: f32) -> String {
+    let mut text = String::new();
+    push_float(&mut text, value);
+    text
+}
+
+/// [`format_float_for_vcf`], appended.
+fn push_float(out: &mut String, value: f32) {
     if value.is_nan() || value.is_infinite() {
-        return ".".to_string();
+        out.push('.');
+        return;
     }
-    let scaled = f64::from(value) * 1000.0;
     // Java's DecimalFormat rounds half to even.
-    let rounded = round_half_even(scaled) / 1000.0;
-    let text = format!("{rounded:.3}");
-    let trimmed = text.trim_end_matches('0').trim_end_matches('.');
-    if trimmed.is_empty() || trimmed == "-" {
-        "0".to_string()
-    } else {
-        trimmed.to_string()
+    let thousandths = round_half_even(f64::from(value) * 1000.0);
+    // A double this far below 2^53 thousandths is nearer to its own number of them than to any
+    // other, so its three decimals are theirs.
+    if thousandths.abs() < 1e12 {
+        if thousandths.is_sign_negative() {
+            out.push('-');
+        }
+        let thousandths = thousandths.abs() as i64;
+        push_int(out, thousandths / 1000);
+        let mut decimals = thousandths % 1000;
+        if decimals != 0 {
+            out.push('.');
+        }
+        for unit in [100, 10, 1] {
+            if decimals != 0 {
+                out.push(char::from(b'0' + (decimals / unit) as u8));
+                decimals %= unit;
+            }
+        }
+        return;
     }
+    let text = format!("{:.3}", thousandths / 1000.0);
+    out.push_str(text.trim_end_matches('0').trim_end_matches('.'));
 }
 
 fn round_half_even(value: f64) -> f64 {
@@ -226,211 +249,186 @@ fn round_half_even(value: f64) -> f64 {
 /// The alleles of one record: the reference first, then whichever of the chip's two differ from
 /// it.
 pub fn assay_alleles(record: &ManifestRecord) -> Vec<String> {
-    let mut alleles = vec![record.ref_allele.clone()];
+    alleles_of(record).into_iter().map(str::to_string).collect()
+}
+
+fn alleles_of(record: &ManifestRecord) -> Vec<&str> {
+    let mut alleles = vec![record.ref_allele.as_str()];
     if record.allele_a != record.ref_allele {
-        alleles.push(record.allele_a.clone());
+        alleles.push(&record.allele_a);
     }
     if record.allele_b != record.ref_allele {
-        alleles.push(record.allele_b.clone());
+        alleles.push(&record.allele_b);
     }
     alleles
 }
 
-/// The sample's two alleles, from the chip's call.
-pub fn called_alleles(record: &ManifestRecord, call: &Call) -> Option<[String; 2]> {
-    match call.genotype {
-        NO_CALL => None,
-        AA_CALL => Some([record.allele_a.clone(), record.allele_a.clone()]),
-        AB_CALL => Some([record.allele_a.clone(), record.allele_b.clone()]),
-        BB_CALL => Some([record.allele_b.clone(), record.allele_b.clone()]),
-        _ => None,
-    }
+/// The sample's two alleles, from the chip's call, by their place among the record's own.
+fn called(record: &ManifestRecord, call: &Call) -> Option<[usize; 2]> {
+    let called = match call.genotype {
+        AA_CALL => [&record.allele_a, &record.allele_a],
+        AB_CALL => [&record.allele_a, &record.allele_b],
+        BB_CALL => [&record.allele_b, &record.allele_b],
+        _ => return None,
+    };
+    let alleles = alleles_of(record);
+    Some(called.map(|allele| {
+        let at = alleles.iter().position(|candidate| candidate == allele);
+        at.expect("a called allele is one of the record's")
+    }))
 }
 
 /// The genotype as the file writes it: the indices of the called alleles among the record's own.
 pub fn genotype_field(record: &ManifestRecord, call: &Call) -> String {
-    let Some(called) = called_alleles(record, call) else {
-        return "./.".to_string();
-    };
-    let alleles = assay_alleles(record);
-    let index = |allele: &String| {
-        alleles
-            .iter()
-            .position(|candidate| candidate == allele)
-            .expect("a called allele is one of the record's")
-            .to_string()
-    };
-    format!("{}/{}", index(&called[0]), index(&called[1]))
-}
-
-/// The allele counts a record carries: how many of each alternate were called, and how many
-/// alleles were called at all.
-pub fn chromosome_counts(record: &ManifestRecord, call: &Call) -> (Vec<i32>, i32) {
-    let alleles = assay_alleles(record);
-    let mut counts = vec![0; alleles.len().saturating_sub(1)];
-    let mut total = 0;
-    if let Some(called) = called_alleles(record, call) {
-        for allele in called {
-            total += 1;
-            if let Some(position) = alleles.iter().position(|candidate| *candidate == allele) {
-                if position > 0 {
-                    counts[position - 1] += 1;
-                }
-            }
-        }
+    match called(record, call) {
+        Some([first, second]) => format!("{first}/{second}"),
+        None => "./.".to_string(),
     }
-    (counts, total)
-}
-
-/// One INFO entry.
-fn attribute(key: &str, value: String) -> (String, String) {
-    // `VCFEncoder.formatVCFField` writes an empty string as the missing value: a manifest row with
-    // no B probe (an assay of type 0) is `PROBE_B=.`.
-    if value.is_empty() {
-        return (key.to_string(), ".".to_string());
-    }
-    (key.to_string(), value)
 }
 
 /// The three genotypes' suffixes, in the order the cluster file holds them.
 pub const GENOTYPE_VALUES: [&str; 3] = ["AA", "AB", "BB"];
 
-/// The whole INFO field of one record, sorted the way the encoder sorts it.
-pub fn info_fields(
-    record: &ManifestRecord,
-    call: &Call,
-    cluster: &Cluster,
-) -> Vec<(String, String)> {
-    let (counts, total) = chromosome_counts(record, call);
-    let mut fields = Vec::new();
-    if !counts.is_empty() {
-        fields.push(attribute(
-            "AC",
-            counts
-                .iter()
-                .map(|count| count.to_string())
-                .collect::<Vec<_>>()
-                .join(","),
-        ));
-        fields.push(attribute(
-            "AF",
-            counts
-                .iter()
-                .map(|count| {
-                    format_vcf_double(if total == 0 {
-                        0.0
-                    } else {
-                        f64::from(*count) / f64::from(total)
-                    })
-                })
-                .collect::<Vec<_>>()
-                .join(","),
-        ));
+/// The whole INFO field of one record, its keys sorted the way the encoder sorts them.
+fn push_info(out: &mut String, record: &ManifestRecord, call: &Call, cluster: &Cluster) {
+    // How many of each alternate were called, and how many alleles were called at all.
+    let called = called(record, call);
+    let total = if called.is_some() { 2 } else { 0 };
+    let alternates = 1..alleles_of(record).len();
+    if !alternates.is_empty() {
+        let counts = || {
+            let called = called.as_slice().as_flattened();
+            alternates
+                .clone()
+                .map(|at| called.iter().filter(|&&allele| allele == at).count())
+        };
+        for (n, count) in counts().enumerate() {
+            out.push_str(if n == 0 { "AC=" } else { "," });
+            push_int(out, count as i64);
+        }
+        for (n, count) in counts().enumerate() {
+            out.push_str(if n == 0 { ";AF=" } else { "," });
+            let frequency = count as f64 / f64::from(total.max(1));
+            out.push_str(&format_vcf_double(frequency));
+        }
+        out.push(';');
     }
-    fields.push(attribute("AN", total.to_string()));
+    // `VCFEncoder.formatVCFField` writes an empty string as the missing value: a manifest row with
+    // no B probe (an assay of type 0) is `PROBE_B=.`.
+    let text = |out: &mut String, key: &str, value: &str| {
+        out.push_str(key);
+        out.push_str(if value.is_empty() { "." } else { value });
+    };
     // The allele that is the reference is written with a star, which is how the file says which of
     // the chip's two the build agrees with.
-    let star = |allele: &String| {
-        if *allele == record.ref_allele {
-            format!("{allele}*")
+    let allele = |out: &mut String, key: &str, allele: &str| {
+        if allele == record.ref_allele {
+            out.push_str(key);
+            out.push_str(allele);
+            out.push('*');
         } else {
-            allele.clone()
+            text(out, key, allele);
         }
     };
-    fields.push(attribute("ALLELE_A", star(&record.allele_a)));
-    fields.push(attribute("ALLELE_B", star(&record.allele_b)));
-    fields.push(attribute("BEADSET_ID", record.bead_set_id.to_string()));
-    fields.push(attribute(
-        "GC_SCORE",
-        format_float_for_vcf(cluster.total_score),
-    ));
-    fields.push(attribute("ILLUMINA_BUILD", record.genome_build.clone()));
-    fields.push(attribute("ILLUMINA_CHR", record.chr.clone()));
-    fields.push(attribute("ILLUMINA_POS", record.position.to_string()));
-    fields.push(attribute("ILLUMINA_STRAND", record.ilmn_strand.clone()));
-    for (ordinal, suffix) in GENOTYPE_VALUES.iter().enumerate() {
-        fields.push(attribute(
-            &format!("N_{suffix}"),
-            cluster.n[ordinal].to_string(),
-        ));
-    }
-    fields.push(attribute("PROBE_A", record.probe_a.clone()));
-    fields.push(attribute("PROBE_B", record.probe_b.clone()));
+    let int = |out: &mut String, key: &str, value: i32| {
+        out.push_str(key);
+        push_int(out, i64::from(value));
+    };
+    allele(out, "ALLELE_A=", &record.allele_a);
+    allele(out, ";ALLELE_B=", &record.allele_b);
+    int(out, ";AN=", total);
+    int(out, ";BEADSET_ID=", record.bead_set_id);
+    out.push_str(";GC_SCORE=");
+    push_float(out, cluster.total_score);
+    text(out, ";ILLUMINA_BUILD=", &record.genome_build);
+    text(out, ";ILLUMINA_CHR=", &record.chr);
+    int(out, ";ILLUMINA_POS=", record.position);
+    text(out, ";ILLUMINA_STRAND=", &record.ilmn_strand);
+    let triple = |out: &mut String, key: &str, push: &dyn Fn(&mut String, usize)| {
+        for (ordinal, suffix) in GENOTYPE_VALUES.iter().enumerate() {
+            for part in [";", key, "_", suffix, "="] {
+                out.push_str(part);
+            }
+            push(out, ordinal);
+        }
+    };
+    triple(out, "N", &|out, n| push_int(out, i64::from(cluster.n[n])));
+    text(out, ";PROBE_A=", &record.probe_a);
+    text(out, ";PROBE_B=", &record.probe_b);
     // A source with semicolons in it would end the INFO field early, so they become commas and
     // spaces become underscores.
-    fields.push(attribute(
-        "SOURCE",
-        record.source.replace(';', ",").replace(' ', "_"),
-    ));
-    for (ordinal, suffix) in GENOTYPE_VALUES.iter().enumerate() {
-        let euclidean = polar_to_euclidean(
-            cluster.mean_r[ordinal],
-            cluster.dev_r[ordinal],
-            cluster.mean_theta[ordinal],
-            cluster.dev_theta[ordinal],
-        );
-        for (key, value) in [
-            (format!("devR_{suffix}"), cluster.dev_r[ordinal]),
-            (format!("devTHETA_{suffix}"), cluster.dev_theta[ordinal]),
-            (format!("devX_{suffix}"), euclidean.dev_x),
-            (format!("devY_{suffix}"), euclidean.dev_y),
-            (format!("meanR_{suffix}"), cluster.mean_r[ordinal]),
-            (format!("meanTHETA_{suffix}"), cluster.mean_theta[ordinal]),
-            (format!("meanX_{suffix}"), euclidean.mean_x),
-            (format!("meanY_{suffix}"), euclidean.mean_y),
-        ] {
-            fields.push(attribute(&key, format_float_for_vcf(value)));
-        }
+    let source = record.source.replace(';', ",").replace(' ', "_");
+    text(out, ";SOURCE=", &source);
+    let euclidean = [0, 1, 2].map(|n| {
+        polar_to_euclidean(
+            cluster.mean_r[n],
+            cluster.dev_r[n],
+            cluster.mean_theta[n],
+            cluster.dev_theta[n],
+        )
+    });
+    for (key, values) in [
+        ("devR", cluster.dev_r),
+        ("devTHETA", cluster.dev_theta),
+        ("devX", euclidean.map(|e| e.dev_x)),
+        ("devY", euclidean.map(|e| e.dev_y)),
+        ("meanR", cluster.mean_r),
+        ("meanTHETA", cluster.mean_theta),
+        ("meanX", euclidean.map(|e| e.mean_x)),
+        ("meanY", euclidean.map(|e| e.mean_y)),
+    ] {
+        triple(out, key, &|out, n| push_float(out, values[n]));
     }
     if !record.rs_id.is_empty() {
-        fields.push(attribute("refSNP", record.rs_id.clone()));
+        text(out, ";refSNP=", &record.rs_id);
     }
-    fields.sort_by(|left, right| left.0.cmp(&right.0));
-    fields
 }
 
 /// The FORMAT keys a record carries, in the order they are written.
-pub const FORMAT: [&str; 10] = [
-    "GT", "BAF", "IGC", "LRR", "NORMX", "NORMY", "R", "THETA", "X", "Y",
-];
+pub const FORMAT: &str = "GT:BAF:IGC:LRR:NORMX:NORMY:R:THETA:X:Y";
 
 /// The sample's column.
-pub fn sample_field(
+fn push_sample(
+    out: &mut String,
     record: &ManifestRecord,
     call: &Call,
     transformation: &Transformation,
-) -> String {
+) {
     let (normalized_x, normalized_y) = normalize(call.raw_x, call.raw_y, transformation);
     let (r, theta) = r_and_theta(normalized_x, normalized_y);
-    [
-        genotype_field(record, call),
-        format_float_for_vcf(call.b_allele_freq),
-        format_float_for_vcf(call.score),
-        format_float_for_vcf(call.log_r_ratio),
-        format_float_for_vcf(normalized_x),
-        format_float_for_vcf(normalized_y),
-        format_float_for_vcf(r),
-        format_float_for_vcf(theta),
-        call.raw_x.to_string(),
-        call.raw_y.to_string(),
-    ]
-    .join(":")
+    out.push_str(&genotype_field(record, call));
+    for value in [
+        call.b_allele_freq,
+        call.score,
+        call.log_r_ratio,
+        normalized_x,
+        normalized_y,
+        r,
+        theta,
+    ] {
+        out.push(':');
+        push_float(out, value);
+    }
+    for value in [call.raw_x, call.raw_y] {
+        out.push(':');
+        push_int(out, i64::from(value));
+    }
 }
 
 /// The filters one record carries.
 ///
 /// The triallelic filter is added when the record is written rather than when it is built, which
 /// is why it is decided by the alternates and not by the manifest.
-pub fn filters(record: &ManifestRecord, cluster: &Cluster) -> Vec<String> {
+fn filters(record: &ManifestRecord, cluster: &Cluster) -> Vec<&'static str> {
     let mut filters = Vec::new();
     if cluster.total_score == 0.0 {
-        filters.push(ZEROED_OUT_ASSAY.to_string());
+        filters.push(ZEROED_OUT_ASSAY);
     }
     if record.flag.is_dupe() {
-        filters.push(DUPE.to_string());
+        filters.push(DUPE);
     }
-    if assay_alleles(record).len() > 2 {
-        filters.push(TRIALLELIC.to_string());
+    if alleles_of(record).len() > 2 {
+        filters.push(TRIALLELIC);
     }
     filters
 }
@@ -442,29 +440,28 @@ pub fn variant_line(
     cluster: &Cluster,
     transformation: &Transformation,
 ) -> String {
-    let alleles = assay_alleles(record);
-    let info = info_fields(record, call, cluster)
-        .iter()
-        .map(|(key, value)| format!("{key}={value}"))
-        .collect::<Vec<_>>()
-        .join(";");
+    let alleles = alleles_of(record);
+    let mut line = String::with_capacity(1024);
+    line.push_str(&record.b37_chr);
+    line.push('\t');
+    push_int(&mut line, i64::from(record.b37_pos));
+    for column in [record.name.as_str(), alleles[0]] {
+        line.push('\t');
+        line.push_str(column);
+    }
+    line.push('\t');
+    line.push_str(&alleles[1..].join(","));
+    line.push_str("\t.\t");
     let filters = filters(record, cluster);
-    format!(
-        "{}\t{}\t{}\t{}\t{}\t.\t{}\t{}\t{}\t{}",
-        record.b37_chr,
-        record.b37_pos,
-        record.name,
-        alleles[0],
-        alleles[1..].join(","),
-        if filters.is_empty() {
-            ".".to_string()
-        } else {
-            filters.join(";")
-        },
-        info,
-        FORMAT.join(":"),
-        sample_field(record, call, transformation)
-    )
+    line.push_str(if filters.is_empty() { "." } else { "" });
+    line.push_str(&filters.join(";"));
+    line.push('\t');
+    push_info(&mut line, record, call, cluster);
+    line.push('\t');
+    line.push_str(FORMAT);
+    line.push('\t');
+    push_sample(&mut line, record, call, transformation);
+    line
 }
 
 /// Every record of one run, in the order the file writes them.
@@ -520,4 +517,36 @@ pub fn header_lines(
         "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\t{sample_column}"
     ));
     lines
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_float_is_written_as_its_three_decimals_are() {
+        let plain = |value: f32| {
+            let rounded = round_half_even(f64::from(value) * 1000.0) / 1000.0;
+            let text = format!("{rounded:.3}");
+            text.trim_end_matches('0').trim_end_matches('.').to_string()
+        };
+        let mut random = 3u32;
+        for n in 0..400_000u32 {
+            random = random.wrapping_mul(1664525).wrapping_add(1013904223);
+            let value = match n % 4 {
+                0 => f32::from_bits(random),
+                1 => (random >> 12) as f32 / 1000.0 - 500.0,
+                2 => (random >> 16) as f32 / 65536.0,
+                _ => ((random >> 24) as f32 - 128.0) / 2000.0,
+            };
+            if value.is_finite() {
+                assert_eq!(format_float_for_vcf(value), plain(value), "{value:e}");
+            }
+        }
+        for (value, text) in [(0.0, "0"), (-0.0, "-0"), (-0.0001, "-0"), (0.0625, "0.062")] {
+            assert_eq!(format_float_for_vcf(value), text);
+            assert_eq!(plain(value), text);
+        }
+        assert_eq!(format_float_for_vcf(f32::INFINITY), ".");
+    }
 }

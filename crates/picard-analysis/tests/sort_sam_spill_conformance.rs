@@ -50,8 +50,9 @@ fn sort(order: &str, ext: &str) -> (Vec<u8>, Option<Vec<u8>>) {
         "sort-sam-spill-{}-{order}-{ext}",
         std::process::id()
     ));
-    let tmp = dir.join("tmp");
-    std::fs::create_dir_all(&tmp).unwrap();
+    std::fs::create_dir_all(&dir).unwrap();
+    // The tool makes it, as Picard does.
+    let tmp = dir.join("not/there/yet");
     let input = dir.join("in.sam");
     std::fs::write(&input, unescape(&payload("sam", "input"))).unwrap();
     let output = dir.join(format!("out.{ext}"));

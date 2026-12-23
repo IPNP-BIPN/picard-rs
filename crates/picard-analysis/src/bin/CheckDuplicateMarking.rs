@@ -18,7 +18,8 @@ use htsjdk_bam::query_name;
 use htsjdk_bam::record::BamRecord;
 use htsjdk_bam::tag::{Tag, TagValue};
 use picard_analysis::args::arg;
-use picard_analysis::check_duplicate_marking::{check, Mode, Record};
+use picard_analysis::bam_stream::AsRead;
+use picard_analysis::check_duplicate_marking::{is_skipped, Mode, Names, Record, Walk};
 
 const READ_PAIRED_FLAG: u16 = 0x1;
 const PROPER_PAIR_FLAG: u16 = 0x2;
@@ -55,53 +56,78 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    let (header, records) = picard_analysis::bam_stream::Input::open(&input)?.into_parts();
-    // What the walk and the comparator read of each record, and nothing else: the flags, and the
-    // HI tag the comparator breaks its last tie on.
-    let mut walked: Vec<(Record, u16, Option<TagValue>)> = records
-        .map(|record| {
-            let hit_index = record.tags.find(hi()).map(std::borrow::Cow::into_owned);
-            let flags = record.flags;
-            let walked = Record {
-                name: record.read_name,
-                duplicate: flags & DUPLICATE_FLAG != 0,
-                secondary_or_supplementary: flags & (SECONDARY_FLAG | SUPPLEMENTARY_FLAG) != 0,
-                unmapped: flags & READ_UNMAPPED_FLAG != 0,
-                // `getProperPairFlag()` throws on a read that is not paired, so an unpaired record
-                // reaching `PRIMARY_PROPER_PAIR_ONLY` is an exception rather than a skip. Every
-                // record of this corpus is paired; the flag is read as false for an unpaired one
-                // here, which is the value the mode would skip on anyway.
-                proper_pair: flags & READ_PAIRED_FLAG != 0 && flags & PROPER_PAIR_FLAG != 0,
-            };
-            (walked, flags, hit_index)
-        })
-        .collect();
-
-    // `getSortedRecordsFromReader`: a query-name sorted file is walked as it lies, and anything
-    // else goes through a `SortingCollection` with `SAMRecordQueryNameComparator` -- the full
-    // comparator with its tie-breaks, not the file-order one, so records of one name come out in
-    // an order the flags decide. Both sorts are stable, so records the comparator calls equal keep
-    // the order the file had.
-    if header.attributes.get("SO") != Some("queryname") {
-        // The comparator's tie-breaks, on records carrying only what they read.
-        let stub = |flags: u16, hit_index: &Option<TagValue>| {
-            let mut record = BamRecord {
-                flags,
-                ..Default::default()
-            };
-            if let Some(value) = hit_index {
-                record.tags.insert(hi(), value.clone());
-            }
-            record
+    let (header, records) = picard_analysis::bam_stream::Input::open(&input)?
+        .keeping_tags(&[b"HI"])
+        .into_parts();
+    // `getSortedRecordsFromReader`: a query-name sorted file is walked as it lies.
+    let sorted = header.attributes.get("SO") == Some("queryname");
+    let wanted = |record: &BamRecord| {
+        let flags = record.flags;
+        let walked = Record {
+            name: String::new(),
+            duplicate: flags & DUPLICATE_FLAG != 0,
+            secondary_or_supplementary: flags & (SECONDARY_FLAG | SUPPLEMENTARY_FLAG) != 0,
+            unmapped: flags & READ_UNMAPPED_FLAG != 0,
+            // `getProperPairFlag()` throws on a read that is not paired, so an unpaired record
+            // reaching `PRIMARY_PROPER_PAIR_ONLY` is an exception rather than a skip. Every
+            // record of this corpus is paired; the flag is read as false for an unpaired one
+            // here, which is the value the mode would skip on anyway.
+            proper_pair: flags & READ_PAIRED_FLAG != 0 && flags & PROPER_PAIR_FLAG != 0,
         };
-        walked.sort_by(|(a, a_flags, a_hi), (b, b_flags, b_hi)| {
-            query_name::compare_read_names(&a.name, &b.name)
-                .then_with(|| query_name::compare(&stub(*a_flags, a_hi), &stub(*b_flags, b_hi)))
-        });
+        !is_skipped(&walked, mode)
+    };
+    let tmp_dir = picard_analysis::sort_sam::sorting_args(&args)?.1;
+    let keep = |names: &Names, read: &AsRead| {
+        let record = &*read.record;
+        if !wanted(record) {
+            return Ok(());
+        }
+        // What the comparator breaks its last tie on.
+        let hit_index = match record.tags.find(hi()).as_deref() {
+            Some(TagValue::Int(value)) => Some(*value),
+            _ => None,
+        };
+        names.add(read.number, &record.read_name, record.flags, hit_index)
+    };
+    let mut walk = Walk::default();
+    let mut names = Names::new(tmp_dir.clone());
+    let records = records.without_sequences();
+    if sorted {
+        let mut records = records.lend();
+        while let Some(record) = records.next_record() {
+            if wanted(record) {
+                walk.see(&record.read_name, record.flags & DUPLICATE_FLAG != 0);
+            }
+        }
+    } else if let Err(records) = records.fold(false, || (), |_, read| keep(&names, read).is_ok()) {
+        names = Names::new(tmp_dir);
+        let mut records = records.lend();
+        while let Some(read) = records.next_encoded() {
+            keep(&names, &read)?;
+        }
     }
-    let walked: Vec<Record> = walked.into_iter().map(|(record, ..)| record).collect();
 
-    let verdict = check(&walked, mode);
+    // Anything else goes through a `SortingCollection` with `SAMRecordQueryNameComparator` -- the
+    // full comparator with its tie-breaks, not the file-order one, so records of one name come out
+    // in an order the flags decide. Both sorts are stable, so records the comparator calls equal
+    // keep the order the file had.
+    let stub = |(name, flags, hit_index): (String, u16, Option<i64>)| {
+        let mut record = BamRecord {
+            read_name: name,
+            flags,
+            ..Default::default()
+        };
+        if let Some(value) = hit_index {
+            record.tags.insert(hi(), TagValue::Int(value));
+        }
+        record
+    };
+    let mut disagreeing: Vec<BamRecord> = names.disagreeing()?.into_iter().map(stub).collect();
+    disagreeing.sort_by(query_name::compare);
+    for record in &disagreeing {
+        walk.see(&record.read_name, record.flags & DUPLICATE_FLAG != 0);
+    }
+    let verdict = walk.verdict;
 
     if let Some(output) = output {
         let mut file = std::io::BufWriter::new(std::fs::File::create(&output)?);

@@ -31,16 +31,17 @@
 //! silently converted, and asking for it would be asking for a detector this crate does not have.
 
 use htsjdk_bam::cigar::Cigar;
-use htsjdk_bam::coordinate;
-use htsjdk_bam::fastq::{fastq_to_phred, phred_to_fastq};
+use htsjdk_bam::fastq::phred_to_fastq;
 use htsjdk_bam::header::SamHeader;
 use htsjdk_bam::query_name;
 use htsjdk_bam::record::BamRecord;
 use htsjdk_bam::sam_file::{read_sam_with, write_sam};
-use htsjdk_bam::sequence::{reverse_complement, reverse_qualities};
+use htsjdk_bam::sequence::reverse_qualities;
 use htsjdk_bam::tag::{Tag, TagValue};
 use htsjdk_bam::text_parse::{ParseError, ValidationStringency};
 use rayon::prelude::*;
+
+use crate::base_class::reverse_complement;
 
 const READ_PAIRED: u16 = 0x1;
 const PROPER_PAIR: u16 = 0x2;
@@ -265,7 +266,7 @@ fn revert_record_with(rec: &mut BamRecord, options: &Options) {
     if options.restore_original_qualities {
         // Move OQ back into QUAL and drop OQ.
         if let Some(TagValue::Str(oq)) = rec.tags.get(Tag::new(b"OQ")) {
-            rec.base_qualities = fastq_to_phred(oq);
+            rec.base_qualities = crate::base_class::fastq_to_phred(oq);
             rec.tags.remove(Tag::new(b"OQ"));
         }
     }
@@ -320,7 +321,7 @@ fn revert_record_with(rec: &mut BamRecord, options: &Options) {
             rec.read_bases.extend_from_slice(bases.as_bytes());
             let mut restored = phred_to_fastq(&rec.base_qualities);
             restored.push_str(&qualities);
-            rec.base_qualities = fastq_to_phred(&restored);
+            rec.base_qualities = crate::base_class::fastq_to_phred(&restored);
             rec.tags.remove(Tag::new(b"XB"));
             rec.tags.remove(Tag::new(b"XQ"));
         }
@@ -339,7 +340,7 @@ fn revert_record_with(rec: &mut BamRecord, options: &Options) {
 fn revert_record(rec: &mut BamRecord) {
     // RESTORE_ORIGINAL_QUALITIES: move OQ back into QUAL and drop OQ.
     if let Some(TagValue::Str(oq)) = rec.tags.get(Tag::new(b"OQ")) {
-        rec.base_qualities = fastq_to_phred(oq);
+        rec.base_qualities = crate::base_class::fastq_to_phred(oq);
         rec.tags.remove(Tag::new(b"OQ"));
     }
 
@@ -536,21 +537,22 @@ pub fn revert_primary(mut rec: BamRecord, options: &Options) -> Option<BamRecord
 /// The order the reverted records are sorted in before they are written, or `None` when the
 /// writer takes them as they come. Sanitizing always sorts by query name, whatever the input
 /// says; otherwise the writer is presorted when the input is already in the output's order.
-pub fn sort_before_writing(header: &SamHeader, options: &Options) -> Option<RecordComparator> {
+pub fn sort_before_writing(
+    header: &SamHeader,
+    options: &Options,
+) -> Option<crate::sort_sam::SortOrder> {
+    use crate::sort_sam::SortOrder as Sort;
     if options.sanitize {
-        return Some(query_name::compare);
+        return Some(Sort::Queryname);
     }
     if header.attributes.get("SO") == Some(options.sort_order.name()) {
         return None;
     }
     Some(match options.sort_order {
-        SortOrder::Queryname => query_name::compare,
-        SortOrder::Coordinate => coordinate::compare,
+        SortOrder::Queryname => Sort::Queryname,
+        SortOrder::Coordinate => Sort::Coordinate,
     })
 }
-
-/// A record comparator, as the sort orders expose one.
-pub type RecordComparator = fn(&BamRecord, &BamRecord) -> std::cmp::Ordering;
 
 /// `RevertSam.doWork` up to the write: the bare output header and the reverted, queryname-sorted
 /// records.

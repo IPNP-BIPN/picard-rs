@@ -7,7 +7,7 @@
 //! per-position means.
 
 use htsjdk_metrics::file::MetricsFile;
-use picard_analysis::metrics_cli::{open_input, Args};
+use picard_analysis::metrics_cli::{open_input_to_fold, Args};
 use picard_analysis::single_pass_driver;
 use picard_analysis::snvq::SnvqCollector;
 
@@ -22,17 +22,20 @@ fn main() {
     ]);
     let input = args.required("INPUT");
     let output = args.required("OUTPUT");
-    let (header, records) = open_input(&input).into_parts();
+    let alternate = args.get("ALTERNATE_QUALITY_ATTRIBUTE").map(str::to_string);
+    let mut opened = open_input_to_fold(&input);
+    if alternate.is_none() {
+        opened = opened.keeping_tags(&[b"qa", b"qc", b"qg", b"qt"]);
+    }
+    let (header, records) = opened.into_parts();
 
-    let mut collector = SnvqCollector::with_options(
-        args.get("ALTERNATE_QUALITY_ATTRIBUTE").map(str::to_string),
+    let collector = SnvqCollector::with_options(
+        alternate,
         args.bool("INCLUDE_SECONDARY_ALIGNMENTS", false),
         args.bool("INCLUDE_SUPPLEMENTAL_ALIGNMENTS", false),
         args.bool("INCLUDE_BQ_HISTOGRAM", false),
     );
-    single_pass_driver::run(&args, &input, &header, records, |_, record| {
-        collector.try_accept(record)
-    });
+    let collector = single_pass_driver::run(&args, &input, &header, records, collector);
     let (metrics, histograms) = collector.finish_with_histograms();
 
     let mut file = MetricsFile::new();

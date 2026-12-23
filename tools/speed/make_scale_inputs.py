@@ -16,6 +16,7 @@ dbSNP's biallelic sites with a seeded trio of genotypes.
 import gzip
 import os
 import random
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -64,9 +65,11 @@ BIG.mkdir(parents=True, exist_ok=True)
 if not (D / "bench.bam").exists():
     keep_chr20 = ("BEGIN { FS = OFS = \"\\t\" } /^@SQ/ { if ($2 == \"SN:chr20\") print; next } /^@/ { print; next } "
                   "$3 == \"*\" || $3 == \"chr20\" { if ($7 == \"=\" || $7 == \"*\" || $7 == \"chr20\") print }")
+    source, made, index = (shlex.quote(str(p)) for p in (
+        SCALE / "NA12878.chr20.bam", D / "bench.tmp.bam", D / "bench.bam.bai"))
     subprocess.run(
-        f"samtools view -h -x SA {SCALE / 'NA12878.chr20.bam'} | awk '{keep_chr20}' "
-        f"| samtools view -b -@4 -o {D / 'bench.tmp.bam'} - && samtools index {D / 'bench.tmp.bam'} {D / 'bench.bam.bai'}",
+        f"samtools view -h -x SA {source} | awk '{keep_chr20}' "
+        f"| samtools view -b -@4 -o {made} - && samtools index {made} {index}",
         shell=True, check=True)
     os.rename(D / "bench.tmp.bam", D / "bench.bam")
 for name, target in (("bench.bai", "bench.bam.bai"), ("coord.bam", "bench.bam"), ("coord.bai", "bench.bam.bai")):
@@ -112,6 +115,19 @@ if not (BIG / "big.vcf").exists():
     shuffled = body[:]
     rng.shuffle(shuffled)
     write(BIG / "shuffled.vcf", head + shuffled)
+# The same trio with a PL per genotype, which FindMendelianViolations weighs its parents by.
+if not (BIG / "trio_pl.vcf").exists():
+    likelihoods = {"0/0": "0,30,300", "0/1": "30,0,30", "1/1": "300,30,0"}
+    with open(BIG / "big.vcf") as big, open(BIG / "trio_pl.vcf", "w") as out:
+        for line in big:
+            if line.startswith("#CHROM"):
+                out.write('##FORMAT=<ID=PL,Number=G,Type=Integer,Description="Likelihoods">\n')
+            if line[0] != "#":
+                fields = line.rstrip("\n").split("\t")
+                fields[8] += ":PL"
+                fields[9:] = [f"{g}:{likelihoods[g[:3]]}" for g in fields[9:]]
+                line = "\t".join(fields) + "\n"
+            out.write(line)
 write(BIG / "trio.ped", ["fam1\tchild\tfather\tmother\t1\t0\n", "fam1\tfather\t0\t0\t1\t0\n",
                          "fam1\tmother\t0\t0\t2\t0\n"])
 
@@ -157,6 +173,35 @@ if not (D / "qname.bam").exists():
 if not (D / "md.bam").exists():
     picard("MarkDuplicates I=/derived/bench.bam O=/derived/md.tmp.bam M=/derived/md.metrics")
     os.rename(D / "md.tmp.bam", D / "md.bam")
+
+
+
+def retagged(name, source, program, region=""):
+    """`source` through an awk program that adds what no scale read carries, once."""
+    if (D / name).exists():
+        return
+    source, made = (shlex.quote(str(p)) for p in (D / source, D / (name + ".tmp")))
+    subprocess.run(
+        f"samtools view -h {source} {region} | LC_ALL=C awk '{program}' | samtools view -b -@4 -o {made} -",
+        shell=True, check=True)
+    os.rename(D / (name + ".tmp"), D / name)
+
+
+# An eight-base UMI made of the read name's last coordinate, so mates share it: on the coordinate
+# BAM for UmiAwareMarkDuplicatesWithMateCigar; and on the queryname one, beside an OQ, for
+# SamToFastqWithTags and RevertOriginalBaseQualitiesAndAddMateCigar.
+umi = """BEGIN { FS = OFS = "\\t" } /^@/ { print; next }
+{ n = split($1, name, ":"); y = name[n]; rx = ""
+  for (i = 0; i < 8; i++) { rx = rx substr("ACGT", y % 4 + 1, 1); y = int(y / 4) }
+  print $0, "RX:Z:" rx MORE }"""
+retagged("umi.bam", "bench.bam", umi.replace("MORE", ""))
+retagged("tags.bam", "qname.bam", umi.replace("MORE", ', "QX:Z:FFFFFFFF", "OQ:Z:" $11'))
+# Flow reads and SNV qualities: eight megabases of the same reads, called flow-based by their read
+# groups, with the qualities they have as every per-base tag.
+retagged("flow.bam", "bench.bam", """BEGIN { FS = OFS = "\\t" }
+/^@RG/ { gsub(/\\tPL:[^\\t]*/, ""); print $0, "PL:ULTIMA", "FO:TGCA", "mc:12"; next } /^@/ { print; next }
+$10 !~ /N/ { tp = "tp:B:c"; for (i = length($10); i > 0; i--) tp = tp ",0"
+  print $0, tp, "t0:Z:" $11, "qa:Z:" $11, "qc:Z:" $11, "qg:Z:" $11, "qt:Z:" $11 }""", "chr20:1000000-9000000")
 
 # The genotyping-array chip (200,000 loci) from the corpus's own writers, in the speed image.
 arrays = D / "nonbam" / "arrays"

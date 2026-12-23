@@ -217,9 +217,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let mut out = Output::create(&output, &replacement, false)?;
-    for record in records {
-        out.write(&record)?;
-    }
+    let records = records.keeping_tags(&[]).without_sequences();
+    out.pour(records, true, (), |_, read, out| out.put_as_read(read))?;
     // `reheaderBamFile` is handed CREATE_INDEX, and the writer factory indexes a coordinate-sorted
     // BAM only.
     out.finish(

@@ -17,21 +17,26 @@
 //! `ADAPTER_TRUNCATION_LENGTH` first, which is what makes `INDEXED` and `DUAL_INDEXED` the same
 //! adapter.
 
-use htsjdk_bam::record::BamRecord;
+use std::collections::BTreeMap;
+use std::sync::{Mutex, OnceLock};
+
 use htsjdk_bam::tag::{Tag, TagValue};
 use htsjdk_metrics::file::{Histogram, MetricsFile};
 use picard_analysis::args::{arg, every};
+use picard_analysis::bam_pieces::{on_threads, or_stop, Lending, Piece, Pieces, Relay};
+use picard_analysis::bam_stream::{cores, AsRead, Input, Kept};
 use picard_analysis::mark_illumina_adapters::{
     read_bases_in_read_order, trim_paired_reads, trim_single_read, Adapter, ADAPTER_PAIRS,
     DEFAULT_ADAPTER_LENGTH, MAX_ERROR_RATE, MAX_PE_ERROR_RATE, MIN_MATCH_BASES, MIN_MATCH_PE_BASES,
 };
+use picard_analysis::rewrite::{Pen, Put, Thrown};
+use picard_analysis::stream_output::Output;
 
 const READ_PAIRED_FLAG: u16 = 0x1;
 const READ_STRAND_FLAG: u16 = 0x10;
 const FIRST_OF_PAIR_FLAG: u16 = 0x40;
 const SECOND_OF_PAIR_FLAG: u16 = 0x80;
 
-/// The reference throws rather than exiting, so its handler prints the class before the message.
 /// `AdapterMarker`'s pruning: once `threshold` adapter hits have been tallied, the list searched
 /// from then on is the `keep` adapters seen most often, plus any tied with the last of them.
 ///
@@ -39,6 +44,7 @@ const SECOND_OF_PAIR_FLAG: u16 = 0x80;
 /// so two adapters seen equally often collide and the one the hash map yields last survives. The
 /// reads already written keep their tags whatever the pruning decides; the pair that crossed the
 /// threshold has not been written yet, and loses its tag if its adapter was not kept.
+#[derive(Clone)]
 struct Pruning {
     threshold: i64,
     keep: usize,
@@ -129,10 +135,231 @@ impl Pruning {
     }
 }
 
-fn throw(message: &str) -> ! {
-    picard_analysis::stream_output::on_thrown();
-    eprintln!("Exception in thread \"main\" picard.PicardException: {message}");
-    std::process::exit(1);
+fn thrown(message: String) -> Box<dyn std::error::Error> {
+    Thrown(format!("picard.PicardException: {message}")).into()
+}
+
+/// What an adapter is found by, and whether the file says that its mates are together.
+#[derive(Clone, Copy)]
+struct Rules {
+    min_match_se: usize,
+    max_error_se: f64,
+    min_match_pe: usize,
+    max_error_pe: f64,
+    queryname: bool,
+}
+
+/// `histo.increment(r.getReadLength() - clip + 1)`: the bases a read would lose if it were clipped
+/// at the tag, counted for every marked record and for no other.
+type Bins = BTreeMap<i64, f64>;
+
+/// Goes through the records with the `adapters` in force. `tally` is told the place among them of
+/// each one found, may change them, and says whether the reads keep their tags.
+struct Marker<'a, T> {
+    rules: Rules,
+    adapters: Vec<Adapter>,
+    tally: T,
+    bins: Bins,
+    out: Option<&'a mut dyn Put>,
+}
+
+impl<T: FnMut(&mut Vec<Adapter>, usize) -> bool> Marker<'_, T> {
+    fn emit(
+        &mut self,
+        read: &mut AsRead,
+        length: usize,
+        tag: Option<i64>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        if let Some(tag) = tag {
+            *self.bins.entry(length as i64 - tag + 1).or_insert(0.0) += 1.0;
+        }
+        match &mut self.out {
+            // Set or not, an `XT` read is removed.
+            Some(out) => out.put_edited(read, &[(Tag::new(b"XT"), tag.map(TagValue::Int))]),
+            None => Ok(()),
+        }
+    }
+
+    fn mark(&mut self, records: &mut impl Lending) -> Result<(), Box<dyn std::error::Error>> {
+        let rules = self.rules;
+        let mut held = Kept::default();
+        while let Some(mut read) = records.next_encoded() {
+            let record = &*read.record;
+            let flags = record.flags;
+            let bases = read_bases_in_read_order(&record.read_bases, flags & READ_STRAND_FLAG != 0);
+            if flags & READ_PAIRED_FLAG == 0 {
+                let (least, rate) = (rules.min_match_se, rules.max_error_se);
+                let trimmed = trim_single_read(&bases, &self.adapters, least, rate)
+                    .filter(|(position, _)| (self.tally)(&mut self.adapters, *position));
+                let length = bases.len();
+                self.emit(
+                    &mut read,
+                    length,
+                    trimmed.map(|(_, found)| (found + 1) as i64),
+                )?;
+                continue;
+            }
+
+            // `rec.getReadPairedFlag() && iterator.hasNext() ? iterator.next() : null`: the second
+            // record is consumed BEFORE anything is checked, so a paired record at the end of the
+            // file is a missing mate rather than a single-end read.
+            let bases = bases.into_owned();
+            read.keep(&mut held);
+            let mate = records.next_encoded();
+            // The order is asserted only once a paired read is seen, so a single-end file in any
+            // order runs.
+            if !rules.queryname {
+                return Err(thrown("Input file must be sorted by queryname".to_string()));
+            }
+            let name = &held.record.read_name;
+            let Some(mut second) = mate else {
+                return Err(thrown(format!("Missing mate pair for paired read: {name}")));
+            };
+            if *name != second.record.read_name {
+                return Err(thrown(format!(
+                    "Adjacent reads expected to be mate-pairs have different names: {name}, {}",
+                    second.record.read_name
+                )));
+            }
+            let mate_flags = second.record.flags;
+            let in_order =
+                if flags & FIRST_OF_PAIR_FLAG != 0 && mate_flags & SECOND_OF_PAIR_FLAG != 0 {
+                    true
+                } else if flags & SECOND_OF_PAIR_FLAG != 0 && mate_flags & FIRST_OF_PAIR_FLAG != 0 {
+                    false
+                } else {
+                    return Err(thrown(format!(
+                    "Two reads with same name but not correctly marked as 1st/2nd of pair: {name}"
+                )));
+                };
+            let mate_bases = read_bases_in_read_order(
+                &second.record.read_bases,
+                mate_flags & READ_STRAND_FLAG != 0,
+            );
+            let (first_bases, second_bases) = match in_order {
+                true => (&bases[..], &mate_bases[..]),
+                false => (&mate_bases[..], &bases[..]),
+            };
+            let trim = trim_paired_reads(
+                first_bases,
+                second_bases,
+                &self.adapters,
+                rules.min_match_pe,
+                rules.max_error_pe,
+            );
+            let mut tags = [trim.first_tag, trim.second_tag].map(|tag| tag.map(|tag| tag as i64));
+            if let Some(position) = trim.matched {
+                if !(self.tally)(&mut self.adapters, position) {
+                    tags = [None, None];
+                }
+            }
+            if !in_order {
+                tags.reverse();
+            }
+            let mate_length = mate_bases.len();
+            self.emit(&mut held.as_read(), bases.len(), tags[0])?;
+            self.emit(&mut second, mate_length, tags[1])?;
+        }
+        Ok(())
+    }
+}
+
+/// Marks the pieces of a file on several threads, and answers with what is counted of them, or
+/// `None` where that is for a read in turn to do, nothing written then.
+///
+/// The adapters in force at a piece hang on those found before it. It is searched with those in
+/// force when it is taken; when its turn comes the pruning is told of what it found, and it is
+/// searched again where they were not the right ones: one or two pieces, and those then in flight.
+fn mark_pieces(
+    pieces: Pieces,
+    out: Option<&mut Output>,
+    rules: Rules,
+    adapters: &[Adapter],
+    pruning: Pruning,
+) -> Result<Option<Bins>, Box<dyn std::error::Error>> {
+    let turns = Relay::new(cores(), (pruning, adapters.to_vec()));
+    let pruned: OnceLock<Vec<Adapter>> = OnceLock::new();
+    let bins = Mutex::new(Bins::new());
+    let mark = |piece: &mut Piece, number: u64, mut pen: Option<&mut Pen>| -> Option<()> {
+        // The hits of the piece, and after how many of them the adapters are pruned, with whether
+        // the last of those keeps its tags.
+        let (mut found, mut crossing) = (Vec::new(), None);
+        let (mut settled, mut late) = (false, pruned.get().is_some());
+        loop {
+            pen.iter_mut().for_each(|pen| pen.clear());
+            piece.rewind();
+            let mut hits = 0;
+            let mut marker = Marker {
+                rules,
+                adapters: match late {
+                    true => pruned.get()?.clone(),
+                    false => adapters.to_vec(),
+                },
+                tally: |adapters: &mut Vec<Adapter>, position| {
+                    if !settled {
+                        found.push(position);
+                    }
+                    hits += 1;
+                    match (crossing, pruned.get()) {
+                        (Some((last, kept)), Some(pruned)) if hits == last => {
+                            adapters.clone_from(pruned);
+                            kept
+                        }
+                        _ => true,
+                    }
+                },
+                bins: Bins::new(),
+                out: pen.as_deref_mut().map(|pen| pen as &mut dyn Put),
+            };
+            let mut reading = pieces.lend(piece);
+            marker.mark(&mut reading).ok()?;
+            if !reading.clean() {
+                return None;
+            }
+            let counted = marker.bins;
+            if !settled {
+                let again = turns.pass(number, |(pruning, adapters)| {
+                    if pruning.reached {
+                        return !std::mem::replace(&mut late, true);
+                    }
+                    for (i, &position) in found.iter().enumerate() {
+                        let kept = pruning.tally(adapters, position);
+                        if pruning.reached {
+                            crossing = Some((i + 1, kept));
+                            return pruned.set(adapters.clone()).is_ok();
+                        }
+                    }
+                    false
+                })?;
+                settled = true;
+                if again {
+                    continue;
+                }
+            }
+            let mut bins = bins.lock().ok()?;
+            for (key, count) in counted {
+                *bins.entry(key).or_insert(0.0) += count;
+            }
+            return Some(());
+        }
+    };
+    let next = |piece: &mut Piece| or_stop(|| turns.stop(), || pieces.next(piece));
+    let mark = |piece: &mut Piece, number: u64, pen: Option<&mut Pen>| {
+        or_stop(|| turns.stop(), || mark(piece, number, pen))
+    };
+    let written = match out {
+        Some(out) => out.fill_pens(next, |piece, number, pen| mark(piece, number, Some(pen)))?,
+        None => on_threads(cores(), || {
+            let mut piece = Piece::default();
+            while let Some(number) = next(&mut piece)? {
+                mark(&mut piece, number, None)?;
+            }
+            Some(())
+        })
+        .is_some(),
+    };
+    let bins = bins.into_inner().ok().filter(|_| written && pieces.ended());
+    Ok(bins)
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -240,8 +467,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    let (header, records) = picard_analysis::bam_stream::Input::open(&input)?.into_parts();
-    let queryname = header.attributes.get("SO") == Some("queryname");
+    let (header, records) = Input::open_to_fold(&input)?.into_parts();
+    let rules = Rules {
+        min_match_se,
+        max_error_se,
+        min_match_pe,
+        max_error_pe,
+        queryname: header.attributes.get("SO") == Some("queryname"),
+    };
 
     // `AdapterMarker.setNumAdaptersToKeep`, called while the marker is built, before any read.
     if num_adapters_to_keep <= 0 {
@@ -259,107 +492,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // first record as `makeWriter` opens it, so a run that throws leaves it empty.
     let mut out = output
         .as_deref()
-        .map(|output| picard_analysis::stream_output::Output::create(output, &header, true))
+        .map(|output| Output::create(output, &header, true))
         .transpose()?;
-    // `histo.increment(r.getReadLength() - clip + 1)`: the bases a read would lose if it were
-    // clipped at the tag, counted for every marked record and for no other.
-    let mut bins: std::collections::BTreeMap<i64, f64> = std::collections::BTreeMap::new();
-    let xt = Tag::new(b"XT");
-    let mut emit = |record: &BamRecord| -> Result<(), Box<dyn std::error::Error>> {
-        if let Some(TagValue::Int(tag)) = record.tags.find(xt).as_deref() {
-            let clipped = record.read_bases.len() as i64 - tag + 1;
-            *bins.entry(clipped).or_insert(0.0) += 1.0;
-        }
-        match &mut out {
-            Some(out) => out.write(record),
-            None => Ok(()),
+    let to_bam = out.as_ref().is_none_or(Output::takes_encoded);
+    let records = records.keeping_tags(&[]).by_name();
+    let marked = match to_bam {
+        true => records.in_pieces(true, false, |pieces| {
+            mark_pieces(pieces, out.as_mut(), rules, &adapters, pruning.clone())
+        })?,
+        false => Err(records),
+    };
+    let bins = match marked {
+        Ok(bins) => bins,
+        Err(records) => {
+            let mut marker = Marker {
+                rules,
+                adapters,
+                tally: |adapters: &mut Vec<Adapter>, position| pruning.tally(adapters, position),
+                bins: Bins::new(),
+                out: out.as_mut().map(|out| out as &mut dyn Put),
+            };
+            Thrown::uncaught(marker.mark(&mut records.lend_encoded(to_bam)))?;
+            marker.bins
         }
     };
-    let mut records = records;
-    while let Some(mut record) = records.next() {
-        let paired = record.flags & READ_PAIRED_FLAG != 0;
-        // `rec.getReadPairedFlag() && iterator.hasNext() ? iterator.next() : null`: the second
-        // record is consumed BEFORE anything is checked, so a paired record at the end of the file
-        // is a missing mate rather than a single-end read.
-        let mate = if paired { records.next() } else { None };
-        record.tags.remove(xt);
-
-        if paired {
-            // The order is asserted only once a paired read is seen, so a single-end file in any
-            // order runs.
-            if !queryname {
-                throw("Input file must be sorted by queryname");
-            }
-            let Some(mut second) = mate else {
-                throw(&format!(
-                    "Missing mate pair for paired read: {}",
-                    record.read_name
-                ));
-            };
-            second.tags.remove(xt);
-            if record.read_name != second.read_name {
-                throw(&format!(
-                    "Adjacent reads expected to be mate-pairs have different names: {}, {}",
-                    record.read_name, second.read_name
-                ));
-            }
-            let (first_of_pair, second_of_pair) = if record.flags & FIRST_OF_PAIR_FLAG != 0
-                && second.flags & SECOND_OF_PAIR_FLAG != 0
-            {
-                (&mut record, &mut second)
-            } else if record.flags & SECOND_OF_PAIR_FLAG != 0
-                && second.flags & FIRST_OF_PAIR_FLAG != 0
-            {
-                (&mut second, &mut record)
-            } else {
-                throw(&format!(
-                    "Two reads with same name but not correctly marked as 1st/2nd of pair: {}",
-                    record.read_name
-                ));
-            };
-            let first_bases = read_bases_in_read_order(
-                &first_of_pair.read_bases,
-                first_of_pair.flags & READ_STRAND_FLAG != 0,
-            );
-            let second_bases = read_bases_in_read_order(
-                &second_of_pair.read_bases,
-                second_of_pair.flags & READ_STRAND_FLAG != 0,
-            );
-            let trim = trim_paired_reads(
-                &first_bases,
-                &second_bases,
-                &adapters,
-                min_match_pe,
-                max_error_pe,
-            );
-            if let Some(tag) = trim.first_tag {
-                first_of_pair.tags.insert(xt, TagValue::Int(tag as i64));
-            }
-            if let Some(tag) = trim.second_tag {
-                second_of_pair.tags.insert(xt, TagValue::Int(tag as i64));
-            }
-            if let Some(position) = trim.matched {
-                if !pruning.tally(&mut adapters, position) {
-                    first_of_pair.tags.remove(xt);
-                    second_of_pair.tags.remove(xt);
-                }
-            }
-            emit(&record)?;
-            emit(&second)?;
-        } else {
-            let bases =
-                read_bases_in_read_order(&record.read_bases, record.flags & READ_STRAND_FLAG != 0);
-            if let Some((position, found)) =
-                trim_single_read(&bases, &adapters, min_match_se, max_error_se)
-            {
-                record.tags.insert(xt, TagValue::Int((found + 1) as i64));
-                if !pruning.tally(&mut adapters, position) {
-                    record.tags.remove(xt);
-                }
-            }
-            emit(&record)?;
-        }
-    }
     if let Some(out) = out {
         // `cram_output::write`: a CRAM takes `CREATE_INDEX` from the command line.
         out.finish_create_index()?;

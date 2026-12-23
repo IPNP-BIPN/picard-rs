@@ -12,16 +12,19 @@
 //! supplementary records, or cleared on both. `IGNORE_MISSING_MATES` decides whether a template
 //! with one end is passed through or refused.
 
+use std::sync::Mutex;
+
 use htsjdk_bam::record::BamRecord;
 use htsjdk_bam::text_parse::ValidationStringency;
-use htsjdk_bam::{coordinate, query_name};
 use picard_analysis::args::arg;
-use picard_analysis::bam_stream::Input;
+use picard_analysis::bam_stream::{AsRead, Input, Kept};
 use picard_analysis::fix_mate_information::{
     fix_templates, needs_grouping, output_order, FixMateError, Options, SortOrder,
 };
-use picard_analysis::sort_sam::SortingCollection;
+use picard_analysis::rewrite::Put;
+use picard_analysis::sort_sam::{self, sorting_args, Sorting};
 use picard_analysis::stream_output::Output;
+use picard_analysis::templates::fix_each;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     picard_analysis::argument_check::check("FixMateInformation");
@@ -69,47 +72,49 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (mut header, records) =
         Input::open_with(&input, ValidationStringency::Lenient)?.into_parts();
     let output_order = output_order(&header, &options).unwrap_or_else(|e| refuse(e));
-    let sort = |compare, records: &mut dyn Iterator<Item = std::io::Result<BamRecord>>| {
-        let mut sorting = SortingCollection::from_args(compare, &args)?;
-        for record in records {
-            sorting.add(record?)?;
-        }
-        Ok::<_, Box<dyn std::error::Error>>(sorting.into_sorted()?)
+    let sequences = header.clone();
+    let sorting = |order| -> Result<Sorting, String> {
+        Ok(Sorting::new(
+            order,
+            &output,
+            &sequences,
+            sorting_args(&args)?,
+        ))
     };
-    let mut grouped: Box<dyn Iterator<Item = std::io::Result<BamRecord>>> =
-        if needs_grouping(&header, &options) {
-            Box::new(sort(query_name::compare, &mut records.map(Ok))?)
-        } else {
-            Box::new(records.map(Ok))
+    let by_name = sorting(sort_sam::SortOrder::Queryname)?;
+    let records = records.keeping_tags(&[b"HI"]).without_sequences();
+    let (grouped, mut records) = if needs_grouping(&header, &options) {
+        let add = |_: &mut (), read: &mut AsRead, sorting: &mut dyn Put| sorting.put_as_read(read);
+        (Some(by_name.pour(records, (), add)?.0), None)
+    } else {
+        (None, Some(records.lend_encoded(by_name.takes_encoded())))
+    };
+    let mut next = |kept: &mut Kept| -> std::io::Result<bool> {
+        let read = records.as_mut().and_then(|records| records.next_encoded());
+        Ok(read.map(|mut read| read.keep(kept)).is_some())
+    };
+    // Each run of records sharing a name is a template, fixed as a whole. One that is refused ends
+    // the run, once the records have been gone through in turn up to it.
+    let refused = Mutex::new(None);
+    let fix = |next: &mut dyn FnMut(&mut Kept) -> std::io::Result<bool>, out: &mut dyn Put| {
+        let fix = |template: &mut [BamRecord]| {
+            fix_templates(
+                template,
+                options.add_mate_cigar,
+                options.ignore_missing_mates,
+            )
+            .map_err(|e| {
+                *refused.lock().expect("nothing panics with it") = Some(e);
+                Box::<dyn std::error::Error>::from("the templates end there")
+            })
         };
-    // Each run of records sharing a name is a template, fixed as a whole.
-    let mut next = grouped.next().transpose()?;
-    let mut fixed = std::iter::from_fn(|| {
-        let first = next.take()?;
-        let mut template = vec![first];
-        loop {
-            match grouped.next() {
-                Some(Ok(record)) if record.read_name == template[0].read_name => {
-                    template.push(record)
-                }
-                Some(Ok(record)) => {
-                    next = Some(record);
-                    break;
-                }
-                Some(Err(e)) => return Some(vec![Err(e)]),
-                None => break,
-            }
+        fix_each(next, fix, |read, edits| out.put_edited(read, edits))
+    };
+    let check = || {
+        if let Some(e) = refused.lock().expect("nothing panics with it").take() {
+            refuse(e);
         }
-        if let Err(error) = fix_templates(
-            &mut template,
-            options.add_mate_cigar,
-            options.ignore_missing_mates,
-        ) {
-            refuse(error);
-        }
-        Some(template.into_iter().map(Ok).collect())
-    })
-    .flatten();
+    };
     header.set_sort_order(output_order.name());
     match output_order {
         // `createSamFileWriter` opens a queryname output presorted, so the fixed records are written
@@ -117,20 +122,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         SortOrder::Queryname => {
             let mut out = Output::create(&output, &header, false)?;
             created.set(true);
-            for record in fixed {
-                out.write(&record?)?;
-            }
+            let fixed = match grouped {
+                Some(sorted) => sorted.edit_into(&mut out, fix),
+                None => fix(&mut next, &mut out),
+            };
+            check();
+            fixed?;
             out.finish_create_index()?;
-            return Ok(());
         }
         // Any other order is sorted by the writer, after every record is fixed, so a refusal
         // leaves no output.
         SortOrder::Coordinate => {
-            let sorted = sort(coordinate::compare, &mut fixed)?;
+            let mut by_place = sorting(sort_sam::SortOrder::Coordinate)?;
+            let sorted = match grouped {
+                Some(sorted) => sorted.edit_into_order(by_place, fix),
+                None => fix(&mut next, &mut by_place).and_then(|()| Ok(by_place.into_sorted()?)),
+            };
+            check();
+            let sorted = sorted?;
             let mut out = Output::create(&output, &header, false)?;
-            for record in sorted {
-                out.write(&record?)?;
-            }
+            sorted.write_to(&mut out)?;
             out.finish_create_index()?;
         }
     }

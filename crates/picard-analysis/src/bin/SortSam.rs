@@ -10,7 +10,7 @@
 //! The output is a BAM unless it is named `.sam`, as `SAMFileWriterFactory` decides it, with a BAI
 //! beside it when `CREATE_INDEX=true`; the input is a BAM or a SAM, told apart by its first bytes.
 
-use std::io::{BufReader, BufWriter, Read, Write};
+use std::io::{BufReader, Read};
 use std::path::PathBuf;
 
 use htsjdk_bam::header::SamHeader;
@@ -18,28 +18,19 @@ use htsjdk_bam::reader::{BamReader, ReadError};
 use htsjdk_bam::record::BamRecord;
 use htsjdk_bam::sam_file::read_sam;
 use htsjdk_bam::tag::{Tag, TagValue};
-use htsjdk_bam::text::write_alignment;
 use htsjdk_bam::writer::WriteError;
 use htsjdk_bgzf::read::BgzfReader;
 use picard_analysis::args::arg;
 use picard_analysis::record_validation::Validator;
-use picard_analysis::sort_sam::encoded::{
-    bin_zero, read_in_parallel, EncodedBamWriter, SortingCollection,
-};
+use picard_analysis::sort_sam::encoded::bin_zero;
 use picard_analysis::sort_sam::mate_cigar_check;
+use picard_analysis::sort_sam::runs::{read_in_parallel, Sorted, SortingCollection};
 use picard_analysis::sort_sam::{mate_cigar_refusal, RequestedOrder, DEFAULT_MAX_RECORDS_IN_RAM};
+use picard_analysis::stream_output::Output;
 
 const READ_PAIRED: u16 = 0x1;
 const READ_UNMAPPED: u16 = 0x4;
 const MATE_UNMAPPED: u16 = 0x8;
-
-/// The name htsjdk gives the index it writes beside an output.
-fn index_path(output: &str) -> String {
-    match output.strip_suffix(".bam") {
-        Some(stem) => format!("{stem}.bai"),
-        None => format!("{output}.bai"),
-    }
-}
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     picard_analysis::argument_check::check("SortSam");
@@ -50,9 +41,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let requested = arg(&args, "SORT_ORDER=").ok_or("SORT_ORDER= is required")?;
     let order = RequestedOrder::parse(&requested)
         .ok_or_else(|| format!("unknown SORT_ORDER: {requested}"))?;
-    let create_index = arg(&args, "CREATE_INDEX=")
-        .map(|value| picard_analysis::args::is_true(&value))
-        .unwrap_or(false);
     // Read so that a row naming it is not refused for naming it; the corpus's fixtures are valid
     // under all three levels.
     if let Some(stringency) = arg(&args, "VALIDATION_STRINGENCY=") {
@@ -76,90 +64,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     std::fs::File::open(&input)?
         .take(4)
         .read_to_end(&mut head)?;
-    // Nothing is written until every record is read, so neither the read nor the write shares
-    // the cores with the other: each runs on all of them, or on as many as `RAYON_NUM_THREADS`
-    // says, which rayon's builder reads.
-    let pool = rayon::ThreadPoolBuilder::new().build()?;
+    // Nothing is written until every record is read.
     let parallel = match order.sort_order() {
         Some(sort_order) if head.starts_with(&[0x1f, 0x8b]) => {
-            pool.install(|| read_in_parallel(&input, sort_order, max_records_in_ram, &tmp_dir))?
+            read_in_parallel(&input, sort_order, max_records_in_ram, &tmp_dir)?
         }
         _ => None,
     };
-    let (header, sorting) = match parallel {
+    let (header, sorted) = match parallel {
         Some(read) => read,
         None => read_serially(&input, &head, order, max_records_in_ram, tmp_dir)?,
     };
-
-    if output.ends_with(".sam") {
-        let name_of = |index: i32| -> &str {
-            usize::try_from(index)
-                .ok()
-                .and_then(|i| header.sequences.get(i))
-                .map_or("*", |s| s.name.as_str())
-        };
-        let mut out = BufWriter::new(std::fs::File::create(&output)?);
-        out.write_all(header.encode_replacing_version().as_bytes())?;
-        sorting.for_each_sorted(|encoded| -> Result<(), Box<dyn std::error::Error>> {
-            let Ok(Some((record, _))) = BamRecord::decode(encoded.bytes) else {
-                unreachable!("the collection decodes what it encoded");
-            };
-            let line = write_alignment(
-                &record,
-                name_of(record.reference_index),
-                name_of(record.mate_reference_index),
-            )
-            .ok_or("records failed to re-encode as SAM")?;
-            out.write_all(line.as_bytes())?;
-            out.write_all(b"\n")?;
-            Ok(())
-        })?;
-        out.flush()?;
-        return Ok(());
-    }
-
-    if picard_analysis::cram_output::is_cram(&output) {
-        let mut cram = picard_analysis::cram_output::CramFile::create(&output, &header)?;
-        sorting.for_each_sorted(|encoded| {
-            let Ok(Some((record, _))) = BamRecord::decode(encoded.bytes) else {
-                unreachable!("the collection decodes what it encoded");
-            };
-            cram.write(record)
-        })?;
-        cram.finish(create_index)?;
-        return Ok(());
-    }
-
-    let index = pool
-        .install(|| -> Result<_, Box<dyn std::error::Error + Send + Sync>> {
-            let out = BufWriter::new(std::fs::File::create(&output)?);
-            let mut writer = EncodedBamWriter::new(out, &header, create_index)?;
-            sorting.for_each_sorted(|encoded| {
-                writer
-                    .write(encoded)
-                    .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> {
-                        format!("{:?}", WriteError::Io(e)).into()
-                    })
-            })?;
-            let (out, index) = writer.finish()?;
-            out.into_inner().map_err(|e| e.into_error())?;
-            Ok(index)
-        })
-        .map_err(|e| -> Box<dyn std::error::Error> { e })?;
-    if let Some(index) = index {
-        std::fs::write(index_path(&output), index)?;
-    }
-    Ok(())
+    let mut out = Output::create(&output, &header, true)?;
+    out.write_sorted(sorted)?;
+    out.finish_create_index()
 }
 
-/// The input's header, sort order set, and its records in a collection, read a record at a time.
+/// The input's header, sort order set, and its records in that order, read a record at a time.
 fn read_serially(
     input: &str,
     head: &[u8],
     order: RequestedOrder,
     max_records_in_ram: usize,
     tmp_dir: PathBuf,
-) -> Result<(SamHeader, SortingCollection), Box<dyn std::error::Error>> {
+) -> Result<(SamHeader, Sorted), Box<dyn std::error::Error>> {
     let (mut header, records): (
         SamHeader,
         Box<dyn Iterator<Item = Result<BamRecord, String>>>,
@@ -267,7 +195,7 @@ fn read_serially(
                 }
             })?;
     }
-    Ok((header, sorting))
+    Ok((header, sorting.into_sorted()?))
 }
 
 /// A BAM inflated block by block, answering as inflating it whole and then decoding did: a BGZF

@@ -96,3 +96,28 @@ fn naming_a_sample_looks_and_refuses_while_none_does_not() {
     named.push("SAMPLE=A".to_string());
     assert_eq!(run(tool, &named).status.code(), Some(1));
 }
+
+/// `ENFORCE_SAME_SAMPLES` lets a header through that has the samples in another order, and the
+/// blocks go under it as they are: the genotypes of each sample under the name of the other.
+#[test]
+fn a_block_keeps_its_order_under_a_header_with_another() {
+    let dir = scratch("on_access_header");
+    let good = |line: &&str| line.starts_with('#') || line.ends_with("GT:DP\t0/1:3\t0/0:4");
+    let text: String = (VCF.lines().filter(good))
+        .map(|l| format!("{l}\n"))
+        .collect();
+    let (given, header, out) = (
+        dir.join("two.vcf"),
+        dir.join("header.vcf"),
+        dir.join("out.vcf"),
+    );
+    std::fs::write(&given, &text).unwrap();
+    let columns = text.split_inclusive('\n').take(5).collect::<String>();
+    std::fs::write(&header, columns.replace("\tA\tB\n", "\tB\tA\n")).unwrap();
+    let args = [("I", &given), ("HEADER", &header), ("O", &out)];
+    let args = args.map(|(name, path)| format!("{name}={}", path.display()));
+    let output = run(env!("CARGO_BIN_EXE_FixVcfHeader"), &args);
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(records(&out), records(&given));
+    assert!(std::fs::read_to_string(&out).unwrap().contains("\tB\tA\n"));
+}

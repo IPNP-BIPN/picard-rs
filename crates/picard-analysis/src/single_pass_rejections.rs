@@ -35,6 +35,8 @@
 //! So the two arguments do not choose between success and failure. They choose which of two
 //! exceptions a queryname-sorted input produces, from two different libraries.
 
+use htsjdk_bam::header::SamHeader;
+
 /// `htsjdk.samtools.SAMFileHeader.SortOrder`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SortOrder {
@@ -131,6 +133,21 @@ pub fn check_sort_order(
         path: path.to_string(),
         found,
     })
+}
+
+/// [`check_sort_order`] of the header of the file at `path`: a refusal ends the run as the uncaught
+/// throwable does.
+pub fn check_header(path: &str, header: &SamHeader, assume_sorted: bool) {
+    let found = match header.attributes.get("SO") {
+        Some("coordinate") => SortOrder::Coordinate,
+        Some("queryname") => SortOrder::Queryname,
+        Some("duplicate") => SortOrder::Duplicate,
+        Some("unsorted") => SortOrder::Unsorted,
+        _ => SortOrder::Unknown,
+    };
+    if let Err(rejection) = check_sort_order(path, found, assume_sorted) {
+        crate::metrics_cli::thrown(&rejection.thrown());
+    }
 }
 
 /// `ReferenceSequenceFileWalker.get`, which refuses to rewind.

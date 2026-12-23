@@ -22,6 +22,7 @@
 //!     two `N`s is dropped entirely rather than being allowed two free mismatches.
 
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 use crate::base_class::BaseClasses;
 use htsjdk_bam::record::BamRecord;
@@ -71,35 +72,55 @@ fn reverse_complement(s: &[u8]) -> Vec<u8> {
     s.iter().rev().map(|&b| complement(b)).collect()
 }
 
+#[derive(Clone)]
 pub struct AdapterUtility {
-    /// The kmers, held in a sorted set rather than a hash set. See the module note: the match is
-    /// existential, so the order cannot reach the output, and a deterministic order makes a
-    /// divergence traceable.
-    kmers: Vec<Vec<u8>>,
+    /// A bit per kmer, `words` of them for each place in it and each base a read may have there:
+    /// whether the kmer's base equals that one. It is some 200 KiB, and one for all clones: there is
+    /// one of those for each read group on each thread.
+    equal: Arc<[u64]>,
+    words: usize,
+}
+
+/// `prepareAdapterSequences`, in a sorted set rather than a hash set. See the module note: the
+/// match is existential, so the order cannot reach the output.
+fn kmers(adapter_sequences: &[&str]) -> BTreeSet<Vec<u8>> {
+    let mut set: BTreeSet<Vec<u8>> = BTreeSet::new();
+    for seq in adapter_sequences {
+        let seq = seq.as_bytes();
+        if seq.len() < ADAPTER_MATCH_LENGTH {
+            continue;
+        }
+        for i in 0..=(seq.len() - ADAPTER_MATCH_LENGTH) {
+            let kmer = seq[i..i + ADAPTER_MATCH_LENGTH].to_ascii_uppercase();
+            // The N count is on the kmer and the threshold is MAX_ADAPTER_ERRORS, so a kmer
+            // with two Ns is dropped rather than tolerated.
+            let ns = kmer.iter().filter(|&&c| c == b'N').count();
+            if ns <= MAX_ADAPTER_ERRORS {
+                set.insert(reverse_complement(&kmer));
+                set.insert(kmer);
+            }
+        }
+    }
+    set
 }
 
 impl AdapterUtility {
     /// `new AdapterUtility(adapterSequence)`.
     pub fn new(adapter_sequences: &[&str]) -> Self {
-        let mut set: BTreeSet<Vec<u8>> = BTreeSet::new();
-        for seq in adapter_sequences {
-            let seq = seq.as_bytes();
-            if seq.len() < ADAPTER_MATCH_LENGTH {
-                continue;
-            }
-            for i in 0..=(seq.len() - ADAPTER_MATCH_LENGTH) {
-                let kmer = seq[i..i + ADAPTER_MATCH_LENGTH].to_ascii_uppercase();
-                // The N count is on the kmer and the threshold is MAX_ADAPTER_ERRORS, so a kmer
-                // with two Ns is dropped rather than tolerated.
-                let ns = kmer.iter().filter(|&&c| c == b'N').count();
-                if ns <= MAX_ADAPTER_ERRORS {
-                    set.insert(reverse_complement(&kmer));
-                    set.insert(kmer);
+        let kmers = kmers(adapter_sequences);
+        let words = kmers.len().div_ceil(64);
+        let mut equal = vec![0u64; (ADAPTER_MATCH_LENGTH << 8) * words];
+        let classes = BaseClasses::get();
+        for (k, kmer) in kmers.iter().enumerate() {
+            for (i, &a) in kmer.iter().enumerate() {
+                for base in (0..=255u8).filter(|&base| classes.equal(base, a)) {
+                    equal[(i << 8 | usize::from(base)) * words + k / 64] |= 1 << (k % 64);
                 }
             }
         }
         AdapterUtility {
-            kmers: set.into_iter().collect(),
+            equal: equal.into(),
+            words,
         }
     }
 
@@ -129,27 +150,25 @@ impl AdapterUtility {
         if read.len() < ADAPTER_MATCH_LENGTH {
             return false;
         }
-        let classes = BaseClasses::get();
-        for adapter in &self.kmers {
-            let mut errors = 0;
-            for (i, &a) in adapter.iter().enumerate() {
+        // Every kmer at once: those that match the read so far, and those a single error from it,
+        // which is what MAX_ADAPTER_ERRORS allows.
+        (0..self.words).any(|word| {
+            let (mut exact, mut close) = (!0, !0);
+            for i in 0..ADAPTER_MATCH_LENGTH {
                 let base = if rev_comp_read {
                     complement(read[read.len() - i - 1])
                 } else {
                     read[i]
                 };
-                if !classes.equal(base, a) {
-                    errors += 1;
-                    if errors > MAX_ADAPTER_ERRORS {
-                        break;
-                    }
+                let equal = self.equal[(i << 8 | usize::from(base)) * self.words + word];
+                close &= exact | equal;
+                exact &= equal;
+                if close == 0 {
+                    return false;
                 }
             }
-            if errors <= MAX_ADAPTER_ERRORS {
-                return true;
-            }
-        }
-        false
+            true
+        })
     }
 }
 
@@ -189,29 +208,56 @@ mod tests {
         );
     }
 
+    /// The kmers taken together answer as they do one at a time.
+    #[test]
+    fn a_read_matches_as_against_each_kmer() {
+        let kmers: Vec<Vec<u8>> = kmers(DEFAULT_ADAPTER_SEQUENCE).into_iter().collect();
+        let u = util();
+        let mut matched = 0;
+        for (n, kmer) in kmers.iter().enumerate() {
+            for (at, other) in [(n % 16, 3), (n % 7, n % 16), (n % 16, n % 16)] {
+                let mut read = kmer.clone();
+                read[at] = b"NACGTacgtn."[n % 11];
+                read[other] = b"TGCA"[n % 4];
+                let one_at_a_time = kmers.iter().any(|kmer| {
+                    let errors = kmer
+                        .iter()
+                        .zip(&read)
+                        .filter(|(a, b)| !htsjdk_bam::sequence::bases_equal(**b, **a));
+                    errors.count() <= MAX_ADAPTER_ERRORS
+                });
+                matched += usize::from(one_at_a_time);
+                assert_eq!(u.is_adapter_sequence(&read, false), one_at_a_time);
+                let stored = reverse_complement(&read);
+                assert_eq!(u.is_adapter_sequence(&stored, true), one_at_a_time);
+            }
+        }
+        assert!(kmers.len() < matched && matched < 3 * kmers.len());
+    }
+
     /// Only kmers with at most one `N` survive, so the eight-N stretch of the indexed adapter
     /// contributes nothing, while the kmers that clip its edge with a single `N` do.
     #[test]
     fn kmers_with_more_than_one_n_are_dropped() {
-        let u = AdapterUtility::new(&["AAAAAAAAAAAAAAANNAAAAAAAAAAAAAAA"]);
+        let kmers = kmers(&["AAAAAAAAAAAAAAANNAAAAAAAAAAAAAAA"]);
         assert!(
-            !u.kmers
+            !kmers
                 .iter()
                 .any(|k| k.iter().filter(|&&c| c == b'N').count() > 1),
             "no surviving kmer has two Ns"
         );
         assert!(
-            u.kmers.iter().any(|k| k.contains(&b'N')),
+            kmers.iter().any(|k| k.contains(&b'N')),
             "the single-N kmers at the edges do survive"
         );
     }
 
     #[test]
     fn every_kmer_has_its_reverse_complement() {
-        let u = AdapterUtility::new(&["ACGTACGTACGTACGTAC"]);
-        for k in &u.kmers {
+        let kmers = kmers(&["ACGTACGTACGTACGTAC"]);
+        for k in &kmers {
             assert!(
-                u.kmers.contains(&reverse_complement(k)),
+                kmers.contains(&reverse_complement(k)),
                 "{:?} has no reverse complement",
                 String::from_utf8_lossy(k)
             );

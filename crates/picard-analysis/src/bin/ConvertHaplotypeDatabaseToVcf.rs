@@ -13,30 +13,15 @@
 //!   the one sample is `HetGenotypeForPhasing`;
 //! * `AF` is written the way htsjdk formats a double between 0.01 and 1: three decimals.
 
-use std::collections::HashMap;
+use htsjdk_bam::fasta::FastaError;
+use std::cell::RefCell;
 
+use picard_analysis::fasta_records::Reference;
 use picard_analysis::haplotype_map::{
     as_vcf, parse_haplotype_database, ALLELE_DISAGREEMENT_PREFIX, HET_GENOTYPE_FOR_PHASING,
     VCF_SOURCE,
 };
 use picard_analysis::metrics_cli::{absolute, thrown, Args};
-
-fn fasta_bases(text: &str) -> HashMap<String, Vec<u8>> {
-    let mut contigs: HashMap<String, Vec<u8>> = HashMap::new();
-    let mut current: Option<String> = None;
-    for line in text.lines() {
-        if let Some(header) = line.strip_prefix('>') {
-            let name = header.split_whitespace().next().unwrap_or("").to_string();
-            contigs.entry(name.clone()).or_default();
-            current = Some(name);
-        } else if let Some(name) = &current {
-            if let Some(bases) = contigs.get_mut(name) {
-                bases.extend(line.trim_end().bytes());
-            }
-        }
-    }
-    contigs
-}
 
 /// The `@SQ` lines of the table's own header: the name and the length of each contig, in order.
 fn dictionary(text: &str) -> Vec<(String, String)> {
@@ -77,13 +62,16 @@ fn main() {
         Ok(blocks) => blocks,
         Err(message) => thrown(&format!("picard.PicardException: {message}")),
     };
-    let fasta = std::fs::read_to_string(&reference).unwrap_or_else(|e| thrown(&format!("{e}")));
-    let contigs = fasta_bases(&fasta);
+    let fasta = Reference::open(&reference).unwrap_or_else(|e| match e {
+        FastaError::Io(e) => thrown(&format!("{e}")),
+        e => thrown(&format!("{e:?}")),
+    });
+    let contigs = RefCell::new(fasta.spots());
     let base_at = |contig: &str, position: i32| -> Option<u8> {
-        contigs
-            .get(contig)?
-            .get((position - 1) as usize)
-            .map(u8::to_ascii_uppercase)
+        let mut contigs = contigs.borrow_mut();
+        let contig = contigs.place_of(contig)?;
+        let at = (position - 1) as usize;
+        Some(contigs.get(contig, at..at.checked_add(1)?)?[0].to_ascii_uppercase())
     };
 
     // `asVcf` checks every SNP in `Snp.compareTo` order first.

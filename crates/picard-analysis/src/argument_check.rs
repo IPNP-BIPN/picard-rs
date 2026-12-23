@@ -64,7 +64,7 @@ pub struct Declared {
 }
 
 /// Refuses the process's command line the way Picard would, or prints the help it asked for, and
-/// exits; returns when the tool should run. Every binary calls this first.
+/// exits; returns when the tool should run, its `TMP_DIR` made. Every binary calls this first.
 pub fn check(tool: &str) {
     crate::remote::stage_and_rerun();
     crate::args::set_tool(tool);
@@ -79,6 +79,10 @@ pub fn check(tool: &str) {
         print!("{}", answer.stdout);
         eprint!("{}", answer.stderr);
         std::process::exit(answer.exit);
+    }
+    // `CommandLineProgram.parseArgs` makes each TMP_DIR that is not there, and goes on if it cannot.
+    for dir in crate::args::collection(&crate::args::process(), &["TMP_DIR="]) {
+        let _ = std::fs::create_dir_all(dir);
     }
 }
 

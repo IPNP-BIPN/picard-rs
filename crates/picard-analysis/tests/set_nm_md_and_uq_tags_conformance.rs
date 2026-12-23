@@ -5,7 +5,8 @@
 //! port runs the same input against the same reference and must reproduce the SAM byte-for-byte. The
 //! tool adds no @PG and no timestamp, so the whole file is compared raw.
 
-use std::io::Read;
+use std::io::{Read, Write};
+use std::process::Command;
 
 use picard_analysis::set_nm_md_and_uq_tags::set_nm_md_and_uq_tags;
 
@@ -72,4 +73,36 @@ fn the_tagged_sam_is_byte_identical() {
             ours.lines().nth(at)
         );
     }
+}
+
+/// What a shell makes of `<(gunzip -c reference.fasta.gz)`, and that file itself, beside the index of
+/// what it inflates to.
+#[test]
+fn the_reference_may_be_piped_or_compressed() {
+    let dir = std::env::temp_dir().join(format!("reference-given-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let write = |name: &str, bytes: &[u8]| std::fs::write(dir.join(name), bytes).unwrap();
+    write("in.sam", payload("input").as_bytes());
+    let fasta = payload("fasta");
+    let mut blocks = htsjdk_bgzf::BgzfWriter::new(Vec::new());
+    blocks.write_all(fasta.as_bytes()).unwrap();
+    write("reference.fasta.gz", &blocks.into_inner().unwrap());
+    write("reference.fasta.gz.fai", b"chr1\t100\t6\t60\t61\n");
+    let pipe = dir.join("pipe.fasta");
+    let made = Command::new("mkfifo").arg(&pipe).status();
+    assert!(made.unwrap().success());
+    std::thread::spawn(move || std::fs::write(pipe, fasta));
+    let tagged = ["pipe.fasta", "reference.fasta.gz"].map(|reference| {
+        let ran = Command::new(env!("CARGO_BIN_EXE_SetNmMdAndUqTags"))
+            .args(["I=in.sam", "O=out.sam", &format!("R={reference}")])
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        match ran.status.success() {
+            true => std::fs::read_to_string(dir.join("out.sam")).unwrap(),
+            false => String::from_utf8_lossy(&ran.stderr).into_owned(),
+        }
+    });
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(tagged, [payload("output"), payload("output")]);
 }

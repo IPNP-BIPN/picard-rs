@@ -47,6 +47,7 @@ use htsjdk_bam::sam_file::{read_sam, write_sam};
 use htsjdk_bam::tag::{Tag, TagValue};
 use htsjdk_bam::text_parse::ParseError;
 
+use crate::bam_edit::TagEdit;
 use crate::priority_queue::PriorityQueue;
 use crate::sort_sam::SortOrder;
 
@@ -337,18 +338,26 @@ fn merge_programs(
 /// Apply a read-group/program ID translation to one record's `RG:Z` or `PG:Z` tag, as
 /// `MergingSamRecordIterator` does while reading.
 fn remap_tag(record: &mut BamRecord, tag: &[u8; 2], translation: &HashMap<String, String>) {
+    if let Some(value) = new_value(record, tag, translation) {
+        record.tags.insert(Tag::new(tag), TagValue::Str(value));
+    }
+}
+
+/// What a translation makes of a record's `tag`, where it changes it.
+fn new_value(
+    record: &BamRecord,
+    tag: &[u8; 2],
+    translation: &HashMap<String, String>,
+) -> Option<String> {
     // Only the renames are kept (see `renames`): one that renames nothing leaves every record
     // as it is, unlooked at.
     if translation.is_empty() {
-        return;
+        return None;
     }
     // `with_str` reads the block as it is, where `get` would decode every tag of the record.
-    let new_value = record
+    record
         .tags
-        .with_str(Tag::new(tag), |value| translation.get(value?).cloned());
-    if let Some(value) = new_value {
-        record.tags.insert(Tag::new(tag), TagValue::Str(value));
-    }
+        .with_str(Tag::new(tag), |value| translation.get(value?).cloned())
 }
 
 /// The entries of a translation that change an ID: an ID mapped to itself is left as it is.
@@ -521,6 +530,19 @@ impl Remap {
         remap_tag(record, b"RG", &self.read_groups);
         remap_tag(record, b"PG", &self.programs);
     }
+
+    /// [`Self::apply`] to a record lent, whose tags are changed as it is written: by the `edits`.
+    pub fn apply_lent(&self, record: &mut BamRecord, edits: &mut Vec<TagEdit>) {
+        if let Some(mapping) = &self.sequences {
+            remap_reference_index(&mut record.reference_index, mapping);
+            remap_reference_index(&mut record.mate_reference_index, mapping);
+        }
+        edits.clear();
+        for (tag, translation) in [(b"RG", &self.read_groups), (b"PG", &self.programs)] {
+            let value = new_value(record, tag, translation);
+            edits.extend(value.map(|value| (Tag::new(tag), Some(TagValue::Str(value)))));
+        }
+    }
 }
 
 /// [`merge_parsed`]'s header, before any record is read, and each input's [`Remap`].
@@ -620,7 +642,28 @@ pub fn priority_merge(
     per_input: Vec<Vec<BamRecord>>,
     compare: fn(&BamRecord, &BamRecord) -> std::cmp::Ordering,
 ) -> Vec<BamRecord> {
-    PriorityMerge::new(per_input.into_iter().map(Vec::into_iter).collect(), compare).collect()
+    struct Held(Option<BamRecord>, std::vec::IntoIter<BamRecord>);
+    impl MergeInput for Held {
+        fn advance(&mut self) -> bool {
+            self.0 = self.1.next();
+            self.0.is_some()
+        }
+        fn head(&self) -> &BamRecord {
+            self.0.as_ref().expect("a queued input has a record")
+        }
+    }
+    let inputs = per_input.into_iter();
+    let inputs = inputs.map(|records| Held(None, records.into_iter()));
+    let mut merge = PriorityMerge::new(inputs.collect(), compare);
+    std::iter::from_fn(|| merge.next_input()?.0.take()).collect()
+}
+
+/// An input of a [`PriorityMerge`].
+pub trait MergeInput {
+    /// Moves to its next record, if it has one.
+    fn advance(&mut self) -> bool;
+    /// The record it is at.
+    fn head(&self) -> &BamRecord;
 }
 
 /// `MergingSamRecordIterator`: a `java.util.PriorityQueue` of the inputs keyed by each one's next
@@ -628,74 +671,58 @@ pub fn priority_merge(
 /// input. The queue is [`PriorityQueue`], which breaks ties as the Java heap does, rather than a
 /// stable merge, because two heads the comparator calls equal leave in the heap's order, not in
 /// file order.
-pub struct PriorityMerge<I: Iterator<Item = BamRecord>> {
-    rest: Vec<I>,
-    heads: Vec<Option<BamRecord>>,
+pub struct PriorityMerge<I: MergeInput> {
+    inputs: Vec<I>,
     queue: PriorityQueue<usize>,
+    /// The input whose head was handed out last, to be moved on and offered back.
+    out: Option<usize>,
     compare: fn(&BamRecord, &BamRecord) -> std::cmp::Ordering,
 }
 
-impl<I: Iterator<Item = BamRecord>> PriorityMerge<I> {
-    pub fn new(
-        mut rest: Vec<I>,
-        compare: fn(&BamRecord, &BamRecord) -> std::cmp::Ordering,
-    ) -> Self {
-        let heads = rest.iter_mut().map(Iterator::next).collect();
+impl<I: MergeInput> PriorityMerge<I> {
+    pub fn new(inputs: Vec<I>, compare: fn(&BamRecord, &BamRecord) -> std::cmp::Ordering) -> Self {
         let mut merge = PriorityMerge {
             queue: PriorityQueue::new(),
-            rest,
-            heads,
+            inputs,
+            out: None,
             compare,
         };
-        for index in 0..merge.heads.len() {
-            if merge.heads[index].is_some() {
-                merge.offer(index);
-            }
+        let more: Vec<bool> = merge.inputs.iter_mut().map(I::advance).collect();
+        for (index, _) in more.iter().enumerate().filter(|(_, more)| **more) {
+            merge.offer(index);
         }
         merge
     }
 
     /// `offer`: queues input `index`, keyed by its next record.
     fn offer(&mut self, index: usize) {
-        // Borrow the queue mutably and the records immutably at once, as separate fields.
-        let PriorityMerge {
-            queue,
-            heads,
-            compare,
-            ..
-        } = self;
-        let Ok(()) = queue.offer(index, &mut by_head(heads, *compare));
+        let Ok(()) = self
+            .queue
+            .offer(index, &mut by_head(&self.inputs, self.compare));
+    }
+
+    /// `next`: `poll` the input whose record is smallest, which is the one given, at that record.
+    /// It is moved on and offered back, keyed by its following record, at the next call.
+    pub fn next_input(&mut self) -> Option<&mut I> {
+        if let Some(index) = self.out.take() {
+            if self.inputs[index].advance() {
+                self.offer(index);
+            }
+        }
+        let Ok(polled) = self.queue.poll(&mut by_head(&self.inputs, self.compare));
+        self.out = polled;
+        Some(&mut self.inputs[polled?])
     }
 }
 
 /// The queue's comparator: two queued inputs compare as their next records do. A record
 /// comparator cannot throw here, so the error type is `Infallible` and the `let Ok(..)` patterns
 /// that unwrap it cannot fail.
-fn by_head(
-    heads: &[Option<BamRecord>],
+fn by_head<I: MergeInput>(
+    inputs: &[I],
     compare: fn(&BamRecord, &BamRecord) -> std::cmp::Ordering,
 ) -> impl FnMut(&usize, &usize) -> Result<std::cmp::Ordering, Infallible> + '_ {
-    move |&a, &b| {
-        let head = |i: usize| heads[i].as_ref().expect("a queued input has a record");
-        Ok(compare(head(a), head(b)))
-    }
-}
-
-impl<I: Iterator<Item = BamRecord>> Iterator for PriorityMerge<I> {
-    type Item = BamRecord;
-
-    /// `next`: `poll` the input whose record is smallest, hand that record out, and `offer` the
-    /// input back keyed by its following record if it has one.
-    fn next(&mut self) -> Option<BamRecord> {
-        let Ok(polled) = self.queue.poll(&mut by_head(&self.heads, self.compare));
-        let input = polled?;
-        let next = self.rest[input].next();
-        let record = std::mem::replace(&mut self.heads[input], next);
-        if self.heads[input].is_some() {
-            self.offer(input);
-        }
-        record
-    }
+    move |&a, &b| Ok(compare(inputs[a].head(), inputs[b].head()))
 }
 
 /// What `MergingSamRecordIterator` hands out for each input after `SamFileHeaderMerger` has merged

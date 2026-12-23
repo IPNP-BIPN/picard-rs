@@ -22,9 +22,11 @@
 
 #![allow(clippy::needless_range_loop)]
 
-use std::collections::BTreeMap;
+use rayon::prelude::*;
+use std::cell::Cell;
 use std::sync::Arc;
 
+use crate::bam_stream::AsRead;
 use crate::java_hash_map::string_hash_code;
 
 /// `MathUtil.MAX_PROB_BELOW_ONE`.
@@ -100,13 +102,32 @@ fn max(values: &[f64]) -> f64 {
     best
 }
 
+/// `StrictMath.pow(10, exponent)`. The last ones are held, as many come again: those of the whole
+/// numbers a VCF has its PLs in, and those of three log-likelihoods in another order.
+fn pow10(exponent: f64) -> f64 {
+    const HELD: usize = 1024;
+    thread_local! {
+        // The bits of an exponent, those of 0 at first, and its power.
+        static POWERS: [Cell<(u64, f64)>; HELD] = const { [const { Cell::new((0, 1.0)) }; HELD] };
+    }
+    let bits = exponent.to_bits();
+    let at = bits.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - HELD.ilog2());
+    POWERS.with(|powers| {
+        let held = &powers[at as usize];
+        if held.get().0 != bits {
+            held.set((bits, jmath::strict_math::pow(10.0, exponent)));
+        }
+        held.get().1
+    })
+}
+
 /// `MathUtil.pNormalizeLogProbability`.
 pub fn p_normalize_log_probability(values: [f64; 3]) -> [f64; 3] {
     let bump = 300.0 - max(&values);
     let mut tmp = [0.0; 3];
     let mut total = 0.0;
     for i in 0..3 {
-        tmp[i] = jmath::strict_math::pow(10.0, values[i] + bump);
+        tmp[i] = pow10(values[i] + bump);
         total += tmp[i];
     }
     let min_p = (1.0 - MAX_PROB_BELOW_ONE) / 2.0;
@@ -128,7 +149,7 @@ pub fn normalized_log_likelihoods(ll: [f64; 3]) -> [f64; 3] {
     let removed = [ll[0] - m, ll[1] - m, ll[2] - m];
     let mut sum = 0.0;
     for r in removed {
-        sum += jmath::strict_math::pow(10.0, r);
+        sum += pow10(r);
     }
     let shift = -jmath::math::log10(sum);
     [removed[0] + shift, removed[1] + shift, removed[2] + shift]
@@ -151,7 +172,7 @@ fn log10_math_sum(values: [f64; 3]) -> f64 {
     let scale = max(&values);
     let mut simple = 0.0;
     for v in values {
-        simple += jmath::strict_math::pow(10.0, v - scale);
+        simple += pow10(v - scale);
     }
     jmath::math::log(simple) / jmath::math::log(10.0) + scale
 }
@@ -217,47 +238,24 @@ pub struct Block {
     pub chrom: Arc<str>,
     pub start: i32,
     pub end: i32,
-}
-
-/// The key a `TreeMap<HaplotypeBlock, _>` orders by: `HaplotypeBlock.compareTo`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BlockKey {
-    pub chrom: Arc<str>,
-    pub start: i32,
-    pub end: i32,
-}
-
-impl Ord for BlockKey {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        // Keys of one map mostly share the contig's `Arc`.
-        let chrom = if Arc::ptr_eq(&self.chrom, &other.chrom) {
-            std::cmp::Ordering::Equal
-        } else {
-            java_compare(&self.chrom, &other.chrom)
-        };
-        chrom
-            .then(self.start.cmp(&other.start))
-            .then(self.end.cmp(&other.end))
-    }
-}
-
-impl PartialOrd for BlockKey {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
+    /// Its place in a `TreeMap<HaplotypeBlock, _>` of the whole map.
+    pub rank: usize,
 }
 
 impl Block {
     fn new(maf: f64, snp: Snp) -> Block {
         let major = 1.0 - maf;
+        let first = Arc::new(snp);
+        let snp = &first;
         Block {
             maf,
             frequencies: [major * major, major * maf * 2.0, maf * maf],
             chrom: Arc::from(snp.chrom.as_str()),
             start: snp.pos,
             end: snp.pos,
-            first: Arc::new(snp.clone()),
-            snps: vec![Arc::new(snp)],
+            rank: 0,
+            first: first.clone(),
+            snps: vec![first],
         }
     }
 
@@ -269,26 +267,26 @@ impl Block {
                 snp.chrom, self.chrom
             ));
         }
+        let snp = Arc::new(snp);
         if snp.pos < self.start {
             self.start = snp.pos;
-            self.first = Arc::new(snp.clone());
+            self.first = snp.clone();
         }
         if snp.pos > self.end {
             self.end = snp.pos;
         }
         match self.snps.iter().position(|s| s.name == snp.name) {
-            Some(at) => self.snps[at] = Arc::new(snp),
-            None => self.snps.push(Arc::new(snp)),
+            Some(at) => self.snps[at] = snp,
+            None => self.snps.push(snp),
         }
         Ok(())
     }
 
-    pub fn key(&self) -> BlockKey {
-        BlockKey {
-            chrom: self.chrom.clone(),
-            start: self.start,
-            end: self.end,
-        }
+    /// `HaplotypeBlock.compareTo`.
+    fn compare(&self, other: &Block) -> std::cmp::Ordering {
+        java_compare(&self.chrom, &other.chrom)
+            .then(self.start.cmp(&other.start))
+            .then(self.end.cmp(&other.end))
     }
 
     /// `contains`: a SNP of this name at this locus.
@@ -317,9 +315,9 @@ pub struct Sequence {
 pub struct HaplotypeMap {
     pub dictionary: Vec<Sequence>,
     /// `getHaplotypes()`: the anchors' `HashMap` order.
-    pub blocks: Vec<Block>,
-    /// `haplotypesBySnpLocus` and `snpsByPosition`.
-    by_locus: std::collections::HashMap<(String, i32), (usize, Arc<Snp>)>,
+    pub blocks: Vec<Arc<Block>>,
+    /// `haplotypesBySnpLocus` and `snpsByPosition`, by contig and then position.
+    by_locus: foldhash::HashMap<String, foldhash::HashMap<i32, (usize, Arc<Snp>)>>,
 }
 
 /// The `@SQ` lines of a SAM-format header, in order.
@@ -430,7 +428,7 @@ impl HaplotypeMap {
             })?;
             anchors[at].1.add(snp)?;
         }
-        let blocks: Vec<Block> = java_hash_order(
+        let mut blocks: Vec<Block> = java_hash_order(
             anchors
                 .into_iter()
                 .map(|(name, mut block)| {
@@ -444,31 +442,34 @@ impl HaplotypeMap {
                 })
                 .collect(),
         );
-        let mut by_locus = std::collections::HashMap::new();
+        let mut order: Vec<usize> = (0..blocks.len()).collect();
+        order.sort_by(|&a, &b| blocks[a].compare(&blocks[b]));
+        for (rank, at) in order.into_iter().enumerate() {
+            blocks[at].rank = rank;
+        }
+        let mut by_locus: foldhash::HashMap<String, foldhash::HashMap<_, _>> = Default::default();
         for (index, block) in blocks.iter().enumerate() {
+            // A block is on one contig.
+            let on = by_locus.entry(block.chrom.to_string()).or_default();
             for snp in &block.snps {
-                let key = (snp.chrom.clone(), snp.pos);
-                if by_locus.contains_key(&key) {
+                if on.insert(snp.pos, (index, snp.clone())).is_some() {
                     return Err(format!(
                         "java.lang.IllegalStateException: Same snp name cannot be used twice{}:{}",
                         snp.chrom, snp.pos
                     ));
                 }
-                by_locus.insert(key, (index, snp.clone()));
             }
         }
         Ok(HaplotypeMap {
             dictionary,
-            blocks,
+            blocks: blocks.into_iter().map(Arc::new).collect(),
             by_locus,
         })
     }
 
     /// `getHaplotype(chrom, pos)` and `getSnp(chrom, pos)` together.
     pub fn at(&self, chrom: &str, pos: i32) -> Option<(usize, &Arc<Snp>)> {
-        self.by_locus
-            .get(&(chrom.to_string(), pos))
-            .map(|(b, s)| (*b, s))
+        self.by_locus.get(chrom)?.get(&pos).map(|(b, s)| (*b, s))
     }
 
     /// `getActiveDictionary`: the header's sequences up to the last one a SNP is on.
@@ -487,7 +488,9 @@ impl HaplotypeMap {
 
     /// Every SNP, by locus, as `uniqued()` leaves the interval list.
     pub fn loci(&self) -> Vec<(String, i32)> {
-        let mut loci: Vec<(String, i32)> = self.by_locus.keys().cloned().collect();
+        let mut loci: Vec<(String, i32)> = (self.by_locus.iter())
+            .flat_map(|(chrom, on)| on.keys().map(|&pos| (chrom.clone(), pos)))
+            .collect();
         let index = |c: &str| self.dictionary.iter().position(|d| d.name == c);
         loci.sort_by(|a, b| index(&a.0).cmp(&index(&b.0)).then(a.1.cmp(&b.1)));
         loci
@@ -517,7 +520,7 @@ pub enum Evidence {
     /// `HaplotypeProbabilitiesFromContaminatorSequence`: nine models, by the contaminant's
     /// genotype and then the main sample's, kept apart until the likelihoods are read.
     Contaminator {
-        map: [[f64; 3]; 3],
+        map: Box<[[f64; 3]; 3]>,
         contamination: f64,
         obs1: i32,
         obs2: i32,
@@ -525,12 +528,10 @@ pub enum Evidence {
     },
 }
 
-/// One block's evidence, with its block's priors and representative SNP to hand.
+/// One block's evidence, with its block to hand.
 #[derive(Debug, Clone)]
 pub struct Probs {
-    pub block: usize,
-    pub priors: [f64; 3],
-    pub first: Arc<Snp>,
+    pub block: Arc<Block>,
     pub evidence: Evidence,
 }
 
@@ -550,9 +551,7 @@ impl Probs {
 
     pub fn with(map: &HaplotypeMap, block: usize, evidence: Evidence) -> Probs {
         Probs {
-            block,
-            priors: map.blocks[block].frequencies,
-            first: map.blocks[block].first.clone(),
+            block: map.blocks[block].clone(),
             evidence,
         }
     }
@@ -567,9 +566,7 @@ impl Probs {
             (ll[2] - m).max(cap),
         ];
         Probs {
-            block: self.block,
-            priors: self.priors,
-            first: self.first.clone(),
+            block: self.block.clone(),
             evidence: Evidence::Capped {
                 ll: normalized_log_likelihoods(floored),
             },
@@ -599,8 +596,9 @@ impl Probs {
                 for c in 0..3 {
                     let mut terms = [0.0; 3];
                     for m in 0..3 {
-                        terms[m] =
-                            jmath::math::log(self.priors[m]) / jmath::math::log(10.0) + map[c][m];
+                        terms[m] = jmath::math::log(self.block.frequencies[m])
+                            / jmath::math::log(10.0)
+                            + map[c][m];
                     }
                     ll[c] = log10_math_sum(terms);
                 }
@@ -617,9 +615,9 @@ impl Probs {
     fn shifted_log_posterior(&self) -> [f64; 3] {
         let ll = self.log_likelihoods();
         [
-            ll[0] + jmath::math::log10(self.priors[0]),
-            ll[1] + jmath::math::log10(self.priors[1]),
-            ll[2] + jmath::math::log10(self.priors[2]),
+            ll[0] + jmath::math::log10(self.block.frequencies[0]),
+            ll[1] + jmath::math::log10(self.block.frequencies[1]),
+            ll[2] + jmath::math::log10(self.block.frequencies[2]),
         ]
     }
 
@@ -637,9 +635,9 @@ impl Probs {
     pub fn posterior_likelihoods(&self) -> [f64; 3] {
         let l = self.likelihoods();
         [
-            l[0] * self.priors[0],
-            l[1] * self.priors[1],
-            l[2] * self.priors[2],
+            l[0] * self.block.frequencies[0],
+            l[1] * self.block.frequencies[1],
+            l[2] * self.block.frequencies[2],
         ]
     }
 
@@ -647,7 +645,7 @@ impl Probs {
     pub fn representative(&self) -> &Snp {
         match &self.evidence {
             Evidence::Genotype { snp, .. } => snp,
-            _ => &self.first,
+            _ => &self.block.first,
         }
     }
 
@@ -870,7 +868,7 @@ impl Probs {
 
     /// `shiftedLogEvidenceProbability`.
     pub fn shifted_log_evidence(&self) -> f64 {
-        self.shifted_log_evidence_using(self.priors)
+        self.shifted_log_evidence_using(self.block.frequencies)
     }
 
     /// `shiftedLogEvidenceProbabilityGivenOtherEvidence`.
@@ -895,31 +893,36 @@ pub struct NormalGivenTumor<'a> {
     pub p_loh: f64,
 }
 
+/// A tumour's likelihoods as those of the normal it came from, a heterozygous site of which has
+/// lost one allele or the other with probability `p_loh`.
+fn normal_given_tumor(t: [f64; 3], p_loh: f64) -> [f64; 3] {
+    let m = [
+        [1.0, 0.0, 0.0],
+        [p_loh / 2.0, 1.0 - p_loh, p_loh / 2.0],
+        [0.0, 0.0, 1.0],
+    ];
+    let mut n = [0.0; 3];
+    for g_n in 0..3 {
+        for g_t in 0..3 {
+            n[g_n] += t[g_t] * m[g_n][g_t];
+        }
+    }
+    n
+}
+
 impl NormalGivenTumor<'_> {
     pub fn likelihoods(&self) -> [f64; 3] {
-        let t = self.tumor.likelihoods();
-        let m = [
-            [1.0, 0.0, 0.0],
-            [self.p_loh / 2.0, 1.0 - self.p_loh, self.p_loh / 2.0],
-            [0.0, 0.0, 1.0],
-        ];
-        let mut n = [0.0; 3];
-        for g_n in 0..3 {
-            for g_t in 0..3 {
-                n[g_n] += t[g_t] * m[g_n][g_t];
-            }
-        }
-        n
+        normal_given_tumor(self.tumor.likelihoods(), self.p_loh)
     }
 
     fn posterior_likelihoods(&self) -> [f64; 3] {
         let l = self.likelihoods();
-        let p = self.tumor.priors;
+        let p = self.tumor.block.frequencies;
         [l[0] * p[0], l[1] * p[1], l[2] * p[2]]
     }
 
     pub fn shifted_log_evidence(&self) -> f64 {
-        log_evidence(self.likelihoods(), self.tumor.priors)
+        log_evidence(self.likelihoods(), self.tumor.block.frequencies)
     }
 
     pub fn shifted_log_evidence_given(&self, other: &Probs) -> f64 {
@@ -938,7 +941,8 @@ pub struct Fingerprint {
     pub sample: Option<String>,
     pub source: Option<String>,
     pub info: Option<String>,
-    pub blocks: BTreeMap<BlockKey, Probs>,
+    /// Each block's evidence at its [`Block::rank`]; empty where no block has any.
+    blocks: Vec<Option<Probs>>,
 }
 
 impl Fingerprint {
@@ -947,22 +951,55 @@ impl Fingerprint {
             sample,
             source,
             info,
-            blocks: BTreeMap::new(),
+            blocks: Vec::new(),
         }
     }
 
+    /// `put`: the evidence replaces what its block had.
     pub fn add(&mut self, map: &HaplotypeMap, probs: Probs) {
-        self.blocks.insert(map.blocks[probs.block].key(), probs);
+        if self.blocks.is_empty() {
+            self.blocks = vec![None; map.blocks.len()];
+        }
+        let rank = probs.block.rank;
+        self.blocks[rank] = Some(probs);
+    }
+
+    /// The evidence there is, in the blocks' order.
+    pub fn values(&self) -> impl Iterator<Item = &Probs> {
+        self.blocks.iter().flatten()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.blocks.is_empty()
+    }
+
+    /// What `block` has.
+    pub fn get_mut(&mut self, block: &Block) -> Option<&mut Probs> {
+        self.blocks.get_mut(block.rank)?.as_mut()
+    }
+
+    /// The same blocks with other evidence.
+    pub fn with_evidence(&self, change: impl FnMut(&Probs) -> Probs) -> Fingerprint {
+        let mut change = change;
+        Fingerprint {
+            blocks: (self.blocks.iter())
+                .map(|probs| probs.as_ref().map(&mut change))
+                .collect(),
+            ..Fingerprint::new(self.sample.clone(), self.source.clone(), self.info.clone())
+        }
     }
 
     /// `merge`.
     pub fn merge(&mut self, other: &Fingerprint) {
-        for (key, theirs) in &other.blocks {
-            match self.blocks.get_mut(key) {
-                Some(mine) => mine.merge(theirs),
-                None => {
-                    self.blocks.insert(key.clone(), theirs.clone());
-                }
+        if self.blocks.is_empty() {
+            self.blocks = other.blocks.clone();
+            return;
+        }
+        for (mine, theirs) in self.blocks.iter_mut().zip(&other.blocks) {
+            match (mine, theirs) {
+                (Some(mine), Some(theirs)) => mine.merge(theirs),
+                (mine @ None, theirs) => *mine = theirs.clone(),
+                (Some(_), None) => {}
             }
         }
     }
@@ -1153,12 +1190,8 @@ pub fn calculate_match_results(
 ) -> MatchResults {
     let mut loci: Vec<LocusResult> = Vec::new();
     let (mut no_swap, mut swap, mut tn, mut nt) = (0.0, 0.0, 0.0, 0.0);
-    // Both maps are in key order, so the observed block for each expected key is found by
-    // walking them together, as `get` would find it.
-    let mut observed_blocks = observed.blocks.iter().peekable();
-    for (key, probs2) in &expected.blocks {
-        while observed_blocks.next_if(|(k, _)| *k < key).is_some() {}
-        let Some((_, probs1)) = observed_blocks.next_if(|(k, _)| *k == key) else {
+    for pair in observed.blocks.iter().zip(&expected.blocks) {
+        let (Some(probs1), Some(probs2)) = pair else {
             continue;
         };
         let tumor1 = NormalGivenTumor {
@@ -1222,9 +1255,8 @@ pub fn calculate_match_results(
 }
 
 /// What [`calculate_match_results`] reads of one block's evidence when it has some, worked out
-/// once for a fingerprint that is compared many times.
-pub struct BlockTerms<'f> {
-    key: &'f BlockKey,
+/// once for evidence that is compared many times.
+pub struct BlockTerms {
     likelihoods: [f64; 3],
     posterior_likelihoods: [f64; 3],
     shifted_log_evidence: f64,
@@ -1233,65 +1265,144 @@ pub struct BlockTerms<'f> {
     tumor_shifted_log_evidence: f64,
 }
 
-/// [`BlockTerms`] of every block with evidence, in the fingerprint's block order.
-pub fn block_terms(fp: &Fingerprint, p_loh: f64) -> Vec<BlockTerms<'_>> {
-    fp.blocks
-        .iter()
-        .filter(|(_, probs)| probs.has_evidence())
-        .map(|(key, probs)| {
-            let tumor = NormalGivenTumor {
-                tumor: probs,
-                p_loh,
-            };
-            BlockTerms {
-                key,
-                likelihoods: probs.likelihoods(),
-                posterior_likelihoods: probs.posterior_likelihoods(),
-                shifted_log_evidence: probs.shifted_log_evidence(),
-                tumor_likelihoods: tumor.likelihoods(),
-                tumor_shifted_log_evidence: tumor.shifted_log_evidence(),
+impl BlockTerms {
+    /// `None` for a block without evidence.
+    pub fn of(probs: &Probs, p_loh: f64) -> Option<BlockTerms> {
+        probs
+            .has_evidence()
+            .then(|| BlockTerms::from(probs.likelihoods(), probs.block.frequencies, p_loh))
+    }
+
+    fn from(likelihoods: [f64; 3], frequencies: [f64; 3], p_loh: f64) -> BlockTerms {
+        let tumor_likelihoods = normal_given_tumor(likelihoods, p_loh);
+        BlockTerms {
+            likelihoods,
+            posterior_likelihoods: std::array::from_fn(|g| likelihoods[g] * frequencies[g]),
+            shifted_log_evidence: log_evidence(likelihoods, frequencies),
+            tumor_likelihoods,
+            tumor_shifted_log_evidence: log_evidence(tumor_likelihoods, frequencies),
+        }
+    }
+
+    /// What the block adds to the likelihood of one sample, to that of two, and to the two
+    /// tumour-aware LODs, which are 0 unless `tumor_aware`.
+    pub fn against(&self, two: &BlockTerms, tumor_aware: bool) -> [f64; 4] {
+        let mut added = [
+            log_evidence(self.likelihoods, two.posterior_likelihoods),
+            self.shifted_log_evidence + two.shifted_log_evidence,
+            0.0,
+            0.0,
+        ];
+        if tumor_aware {
+            added[2] = log_evidence(self.tumor_likelihoods, two.posterior_likelihoods)
+                - self.tumor_shifted_log_evidence
+                - two.shifted_log_evidence;
+            added[3] = log_evidence(two.tumor_likelihoods, self.posterior_likelihoods)
+                - two.tumor_shifted_log_evidence
+                - self.shifted_log_evidence;
+        }
+        added
+    }
+}
+
+/// The evidence of a list of fingerprints, block by block: the [`BlockTerms`] of each that differs,
+/// and which of them every fingerprint has, counted from 1, 0 for one without evidence there.
+pub struct ListTerms {
+    fingerprints: usize,
+    blocks: Vec<(Vec<BlockTerms>, Vec<u32>)>,
+}
+
+/// How many evidences of a block are told apart. Genotypes make three.
+const FEW: usize = 15;
+
+impl ListTerms {
+    pub fn new(list: &[&Fingerprint], p_loh: f64) -> ListTerms {
+        let blocks = list.iter().map(|fp| fp.blocks.len()).max().unwrap_or(0);
+        let blocks = (0..blocks).into_par_iter().map(|rank| {
+            let mut distinct: Vec<BlockTerms> = Vec::new();
+            let mut which = vec![0; list.len()];
+            for (fp, which) in list.iter().zip(&mut which) {
+                let Some(Some(probs)) = fp.blocks.get(rank) else {
+                    continue;
+                };
+                if !probs.has_evidence() {
+                    continue;
+                }
+                let likelihoods = probs.likelihoods();
+                let same = |terms: &BlockTerms| {
+                    terms.likelihoods.map(f64::to_bits) == likelihoods.map(f64::to_bits)
+                };
+                let known = (distinct.len() <= FEW).then(|| distinct.iter().position(same));
+                let at = known.flatten().unwrap_or_else(|| {
+                    let terms = BlockTerms::from(likelihoods, probs.block.frequencies, p_loh);
+                    distinct.push(terms);
+                    distinct.len() - 1
+                });
+                *which = at as u32 + 1;
             }
+            (distinct, which)
+        });
+        ListTerms {
+            fingerprints: list.len(),
+            blocks: blocks.collect(),
+        }
+    }
+}
+
+/// [`calculate_match_results`] without locus results of every fingerprint of a list against every
+/// one of another: the same terms summed in the same order, so the same doubles. By row, the
+/// likelihood of one sample, that of two, and the two tumour-aware LODs.
+pub fn match_lods(left: &ListTerms, right: &ListTerms, tumor_aware: bool) -> Vec<Vec<[f64; 4]>> {
+    let pairs = left.fingerprints * right.fingerprints;
+    // Where a block has few evidences, what each pair of them adds, with zeros for a side that has
+    // none; where it has many, nothing, and each pair of fingerprints works its own out.
+    let blocks: Vec<_> = (left.blocks.par_iter().zip(&right.blocks))
+        .map(|((ones, of_left), (twos, of_right))| {
+            let width = twos.len() + 1;
+            let mut table = Vec::new();
+            if ones.len().max(twos.len()) <= FEW && 2 * ones.len() * twos.len() <= pairs {
+                table.resize((ones.len() + 1) * width, [0.0; 4]);
+                for (one, row) in ones.iter().zip(table[width..].chunks_exact_mut(width)) {
+                    for (two, added) in twos.iter().zip(&mut row[1..]) {
+                        *added = one.against(two, tumor_aware);
+                    }
+                }
+            }
+            (table, width, ones, of_left, twos, of_right)
+        })
+        .collect();
+    (0..left.fingerprints)
+        .into_par_iter()
+        .map(|row| {
+            let mut sums = vec![[0.0; 4]; right.fingerprints];
+            for (table, width, ones, of_left, twos, of_right) in &blocks {
+                let one = of_left[row] as usize;
+                if one == 0 {
+                    continue;
+                }
+                if table.is_empty() {
+                    let one = &ones[one - 1];
+                    add_each(&mut sums, of_right, |two| match two {
+                        0 => [0.0; 4],
+                        two => one.against(&twos[two - 1], tumor_aware),
+                    });
+                } else {
+                    let added = &table[one * width..][..*width];
+                    add_each(&mut sums, of_right, |two| added[two]);
+                }
+            }
+            sums
         })
         .collect()
 }
 
-/// [`calculate_match_results`] without locus results, from both sides' [`block_terms`]: the same
-/// terms summed in the same order, so the same doubles.
-pub fn calculate_match_lods(
-    observed: &[BlockTerms],
-    expected_fp: &Fingerprint,
-    expected: &[BlockTerms],
-    tumor_aware: bool,
-) -> MatchResults {
-    let (mut no_swap, mut swap, mut tn, mut nt) = (0.0, 0.0, 0.0, 0.0);
-    let mut at = 0;
-    for two in expected {
-        while at < observed.len() && observed[at].key < two.key {
-            at += 1;
+/// Adds to each sum what its fingerprint's evidence of a block does.
+fn add_each(sums: &mut [[f64; 4]], evidence: &[u32], added: impl Fn(usize) -> [f64; 4]) {
+    for (sums, &at) in sums.iter_mut().zip(evidence) {
+        let added = added(at as usize);
+        for (sum, added) in sums.iter_mut().zip(added) {
+            *sum += added;
         }
-        let Some(one) = observed.get(at).filter(|one| one.key == two.key) else {
-            continue;
-        };
-        no_swap += log_evidence(one.likelihoods, two.posterior_likelihoods);
-        swap += one.shifted_log_evidence + two.shifted_log_evidence;
-        if tumor_aware {
-            tn += log_evidence(one.tumor_likelihoods, two.posterior_likelihoods)
-                - one.tumor_shifted_log_evidence
-                - two.shifted_log_evidence;
-            nt += log_evidence(two.tumor_likelihoods, one.posterior_likelihoods)
-                - two.tumor_shifted_log_evidence
-                - one.shifted_log_evidence;
-        }
-    }
-    MatchResults {
-        source: expected_fp.source.clone(),
-        sample: expected_fp.sample.clone(),
-        sample_likelihood: no_swap,
-        population_likelihood: swap,
-        lod: no_swap - swap,
-        lod_tn: tn,
-        lod_nt: nt,
-        locus_results: Vec::new(),
     }
 }
 
@@ -1302,6 +1413,28 @@ struct Observed {
     base: Option<u8>,
     quality: u8,
 }
+
+/// The bases that the reads one thread has show at the SNPs.
+#[derive(Default)]
+struct Shown {
+    /// Each with the place of its SNP among those of the map.
+    bases: Vec<(usize, Observed)>,
+    // shortcut: u32 read numbers, so at most 4G reads that show a base; widen if one ever has more.
+    reads: Vec<Shows>,
+    /// The names of the reads with no group of the header's, which a refusal prints.
+    ungrouped: Vec<(u32, Box<str>)>,
+}
+
+/// A read that shows any.
+struct Shows {
+    /// Its place among the records read.
+    number: u64,
+    name: NameHash,
+    /// The place of its read group in the header, `NO_GROUP` where that has not got it.
+    group: u32,
+}
+
+const NO_GROUP: u32 = u32::MAX;
 
 /// `FingerprintChecker.loadFingerprints` on a VCF: one fingerprint per sample, keyed by sample,
 /// in the `HashMap` order of the names, with every header sample present even when it has no
@@ -1378,7 +1511,7 @@ pub fn load_vcf_fingerprints(
         // failing those the first genotype. Here the records are added in file order, each kept
         // over what a block holds when it would have come later in SNP order. Per sample and
         // block: whether from likelihoods, and the SNP rank.
-        let mut ranks: Vec<Vec<Option<(bool, usize)>>> = Vec::new();
+        let mut ranks: Vec<Vec<Option<(bool, u32)>>> = Vec::new();
         while let Some(record) = vcf.try_next() {
             let v = record?.variant;
             let Some(on) = on_contig.get(v.contig.as_str()) else {
@@ -1401,7 +1534,8 @@ pub fn load_vcf_fingerprints(
             for (sample, from_likelihoods, probs) in
                 vc_probs(map, &fingerprints, &v, genotyping_error_rate)
             {
-                let held = &mut ranks[sample][probs.block];
+                let held = &mut ranks[sample][probs.block.rank];
+                let (lo, hi) = (lo as u32, hi as u32);
                 let wins = match (*held, from_likelihoods) {
                     (None, _) | (Some((false, _)), true) => true,
                     (Some((true, rank)), true) => hi > rank,
@@ -1504,7 +1638,7 @@ fn add_from_vc(
 ) {
     for (at, from_likelihoods, probs) in vc_probs(map, fingerprints, ctx, error_rate) {
         let fp = &mut fingerprints[at].1;
-        if from_likelihoods || !fp.blocks.contains_key(&map.blocks[probs.block].key()) {
+        if from_likelihoods || fp.get_mut(&probs.block).is_none() {
             fp.add(map, probs);
         }
     }
@@ -1731,8 +1865,16 @@ pub fn fingerprint_sam_file(
     make: &dyn Fn(&HaplotypeMap, usize) -> Probs,
     add: &dyn Fn(&mut Probs, &Snp, u8, u8),
 ) -> Result<Vec<(IdDetails, Fingerprint)>, String> {
-    let input = crate::metrics_cli::open_input(path).keeping_tags(&[]);
+    let input = crate::metrics_cli::open_input(path);
     fingerprint_sam_input(input, path, map, options, random, make, add)
+}
+
+/// A read name as 128 bits, which no two names of a file share.
+type NameHash = [u64; 2];
+
+fn hash_name(name: &str) -> NameHash {
+    use std::hash::BuildHasher;
+    [1, 2].map(|seed| foldhash::quality::FixedState::with_seed(seed).hash_one(name))
 }
 
 /// [`fingerprint_sam_file`] on an input already opened from `path`.
@@ -1745,7 +1887,6 @@ pub fn fingerprint_sam_input(
     make: &dyn Fn(&HaplotypeMap, usize) -> Probs,
     add: &dyn Fn(&mut Probs, &Snp, u8, u8),
 ) -> Result<Vec<(IdDetails, Fingerprint)>, String> {
-    use htsjdk_bam::tag::{Tag, TagValue};
     let (header, records) = input.into_parts();
     let dictionary: Vec<Sequence> = header
         .sequences
@@ -1800,35 +1941,32 @@ pub fn fingerprint_sam_input(
         .map(|s| on_contig.get(s.name.as_str()).unwrap_or(&none).as_slice())
         .collect();
 
-    // `SamLocusIterator` over the loci with `FingerprintChecker`'s settings, one read at a time:
-    // one list per locus, holding each passing base in the order the reads came. Secondary and
-    // supplementary reads are dropped, and duplicates too unless `allow_duplicates` (which swaps
-    // the filters for `SecondaryAlignmentFilter` alone, so a supplementary read is then KEPT); so
-    // are unmapped reads and reads below the mapping-quality cutoff, and bases below the
-    // base-quality cutoff. Only the reads that show a base are kept: their name and read group.
-    let mut piles: Vec<Vec<Observed>> = (0..loci.len()).map(|_| Vec::new()).collect();
-    // shortcut: u32 read numbers, so at most 4G reads that show a base; widen if one ever has more.
-    let mut reads: Vec<(Box<str>, Option<usize>)> = Vec::new();
-    for r in records {
+    // `SamLocusIterator` over the loci with `FingerprintChecker`'s settings: one list per locus,
+    // holding each passing base in the order the reads came. Secondary and supplementary reads are
+    // dropped, and duplicates too unless `allow_duplicates` (which swaps the filters for
+    // `SecondaryAlignmentFilter` alone, so a supplementary read is then KEPT); so are unmapped reads
+    // and reads below the mapping-quality cutoff, and bases below the base-quality cutoff. Only the
+    // reads that show a base are kept: their name and read group.
+    let look = |own: &mut Shown, read: &mut AsRead| {
+        let r = &*read.record;
         let filtered = if options.allow_duplicates {
             r.flags & 0x100 != 0
         } else {
             r.flags & (0x100 | 0x800 | 0x400) != 0
         };
         if filtered || r.flags & 0x4 != 0 || r.mapping_quality < options.min_mapping_quality {
-            continue;
+            return;
         }
         let Some(&on) = usize::try_from(r.reference_index)
             .ok()
             .and_then(|i| by_reference.get(i))
         else {
-            continue;
+            return;
         };
         if on.is_empty() {
-            continue;
+            return;
         }
-        let read = reads.len() as u32;
-        let mut shown = false;
+        let (at_first, place) = (own.bases.len(), own.reads.len() as u32);
         let mut position = r.alignment_start;
         let mut offset = 0usize;
         for e in &r.cigar.elements {
@@ -1845,12 +1983,12 @@ pub fn fingerprint_sam_input(
                         if r.base_qualities.is_empty()
                             || q.is_some_and(|q| q >= options.min_base_quality)
                         {
-                            piles[at].push(Observed {
-                                read,
+                            let base = Observed {
+                                read: place,
                                 base: r.read_bases.get(offset + step).copied(),
                                 quality: q.unwrap_or(0),
-                            });
-                            shown = true;
+                            };
+                            own.bases.push((at, base));
                         }
                     }
                     offset += length;
@@ -1861,16 +1999,104 @@ pub fn fingerprint_sam_input(
                 _ => {}
             }
         }
-        if shown {
-            // The header's read group, by its place, which is its place among `groups` too.
-            let read_group = match r.tags.find(Tag::new(b"RG")).as_deref() {
-                Some(TagValue::Str(id)) => header.read_groups.iter().position(|g| g.id == *id),
-                _ => None,
+        if own.bases.len() == at_first {
+            return;
+        }
+        // The header's read group, by its place, which is its place among `groups` too.
+        let group = read.group_place(&header.read_groups);
+        if group.is_none() {
+            own.ungrouped.push((place, r.read_name.as_str().into()));
+        }
+        own.reads.push(Shows {
+            number: read.number,
+            name: hash_name(&r.read_name),
+            group: group.map_or(NO_GROUP, |at| at as u32),
+        });
+    };
+    // `SamLocusIterator` reads an indexed file by its regions; the filters above stand either way.
+    // It costs more a record than the whole file does, so only for a part of it.
+    let index = |c: &str| dictionary.iter().position(|d| d.name == c);
+    let regions: Vec<(i32, i32, i32)> = (loci.iter())
+        .filter_map(|(contig, pos)| Some((index(contig)? as i32, *pos, *pos)))
+        .collect();
+    let query = (matches!(records, crate::bam_stream::Records::Stream(..)))
+        .then(|| crate::bam_query::Query::open(path, &header, &regions))
+        .flatten()
+        .filter(|query| {
+            let whole = std::fs::metadata(path).map_or(0, |file| file.len());
+            query.compressed_bytes() < whole / 2
+        });
+    let all = match query {
+        Some(query) => {
+            let mut own = Shown::default();
+            for (number, mut record) in (0..).zip(query) {
+                let mut read = AsRead {
+                    record: &mut record,
+                    bytes: None,
+                    group: None,
+                    number,
+                };
+                look(&mut own, &mut read);
+            }
+            vec![own]
+        }
+        None => {
+            let accept = |own: &mut Shown, read: &mut AsRead| {
+                look(own, read);
+                true
             };
-            reads.push((r.read_name.into_boxed_str(), read_group));
+            let shared = records
+                .keeping_tags(&[])
+                .fold(false, Shown::default, accept);
+            shared.unwrap_or_else(|records| {
+                let (mut own, mut records) = (Shown::default(), records.lend());
+                while let Some(mut read) = records.next_encoded() {
+                    look(&mut own, &mut read);
+                }
+                vec![own]
+            })
+        }
+    };
+    // The reads in the order of the file, by their places in what a thread has.
+    let mut order: Vec<(u64, usize, usize)> = (all.iter().enumerate())
+        .flat_map(|(thread, own)| {
+            let reads = own.reads.iter().enumerate();
+            reads.map(move |(at, read)| (read.number, thread, at))
+        })
+        .collect();
+    order.sort_unstable();
+    let mut place_of: Vec<Vec<u32>> = all.iter().map(|own| vec![0; own.reads.len()]).collect();
+    for (&(_, thread, at), place) in order.iter().zip(0..) {
+        place_of[thread][at] = place;
+    }
+    let read = |&(_, thread, at): &(u64, usize, usize)| &all[thread].reads[at];
+    let names: Vec<NameHash> = order.iter().map(|at| read(at).name).collect();
+    let group_of: Vec<u32> = order.iter().map(|at| read(at).group).collect();
+    drop(order);
+    let mut ungrouped: foldhash::HashMap<u32, Box<str>> = foldhash::HashMap::default();
+    let mut piles: Vec<Vec<Observed>> = (0..loci.len()).map(|_| Vec::new()).collect();
+    for (own, place_of) in all.into_iter().zip(place_of) {
+        let named = own.ungrouped.into_iter();
+        ungrouped.extend(named.map(|(at, name)| (place_of[at as usize], name)));
+        for (at, base) in own.bases {
+            let read = place_of[base.read as usize];
+            piles[at].push(Observed { read, ..base });
         }
     }
-    let mut used: foldhash::HashSet<&str> = foldhash::HashSet::default();
+    for pile in &mut piles {
+        pile.sort_by_key(|base| base.read);
+    }
+    // A number for each name, in the place of its hash: that of one of the reads that have it.
+    let mut by_name: Vec<u32> = (0..names.len() as u32).collect();
+    by_name.sort_unstable_by_key(|&read| names[read as usize]);
+    let mut name_of = vec![0; by_name.len()];
+    for same in by_name.chunk_by(|&a, &b| names[a as usize] == names[b as usize]) {
+        for &read in same {
+            name_of[read as usize] = same[0];
+        }
+    }
+    drop((names, by_name));
+    let mut used = vec![false; name_of.len()];
     let mut found = false;
     for ((contig, pos), pile) in loci.iter().zip(&piles) {
         let (block, snp) = map.at(contig, *pos).expect("a map locus");
@@ -1882,10 +2108,12 @@ pub fn fingerprint_sam_input(
         };
         for i in chosen {
             let rec = &pile[i];
-            let (name, rg) = &reads[rec.read as usize];
+            let read = rec.read as usize;
+            let rg = Some(group_of[read]).filter(|&at| at != NO_GROUP);
             if rg.is_none() && !groups.iter().any(|(g, _, _)| g.is_none()) {
                 if options.strict {
                     // `createUnknownFP` logs the exception before it throws it.
+                    let name = &ungrouped[&rec.read];
                     let message = format!("Found read with no readgroup: {name} in file: {path}");
                     crate::vcf_io::log_error("FingerprintChecker", &message);
                     return Err(format!("picard.PicardException: {message}"));
@@ -1897,16 +2125,18 @@ pub fn fingerprint_sam_input(
                 groups.push((None, details, fp));
             }
             found = true;
-            if used.insert(name) {
+            if !std::mem::replace(&mut used[name_of[read] as usize], true) {
                 let at = match rg {
-                    Some(at) => *at,
+                    Some(at) => at as usize,
                     None => groups
                         .iter()
                         .position(|(g, _, _)| g.is_none())
                         .expect("known"),
                 };
-                let key = map.blocks[block].key();
-                let probs = groups[at].2.blocks.get_mut(&key).expect("every block");
+                let probs = groups[at]
+                    .2
+                    .get_mut(&map.blocks[block])
+                    .expect("every block");
                 let base = rec.base.expect("a read base at every aligned offset");
                 add(probs, snp, base.to_ascii_uppercase(), rec.quality);
             }
@@ -1949,6 +2179,15 @@ mod tests {
     fn genotype_names_are_alphabetical() {
         assert_eq!(diploid_genotype(b'G', b'a'), "AG");
         assert_eq!(diploid_genotype(b'T', b'T'), "TT");
+    }
+
+    #[test]
+    fn a_power_held_is_the_one_worked_out() {
+        for exponent in (0..20_000).map(|n| f64::from(n % 3000) / -10.0) {
+            let power = jmath::strict_math::pow(10.0, exponent);
+            assert_eq!(pow10(exponent).to_bits(), power.to_bits());
+        }
+        assert_eq!(pow10(0.0), 1.0);
     }
 
     #[test]
@@ -1996,24 +2235,28 @@ mod tests {
             Some([-2.5, -0.1, -6.0]),
             Some([-0.2, -1.0, -2.0]),
         ]);
-        for tumor_aware in [false, true] {
-            let slow = calculate_match_results(&map, &one, &two, 0.5, false, tumor_aware);
-            let fast = calculate_match_lods(
-                &block_terms(&one, 0.5),
-                &two,
-                &block_terms(&two, 0.5),
-                tumor_aware,
-            );
-            for (a, b) in [
-                (slow.sample_likelihood, fast.sample_likelihood),
-                (slow.population_likelihood, fast.population_likelihood),
-                (slow.lod, fast.lod),
-                (slow.lod_tn, fast.lod_tn),
-                (slow.lod_nt, fast.lod_nt),
-            ] {
-                assert_eq!(a.to_bits(), b.to_bits());
+        // A list long enough for the blocks to have tables, and one too short.
+        let long = [&one, &two, &one, &two, &one];
+        for list in [&long[..], &long[1..2]] {
+            for tumor_aware in [false, true] {
+                let terms = ListTerms::new(list, 0.5);
+                let ones = ListTerms::new(&long[..2], 0.5);
+                let fast = match_lods(&ones, &terms, tumor_aware);
+                for (row, left) in long[..2].iter().enumerate() {
+                    for (col, right) in list.iter().enumerate() {
+                        let slow =
+                            calculate_match_results(&map, left, right, 0.5, false, tumor_aware);
+                        let slow = [
+                            slow.sample_likelihood,
+                            slow.population_likelihood,
+                            slow.lod_tn,
+                            slow.lod_nt,
+                        ];
+                        assert_eq!(slow.map(f64::to_bits), fast[row][col].map(f64::to_bits));
+                        assert_ne!(slow[0], slow[1]);
+                    }
+                }
             }
-            assert_ne!(fast.lod, 0.0);
         }
     }
 
@@ -2048,7 +2291,7 @@ mod tests {
             let fingerprints =
                 load_vcf_fingerprints(path.to_str().unwrap(), &map, None, 0.01).unwrap();
             assert_eq!(fingerprints.len(), 1);
-            format!("{:?}", fingerprints[0].1.blocks)
+            format!("{:?}", fingerprints[0].1.values().collect::<Vec<_>>())
         };
         let gvcf = blocks(
             "g.vcf",

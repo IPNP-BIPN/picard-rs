@@ -35,22 +35,14 @@
 
 use std::io::Read;
 
-use htsjdk_bam::record::BamRecord;
 use htsjdk_bam::tag::{Tag, TagValue};
 use htsjdk_bam::text_parse::ValidationStringency;
-use picard_analysis::add_or_replace_read_groups::{replace_and_stamp, Options};
+use picard_analysis::add_or_replace_read_groups::{replace_and_stamp, stamp, Options};
 use picard_analysis::args::arg;
-use picard_analysis::sort_sam::mate_cigar_check;
-use picard_analysis::sort_sam::{mate_cigar_refusal, MateCigarCheck, RequestedOrder};
+use picard_analysis::sort_sam::{
+    mate_cigar_check, mate_cigar_refusal, sorting_args, MateCigarCheck, RequestedOrder, Sorting,
+};
 use picard_analysis::stream_output::Output;
-
-/// The RG tag `replace_and_stamp` sets on every record.
-fn stamp(mut record: BamRecord, opts: &Options) -> BamRecord {
-    record
-        .tags
-        .insert(Tag::new(b"RG"), TagValue::Str(opts.rgid.clone()));
-    record
-}
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     picard_analysis::argument_check::check("AddOrReplaceReadGroups");
@@ -129,64 +121,71 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // `unsorted` is written straight through whatever `presorted` says; every other order sorts
     // when the requested order is not the one the input already claims.
-    let out = if !presorted && output_order != "unsorted" {
-        let mut records: Vec<BamRecord> = records.map(|record| stamp(record, &opts)).collect();
-        match RequestedOrder::parse(&output_order) {
-            Some(RequestedOrder::Duplicate) => {
-                let checks: Vec<MateCigarCheck> = records
-                    .iter()
-                    .map(|record| mate_cigar_check(record, &header))
-                    .collect();
-                if let Some(message) = mate_cigar_refusal(&checks) {
-                    eprintln!(
-                        "Exception in thread \"main\" htsjdk.samtools.SAMException: {message}"
-                    );
-                    std::process::exit(1);
-                }
-                eprintln!("sorting by duplicate order is a separate surface");
+    // [`stamp`], on a record's bytes.
+    let edits = [(Tag::new(b"RG"), Some(TagValue::Str(opts.rgid.clone())))];
+    let sort =
+        (!presorted && output_order != "unsorted").then(|| RequestedOrder::parse(&output_order));
+    let out = match sort {
+        Some(Some(RequestedOrder::Duplicate)) => {
+            // The refusal shows the read as it is sorted, with its new group.
+            let checks: Vec<MateCigarCheck> = records
+                .map(|mut record| {
+                    stamp(&mut record, &opts);
+                    mate_cigar_check(&record, &header)
+                })
+                .collect();
+            if let Some(message) = mate_cigar_refusal(&checks) {
+                eprintln!("Exception in thread \"main\" htsjdk.samtools.SAMException: {message}");
                 std::process::exit(1);
             }
-            Some(order) => {
-                let sort = order
-                    .sort_order()
-                    .expect("coordinate and queryname both sort");
-                // Stable, so records equal under the comparator keep input order (decision 0021).
-                picard_analysis::sort_sam::sort_records(&mut records, sort.comparator())?;
-                let mut out = Output::create(&output, &header, false)?;
-                for record in &records {
-                    out.write(record)?;
-                }
-                out
-            }
-            None => {
-                // `unknown`. `SortOrder.unknown.getComparatorInstance()` is null, and
-                // `SortingCollection` with no comparator falls back to natural ordering, so it
-                // casts the first record to `Comparable` and fails. The reference therefore does
-                // not write an output for this row at all: it dies with a ClassCastException whose
-                // text names the record class the reader produced, `BAMRecord` for a BAM and
-                // `SAMRecord` for SAM text. Reproducing a crash is reproducing the tool, so the
-                // port names the same class its own input implies.
-                let record_class = if bam_input && !cram_input {
-                    "BAMRecord"
-                } else {
-                    "SAMRecord"
-                };
-                eprintln!(
-                    "Exception in thread \"main\" java.lang.ClassCastException: class \
-                     htsjdk.samtools.{record_class} cannot be cast to class java.lang.Comparable \
-                     (htsjdk.samtools.{record_class} is in unnamed module of loader 'app'; \
-                     java.lang.Comparable is in module java.base of loader 'bootstrap')"
-                );
-                std::process::exit(1);
-            }
+            eprintln!("sorting by duplicate order is a separate surface");
+            std::process::exit(1);
         }
-    } else {
-        // Written as it is read.
-        let mut out = Output::create(&output, &header, false)?;
-        for record in records {
-            out.write(&stamp(record, &opts))?;
+        Some(Some(order)) => {
+            let order = order
+                .sort_order()
+                .expect("coordinate and queryname both sort");
+            // Stable, so records equal under the comparator keep input order (decision 0021).
+            let sorting = Sorting::new(order, &output, &header, sorting_args(&args)?);
+            let records = records.keeping_tags(&[b"HI"]).without_sequences();
+            let (sorted, _) = sorting.pour(records, (), |_, read, sorting| {
+                sorting.put_edited(read, &edits)
+            })?;
+            let mut out = Output::create(&output, &header, false)?;
+            sorted.write_to(&mut out)?;
+            out
         }
-        out
+        Some(None) => {
+            records.for_each(drop);
+            // `unknown`. `SortOrder.unknown.getComparatorInstance()` is null, and
+            // `SortingCollection` with no comparator falls back to natural ordering, so it
+            // casts the first record to `Comparable` and fails. The reference therefore does
+            // not write an output for this row at all: it dies with a ClassCastException whose
+            // text names the record class the reader produced, `BAMRecord` for a BAM and
+            // `SAMRecord` for SAM text. Reproducing a crash is reproducing the tool, so the
+            // port names the same class its own input implies.
+            let record_class = if bam_input && !cram_input {
+                "BAMRecord"
+            } else {
+                "SAMRecord"
+            };
+            eprintln!(
+                "Exception in thread \"main\" java.lang.ClassCastException: class \
+                 htsjdk.samtools.{record_class} cannot be cast to class java.lang.Comparable \
+                 (htsjdk.samtools.{record_class} is in unnamed module of loader 'app'; \
+                 java.lang.Comparable is in module java.base of loader 'bootstrap')"
+            );
+            std::process::exit(1);
+        }
+        None => {
+            // Written as it is read.
+            let mut out = Output::create(&output, &header, false)?;
+            let records = records.keeping_tags(&[]).without_sequences();
+            out.pour(records, true, (), |_, read, out| {
+                out.put_edited(read, &edits)
+            })?;
+            out
+        }
     };
     let coordinate = header.attributes.get("SO") == Some("coordinate");
     out.finish(create_index, create_index && coordinate)?;

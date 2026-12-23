@@ -28,8 +28,10 @@ use htsjdk_bam::record::BamRecord;
 use htsjdk_bam::sam_file::{read_sam, read_sam_with, write_sam};
 use htsjdk_bam::tag::Tag;
 use htsjdk_bam::text_parse::{ParseError, ValidationStringency};
-use htsjdk_bam::{coordinate, query_name};
 use rayon::prelude::*;
+
+use crate::fasta_records::places;
+use crate::sort_sam::SortOrder;
 
 /// `SAMRecord.NO_ALIGNMENT_REFERENCE_INDEX`.
 const NO_ALIGNMENT_REFERENCE_INDEX: i32 = -1;
@@ -92,13 +94,11 @@ fn build_new_index(
     let mut new_index = vec![i32::MIN; reads.len()];
 
     // First pass, over the reference dictionary: fill in every read contig that has a name match,
-    // checking lengths as htsjdk does.
+    // the first of that name, checking lengths as htsjdk does.
+    let named = places(reads.iter().map(|r| &r.name));
     for (ref_idx, ref_rec) in reference.iter().enumerate() {
-        if let Some((read_idx, read_rec)) = reads
-            .iter()
-            .enumerate()
-            .find(|(_, r)| r.name == ref_rec.name)
-        {
+        if let Some(&read_idx) = named.get(ref_rec.name.as_str()) {
+            let read_rec = &reads[read_idx];
             if ref_rec.length != read_rec.length && !opts.allow_contig_length_discordance {
                 return Err(ReorderError::DiscordantContigLength {
                     read_name: read_rec.name.clone(),
@@ -162,16 +162,23 @@ pub fn reorder_record(rec: &mut BamRecord, new_index: &[i32]) {
     rec.mate_reference_index = new_mate;
 }
 
-/// A record comparator, as the sort orders expose one.
-pub type RecordComparator = fn(&BamRecord, &BamRecord) -> std::cmp::Ordering;
+/// Whether the record and its mate stay where they are, but for the index of their references.
+pub fn stays(rec: &BamRecord, new_index: &[i32]) -> bool {
+    [rec.reference_index, rec.mate_reference_index]
+        .into_iter()
+        .all(|old| {
+            old == NO_ALIGNMENT_REFERENCE_INDEX
+                || new_order_index(old, new_index) != NO_ALIGNMENT_REFERENCE_INDEX
+        })
+}
 
-/// The comparator the `presorted=false` writer would apply for the output header's sort order, or
+/// The order the `presorted=false` writer would sort in for the output header's sort order, or
 /// `None` for `unsorted` (write in input order). Errors on an order this port does not write.
-fn writer_sort(header: &SamHeader) -> Result<Option<RecordComparator>, ReorderError> {
+fn writer_sort(header: &SamHeader) -> Result<Option<SortOrder>, ReorderError> {
     // `SAMFileHeader.getSortOrder()` defaults an absent `SO` to `unsorted`.
     match header.attributes.get("SO").unwrap_or("unsorted") {
-        "coordinate" => Ok(Some(coordinate::compare)),
-        "queryname" => Ok(Some(query_name::compare)),
+        "coordinate" => Ok(Some(SortOrder::Coordinate)),
+        "queryname" => Ok(Some(SortOrder::Queryname)),
         "unsorted" => Ok(None),
         other => Err(ReorderError::UnsupportedSortOrder(other.to_string())),
     }
@@ -204,8 +211,8 @@ pub fn reorder_records(
         .for_each(|rec| reorder_record(rec, &new_index));
     // The presorted=false writer re-sorts by the header's sort order; a stable sort keeps records
     // that compare equal in input order (decision 0021).
-    if let Some(cmp) = sort {
-        records.sort_by(cmp);
+    if let Some(order) = sort {
+        records.sort_by(order.comparator());
     }
     Ok((out_header, records))
 }
@@ -216,7 +223,7 @@ pub fn reorder_header(
     input_header: SamHeader,
     dict_text: &str,
     opts: &Options,
-) -> Result<(SamHeader, Vec<i32>, Option<RecordComparator>), ReorderError> {
+) -> Result<(SamHeader, Vec<i32>, Option<SortOrder>), ReorderError> {
     let (dict_header, _) = read_sam(dict_text)?;
     let reference = dict_header.sequences;
     let new_index = build_new_index(&input_header.sequences, &reference, opts)?;

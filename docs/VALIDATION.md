@@ -286,6 +286,9 @@ python3 tools/coverage/test_resources.py report       # -> the column in this fi
 | [0012](decisions/0012-what-the-move-to-3.5.0-costs-the-ported-surface.md) | What the move to Picard 3.5.0 costs the ported surface |
 | [0013](decisions/0013-picard-rs-moves-to-3.5.0-on-its-own.md) | picard-rs moves to Picard 3.5.0 on its own |
 | [0014](decisions/0014-sortsam-reads-and-sorts-on-every-core.md) | SortSam reads and sorts on every core, and the deflater is the floor |
+| [0015](decisions/0015-the-reader-holds-little-and-reads-once.md) | The reader holds little and reads each file once |
+| [0016](decisions/0016-jdk-derived-code-is-rewritten-or-withdrawn.md) | Code taken from the JDK's implementation is rewritten from behaviour, or withdrawn |
+| [0017](decisions/0017-a-clean-bam-is-shared-out-by-the-piece.md) | A clean BAM is shared out by the piece |
 
 ## Relationship to `fulcrumgenomics/riker`
 

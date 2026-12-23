@@ -212,6 +212,11 @@ pub fn open_input(path: &str) -> crate::bam_stream::Input {
     crate::bam_stream::Input::open(path).unwrap_or_else(|e| fail(&e.message()))
 }
 
+/// [`open_input`] for [`crate::single_pass_driver::tally`].
+pub fn open_input_to_fold(path: &str) -> crate::bam_stream::Input {
+    crate::bam_stream::Input::open_to_fold(path).unwrap_or_else(|e| fail(&e.message()))
+}
+
 /// `SAMFileHeader.getSortOrder().name()`: an absent or unrecognised `SO` reads as unsorted.
 pub fn sort_order(header: &SamHeader) -> &str {
     match header.attributes.get("SO") {
@@ -324,8 +329,16 @@ pub fn read_group<'h>(
     record: &BamRecord,
 ) -> Option<&'h htsjdk_bam::header::ReadGroup> {
     record.tags.with_str(Tag::new(b"RG"), |id| {
-        id.and_then(|id| header.read_groups.iter().find(|g| g.id == id))
+        id.and_then(|id| group_place(&header.read_groups, id))
+            .map(|place| &header.read_groups[place])
     })
+}
+
+/// The place in `groups`, a header's, of the first called `id`.
+pub fn group_place(groups: &[htsjdk_bam::header::ReadGroup], id: &str) -> Option<usize> {
+    // The ids of a file mostly begin alike and are as long: their ends tell most apart.
+    let end = id.as_bytes().last();
+    (groups.iter()).position(|group| group.id.as_bytes().last() == end && group.id == id)
 }
 
 /// `SAMRecord.getOriginalBaseQualities()`: the `OQ` string, FASTQ-decoded.
@@ -360,76 +373,135 @@ pub fn read_interval_list(path: &str) -> IntervalList {
 /// `IntervalListReferenceSequenceMask`: which positions of each contig the intervals cover, keyed
 /// by the contig's index in the interval list's own dictionary.
 pub struct IntervalMask {
-    by_index: HashMap<i32, Vec<(i32, i32)>>,
+    by_index: Spans<i32>,
 }
 
 impl IntervalMask {
     pub fn new(list: &IntervalList) -> Self {
-        let mut by_index: HashMap<i32, Vec<(i32, i32)>> = HashMap::new();
+        let mut by_index = Spans::default();
+        let places = crate::fasta_records::places(&list.dictionary);
         for interval in &list.intervals {
-            let index = list
-                .dictionary
-                .iter()
-                .position(|n| *n == interval.contig)
-                .map(|i| i as i32)
-                .unwrap_or(-1);
-            by_index
-                .entry(index)
-                .or_default()
-                .push((interval.start, interval.end));
+            let place = places.get(interval.contig.as_str());
+            let index = place.map_or(-1, |&place| place as i32);
+            by_index.add(&index, interval.start, interval.end);
         }
-        IntervalMask { by_index }
+        IntervalMask {
+            by_index: by_index.sorted(),
+        }
     }
 
     pub fn get(&self, sequence_index: i32, position: i32) -> bool {
-        self.by_index
-            .get(&sequence_index)
-            .is_some_and(|spans| spans.iter().any(|&(s, e)| s <= position && position <= e))
+        self.by_index.overlaps(&sequence_index, position, position)
+    }
+}
+
+/// Positions by contig, as spans in order and apart from each other.
+struct Spans<K = String>(HashMap<K, Vec<(i32, i32)>>);
+
+impl<K> Default for Spans<K> {
+    fn default() -> Self {
+        Spans(HashMap::new())
+    }
+}
+
+impl<K: std::hash::Hash + Eq> Spans<K> {
+    fn add<Q>(&mut self, contig: &Q, start: i32, end: i32)
+    where
+        K: std::borrow::Borrow<Q>,
+        Q: std::hash::Hash + Eq + ToOwned<Owned = K> + ?Sized,
+    {
+        match self.0.get_mut(contig) {
+            Some(spans) => match spans.last_mut() {
+                Some(last) if (last.0..=last.1).contains(&start) => last.1 = last.1.max(end),
+                _ => spans.push((start, end)),
+            },
+            None => {
+                self.0.insert(contig.to_owned(), vec![(start, end)]);
+            }
+        }
+    }
+
+    /// Puts the spans in order, which [`Spans::overlaps`] needs once all are added.
+    fn sorted(mut self) -> Self {
+        for spans in self.0.values_mut() {
+            spans.sort_unstable();
+            spans.dedup_by(|next, last| {
+                let within = next.0 <= last.1;
+                if within {
+                    last.1 = last.1.max(next.1);
+                }
+                within
+            });
+        }
+        self
+    }
+
+    fn overlaps<Q>(&self, contig: &Q, start: i32, end: i32) -> bool
+    where
+        K: std::borrow::Borrow<Q>,
+        Q: std::hash::Hash + Eq + ?Sized,
+    {
+        self.0.get(contig).is_some_and(|spans| {
+            let next = spans.partition_point(|span| span.1 < start);
+            spans.get(next).is_some_and(|span| span.0 <= end)
+        })
     }
 }
 
 /// `DbSnpBitSetUtil` with no variant types named, which marks every variant's whole span.
 pub struct DbSnpMask {
-    sites: HashMap<String, Vec<(i32, i32)>>,
+    sites: Spans,
 }
 
 impl DbSnpMask {
     /// Every record of the VCF, or with `intervals` only those overlapping one of them, which is
     /// what `ByIntervalListVariantContextIterator`'s per-interval queries return between them.
     pub fn load(path: &str, intervals: Option<&IntervalList>) -> Self {
-        let text = std::fs::read_to_string(path).unwrap_or_else(|e| fail(&format!("{e}")));
-        let mut sites: HashMap<String, Vec<(i32, i32)>> = HashMap::new();
-        for line in text.lines() {
-            if line.starts_with('#') || line.is_empty() {
-                continue;
+        let within = intervals.map(|list| {
+            let mut spans = Spans::default();
+            for iv in &list.intervals {
+                spans.add(&iv.contig, iv.start, iv.end);
             }
-            let f: Vec<&str> = line.split('\t').collect();
+            spans.sorted()
+        });
+        Self::of(path, |f, start, end| {
+            within
+                .as_ref()
+                .is_none_or(|within| within.overlaps(f[0], start, end))
+        })
+    }
+
+    /// Every record that no filter took out.
+    pub fn passing(path: &str) -> Self {
+        Self::of(path, |f, _, _| f.len() > 6 && matches!(f[6], "." | "PASS"))
+    }
+
+    /// The records whose fields and span `keep` takes.
+    fn of(path: &str, keep: impl Fn(&[&str], i32, i32) -> bool) -> Self {
+        let mut sites = Spans::default();
+        crate::vcf_io::each_line(path, |line| {
+            if line.starts_with('#') || line.is_empty() {
+                return;
+            }
+            // The fixed columns, of which the last asked for is FILTER.
+            let f: Vec<&str> = crate::vcf_io::fields(line, b'\t').take(7).collect();
             if f.len() < 5 {
-                continue;
+                return;
             }
             let start: i32 = f[1].parse().unwrap_or(0);
             let end = start + f[3].len() as i32 - 1;
-            if let Some(list) = intervals {
-                let overlaps = list
-                    .intervals
-                    .iter()
-                    .any(|iv| iv.contig == f[0] && iv.start <= end && start <= iv.end);
-                if !overlaps {
-                    continue;
-                }
+            if keep(&f, start, end) {
+                sites.add(f[0], start, end);
             }
-            sites
-                .entry(f[0].to_string())
-                .or_default()
-                .push((start, end));
+        })
+        .unwrap_or_else(|e| fail(&e.to_string()));
+        DbSnpMask {
+            sites: sites.sorted(),
         }
-        DbSnpMask { sites }
     }
 
     pub fn is_db_snp_site(&self, contig: &str, position: i32) -> bool {
-        self.sites
-            .get(contig)
-            .is_some_and(|spans| spans.iter().any(|&(s, e)| s <= position && position <= e))
+        self.sites.overlaps(contig, position, position)
     }
 }
 
@@ -455,6 +527,23 @@ pub fn normalized_absolute(path: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spans_answer_as_a_scan_of_them_does() {
+        let spans = [(8, 9), (1, 3), (3, 4), (6, 6), (20, 25), (21, 22), (12, 11)];
+        let mut sites = Spans::default();
+        for (start, end) in spans {
+            sites.add("c", start, end);
+        }
+        let sites = sites.sorted();
+        for start in 0..30 {
+            for end in start..30 {
+                let any = spans.iter().any(|&(s, e)| s <= end && start <= e);
+                assert_eq!(sites.overlaps("c", start, end), any, "{start}-{end}");
+            }
+        }
+        assert!(!sites.overlaps("d", 1, 9));
+    }
 
     #[test]
     fn the_reference_dictionary_is_found_as_htsjdk_finds_it() {

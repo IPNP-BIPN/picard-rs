@@ -17,15 +17,20 @@
 //! - `f64` is Java's `double` and `i64` Java's `long`.
 //! - `x as i64` on an `f64` truncates toward zero and saturates at the type's range, NaN giving
 //!   zero, which is what Java's `(int)` / `(long)` narrowing of a `double` does.
-//! - `binary_search_by` returns `Ok(index)` when it finds the value and `Err(index)` with the
-//!   place it would be inserted when it does not; `match` takes the two cases apart.
+//! - `entry(k).or_default()` is `computeIfAbsent(k, k -> 0L)`, and `+= 1` adds to what it holds.
 //! - `Option` is "a value or nothing"; `map` and `unwrap_or` work on it as on Java's `Optional`.
 
 /// One series.
 ///
-/// Java's `TreeMap<Double, AtomicLong>` becomes a sorted vector of pairs: Rust's `f64` has no
-/// total order of its own (NaN), so it cannot key a `BTreeMap`, and a vector kept sorted by
-/// `total_cmp` gives the same ascending walk the reference's `entrySet()` does.
+/// Java's `TreeMap<Double, AtomicLong>` becomes a hash map by the bits of the value, which is a
+/// lookup and not a search for each value added; the pairs are sorted by `total_cmp` where a
+/// percentile is asked for, which gives the ascending walk the reference's `entrySet()` does.
+///
+/// The flow collector adds a value for every cycle of every read and asks for three percentiles of
+/// each series, when it writes its histograms, so the order is made then and not kept up at each
+/// addition. `foldhash` is a hash function for Rust's standard `HashMap`; the order such a map
+/// iterates in means nothing, and none of it is seen, because the only loop over it sorts what it
+/// takes out.
 #[derive(Debug, Clone, Default)]
 pub struct SeriesStats {
     /// `last`, the most recent value, which `getPercentile` returns for a one-value series.
@@ -33,8 +38,8 @@ pub struct SeriesStats {
     /// `count`; an `int` in the reference, wider here, which is the same below 2^31 values.
     count: i64,
     sum: f64,
-    /// The distinct values in ascending order, each with how many times it was added.
-    bins: Vec<(f64, i64)>,
+    /// The bits of each distinct value, with how many times it was added.
+    bins: foldhash::HashMap<u64, i64>,
 }
 
 impl SeriesStats {
@@ -60,15 +65,12 @@ impl SeriesStats {
     /// ```
     ///
     /// The `TreeMap` finds keys by `Double.compareTo`, so `0.0` and `-0.0` are separate bins;
-    /// `total_cmp` separates them too.
+    /// their bits separate them too.
     pub fn add(&mut self, v: f64) {
         self.last = v;
         self.sum += v;
         self.count += 1;
-        match self.bins.binary_search_by(|(k, _)| k.total_cmp(&v)) {
-            Ok(at) => self.bins[at].1 += 1,
-            Err(at) => self.bins.insert(at, (v, 1)),
-        }
+        *self.bins.entry(v.to_bits()).or_default() += 1;
     }
 
     /// `getMean`: NaN for an empty series.
@@ -115,9 +117,18 @@ impl SeriesStats {
             return self.last;
         }
         let percentile_index = (self.count as f64 * percentile / 100.0) as i64;
+        // The pairs of the map in ascending order of the value, which is what the `TreeMap` walks.
+        // `|(&bits, &n)|` is a lambda that takes a pair apart. An unstable sort may swap two equal
+        // elements; there are none, since a map has each key once.
+        let bins = self
+            .bins
+            .iter()
+            .map(|(&bits, &n)| (f64::from_bits(bits), n));
+        let mut bins: Vec<(f64, i64)> = bins.collect();
+        bins.sort_unstable_by(|(a, _), (b, _)| a.total_cmp(b));
         let mut index = 0i64;
-        // `&self.bins` iterates the pairs by reference; `*value` reads the `f64` out of one.
-        for (value, size) in &self.bins {
+        // `&bins` iterates the pairs by reference; `*value` reads the `f64` out of one.
+        for (value, size) in &bins {
             if percentile_index >= index && percentile_index < index + size {
                 return *value;
             }
@@ -126,6 +137,6 @@ impl SeriesStats {
         // `bins.lastKey()`; reached only when the index falls outside the series (a percentile
         // of 100 or more, or a negative index), and the series has at least two values here, so
         // the `NaN` fallback is never taken.
-        self.bins.last().map(|(v, _)| *v).unwrap_or(f64::NAN)
+        bins.last().map(|(v, _)| *v).unwrap_or(f64::NAN)
     }
 }

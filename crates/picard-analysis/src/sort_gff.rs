@@ -59,10 +59,9 @@ pub fn sort(features: &[Feature], dictionary: Option<&[String]>) -> Vec<Feature>
 /// strings.
 pub fn contig_ranks(contigs: &[String], dictionary: Option<&[String]>) -> Vec<i32> {
     if let Some(dictionary) = dictionary {
-        return contigs
-            .iter()
-            .map(|contig| sequence_index(dictionary, contig))
-            .collect();
+        let places = crate::fasta_records::places(dictionary);
+        let rank = |contig: &String| places.get(contig.as_str()).map_or(-1, |&at| at as i32);
+        return contigs.iter().map(rank).collect();
     }
     let mut order: Vec<usize> = (0..contigs.len()).collect();
     order.sort_by(|&a, &b| contigs[a].cmp(&contigs[b]));

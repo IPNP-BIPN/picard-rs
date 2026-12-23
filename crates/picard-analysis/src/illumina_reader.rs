@@ -477,20 +477,21 @@ impl Tile {
         let mut at = 0;
         let mut read_data = Vec::with_capacity(self.lengths.len());
         for &length in &self.lengths {
-            let mut bases = Vec::with_capacity(length);
-            let mut quals = Vec::with_capacity(length);
-            for _ in 0..length {
-                let byte = self.data[at].get(4 + i).copied().unwrap_or(0);
-                at += 1;
-                if byte == 0 {
-                    bases.push(b'N');
-                    quals.push(minimum_quality);
-                } else {
-                    bases.push(b"ACGT"[(byte & 3) as usize]);
-                    quals.push((byte >> 2).max(minimum_quality));
-                }
-            }
-            read_data.push((bases, quals));
+            let calls: Vec<u8> = (self.data[at..at + length].iter())
+                .map(|cycle| cycle.get(4 + i).copied().unwrap_or(0))
+                .collect();
+            at += length;
+            // A call of no base and no quality is 0; the rest have the base in their low two bits.
+            // As sums, which the compiler makes vectors of.
+            let bases = calls.iter().map(|&call| {
+                let is = |base: u8| u8::from(call & 3 == base);
+                b'A' + (b'C' - b'A') * is(1)
+                    + (b'G' - b'A') * is(2)
+                    + (b'T' - b'A') * is(3)
+                    + (b'N' - b'A') * u8::from(call == 0)
+            });
+            let quals = (calls.iter()).map(|&call| (call >> 2).max(minimum_quality));
+            read_data.push((bases.collect(), quals.collect()));
         }
         let (x, y) = self.position(i);
         Cluster {

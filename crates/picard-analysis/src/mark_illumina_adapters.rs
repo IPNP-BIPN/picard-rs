@@ -6,6 +6,8 @@
 //! Ported from `picard.illumina.MarkIlluminaAdapters`, `picard.util.ClippingUtility` and
 //! `picard.util.IlluminaUtil.IlluminaAdapterPair`.
 
+use std::borrow::Cow;
+
 /// `ClippingUtility.MIN_MATCH_BASES`, for a single-end run.
 pub const MIN_MATCH_BASES: usize = 12;
 /// `ClippingUtility.MIN_MATCH_PE_BASES`, which is HALF of it: a pair is matched twice, so each
@@ -66,31 +68,88 @@ pub fn find_index_of_clip_sequence(
     min_match: usize,
     max_error_rate: f64,
 ) -> i32 {
-    if read.len() < min_match {
-        return NO_MATCH;
+    Search::new(read).find(adapter, min_match, max_error_rate)
+}
+
+/// How many of an adapter's first bases are looked for at every start of a read. A start of
+/// random bases has nine of twelve once in three thousand, so few need the closer look.
+const COUNTED: usize = 12;
+
+/// A read, searched for one adapter after another. The adapters of a list mostly begin alike, so
+/// what was counted for the first bases of one serves the next.
+struct Search<'a> {
+    read: &'a [u8],
+    /// The bases `mismatches` is of.
+    first: &'a [u8],
+    /// At every start of the read, how many of `first` differ from it.
+    mismatches: Vec<u8>,
+}
+
+impl<'a> Search<'a> {
+    fn new(read: &'a [u8]) -> Self {
+        let mismatches = vec![0; read.len() + 1];
+        Search {
+            read,
+            first: &[],
+            mismatches,
+        }
     }
-    let mut start = read.len() - min_match;
-    loop {
-        let length = (read.len() - start).min(adapter.len());
-        let allowed = (length as f64 * max_error_rate) as usize;
-        let mut mismatches = 0;
-        let mut matched = true;
-        for index in 0..length {
-            if !is_no_call(adapter[index]) && !bases_equal(adapter[index], read[start + index]) {
-                mismatches += 1;
-                if mismatches > allowed {
-                    matched = false;
-                    break;
+
+    /// Many starts at a time. Bytes that differ in their case bit alone are not counted here,
+    /// letters or not.
+    fn count(&mut self, first: &'a [u8]) {
+        if self.first == first {
+            return;
+        }
+        self.first = first;
+        self.mismatches.fill(0);
+        for (index, &base) in first.iter().enumerate() {
+            if !is_no_call(base) && index < self.read.len() {
+                for (count, &read) in self.mismatches.iter_mut().zip(&self.read[index..]) {
+                    *count += u8::from((read ^ base) & !0x20 != 0);
                 }
             }
         }
-        if matched {
-            return start as i32;
-        }
-        if start == 0 {
+    }
+
+    /// [`find_index_of_clip_sequence`] of the read.
+    fn find(&mut self, adapter: &'a [u8], min_match: usize, max_error_rate: f64) -> i32 {
+        let read = self.read;
+        let Some(last) = read.len().checked_sub(min_match) else {
             return NO_MATCH;
+        };
+        let matches = |start: usize| {
+            let length = (read.len() - start).min(adapter.len());
+            let allowed = (length as f64 * max_error_rate) as usize;
+            let mut mismatches = 0;
+            for index in 0..length {
+                if !is_no_call(adapter[index]) && !bases_equal(adapter[index], read[start + index])
+                {
+                    mismatches += 1;
+                    if mismatches > allowed {
+                        return false;
+                    }
+                }
+            }
+            true
+        };
+        // A start with more than the whole adapter is allowed needs no closer look.
+        self.count(&adapter[..adapter.len().min(COUNTED)]);
+        let mismatches = &self.mismatches[..=last];
+        let most = ((adapter.len() as f64 * max_error_rate) as usize).min(COUNTED) as u8;
+        let mut end = mismatches.len();
+        while end > 0 {
+            let from = end.saturating_sub(16);
+            let near = &mismatches[from..end];
+            if crate::base_class::any(near, |count| count <= most) {
+                let mut close = (from..end).rev().filter(|&start| mismatches[start] <= most);
+                if let Some(start) = close.find(|&start| matches(start)) {
+                    return start as i32;
+                }
+            }
+            end = from;
         }
-        start -= 1;
+        NO_MATCH
     }
 }
 
@@ -202,7 +261,7 @@ pub const ADAPTER_PAIRS: [(&str, &str, &str); 9] = [
 /// declared one. The enum computes it in its constructor; nothing searches the declared form.
 pub fn reverse_complement(sequence: &str) -> String {
     let mut bases = sequence.as_bytes().to_vec();
-    htsjdk_bam::sequence::reverse_complement(&mut bases);
+    crate::base_class::reverse_complement(&mut bases);
     String::from_utf8(bases).expect("a complemented base is still ASCII")
 }
 
@@ -292,12 +351,13 @@ pub fn truncated_adapters(names: &[&str], length: usize) -> Vec<Adapter> {
 /// `ClippingUtility.getReadBases` does this, so an aligned input is searched in read order however
 /// it was mapped, and a copy is complemented rather than the record: what is written out is still
 /// the record's own bases.
-pub fn read_bases_in_read_order(bases: &[u8], negative_strand: bool) -> Vec<u8> {
-    let mut copy = bases.to_vec();
-    if negative_strand {
-        htsjdk_bam::sequence::reverse_complement(&mut copy);
+pub fn read_bases_in_read_order(bases: &[u8], negative_strand: bool) -> Cow<'_, [u8]> {
+    if !negative_strand {
+        return Cow::Borrowed(bases);
     }
-    copy
+    let mut copy = bases.to_vec();
+    crate::base_class::reverse_complement(&mut copy);
+    Cow::Owned(copy)
 }
 
 /// `adapterTrimIlluminaSingleRead`: the first pair whose THREE prime side matches, and where.
@@ -307,13 +367,10 @@ pub fn trim_single_read(
     min_match: usize,
     max_error_rate: f64,
 ) -> Option<(usize, i32)> {
+    let mut search = Search::new(bases);
     for (position, adapter) in adapters.iter().enumerate() {
-        let index = find_index_of_clip_sequence(
-            bases,
-            adapter.three_prime_read_order.as_bytes(),
-            min_match,
-            max_error_rate,
-        );
+        let three_prime = adapter.three_prime_read_order.as_bytes();
+        let index = search.find(three_prime, min_match, max_error_rate);
         if index != NO_MATCH {
             return Some((position, index));
         }
@@ -384,19 +441,12 @@ pub fn trim_paired_reads(
     max_error_rate: f64,
 ) -> PairedTrim {
     let mut trim = PairedTrim::default();
+    let (mut search1, mut search2) = (Search::new(first), Search::new(second));
     for (position, adapter) in adapters.iter().enumerate() {
-        let index1 = find_index_of_clip_sequence(
-            first,
-            adapter.three_prime_read_order.as_bytes(),
-            min_match,
-            max_error_rate,
-        );
-        let index2 = find_index_of_clip_sequence(
-            second,
-            adapter.five_prime_read_order.as_bytes(),
-            min_match,
-            max_error_rate,
-        );
+        let three_prime = adapter.three_prime_read_order.as_bytes();
+        let index1 = search1.find(three_prime, min_match, max_error_rate);
+        let five_prime = adapter.five_prime_read_order.as_bytes();
+        let index2 = search2.find(five_prime, min_match, max_error_rate);
         if index1 == index2 {
             if index1 != NO_MATCH {
                 trim.first_tag = Some(index1 + 1);
@@ -416,6 +466,53 @@ pub fn trim_paired_reads(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Reads that carry a damaged piece of an adapter at every place, against the plain search.
+    #[test]
+    fn the_search_finds_what_a_look_at_every_start_finds() {
+        let plain = |read: &[u8], adapter: &[u8], min_match: usize, rate: f64| {
+            let last = read.len().checked_sub(min_match)?;
+            (0..=last).rev().find(|&start| {
+                let under = adapter.iter().zip(&read[start..]);
+                let length = under.len();
+                let differ = under.filter(|(a, r)| !is_no_call(**a) && !bases_equal(**a, **r));
+                differ.count() <= (length as f64 * rate) as usize
+            })
+        };
+        let mut random = 7u64;
+        let mut next = |n: usize| {
+            random = random
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (random >> 33) as usize % n
+        };
+        let mut found = 0;
+        for round in 0..4000 {
+            let adapter = ADAPTER_PAIRS[next(9)].2.as_bytes();
+            let adapter = &adapter[next(8)..];
+            let adapter = &adapter[..adapter.len().min([30, 5, 0, 24][next(4)])];
+            let mut read: Vec<u8> = (0..next(160)).map(|_| b"ACGTNacgt."[next(10)]).collect();
+            if !read.is_empty() {
+                let at = next(read.len());
+                for (base, &a) in read[at..].iter_mut().zip(adapter) {
+                    if next(12) != 0 {
+                        *base = a;
+                    }
+                }
+            }
+            let (min_match, rate) = ([0, 6, 12][next(3)], [0.0, 0.1, 0.4][round % 3]);
+            let expected = plain(&read, adapter, min_match, rate);
+            found += usize::from(expected.is_some());
+            let expected = expected.map_or(NO_MATCH, |start| start as i32);
+            let mut search = Search::new(&read);
+            assert_eq!(search.find(adapter, min_match, rate), expected);
+            // Whatever the read was searched for in between.
+            let other = ADAPTER_PAIRS[next(9)].2.as_bytes();
+            search.find(&other[..next(20)], min_match, rate);
+            assert_eq!(search.find(adapter, min_match, rate), expected);
+        }
+        assert!((1000..3900).contains(&found), "{found}");
+    }
 
     /// The default list of three is a list of TWO by the time anything is searched.
     ///

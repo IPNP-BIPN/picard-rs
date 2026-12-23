@@ -162,14 +162,16 @@ pub fn cycle_count(flows: usize) -> usize {
 // The tool itself: reads in, the metrics and the histograms out.
 // ---------------------------------------------------------------------------------------------
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 
 use htsjdk_bam::header::SamHeader;
 use htsjdk_bam::record::BamRecord;
 use htsjdk_bam::tag::{Tag, TagValue};
 use htsjdk_metrics::file::{Histogram, MetricBean, Value};
 
-use crate::flow_based::{FlowArguments, FlowBasedRead, FlowReadGroupInfo};
+use crate::bam_stream::AsRead;
+use crate::base_class::ByteCounts;
+use crate::flow_based::{FlowArguments, FlowBasedRead, FlowReadGroupInfo, KnownQualities};
 use crate::series_stats::SeriesStats;
 
 const COLUMNS: &[&str] = &[
@@ -207,16 +209,37 @@ impl MetricBean for Metrics {
 }
 
 /// `QualityYieldMetricsCollectorFlow`, with the histogram state the tool keeps beside it.
+#[derive(Clone)]
 pub struct FlowCollector {
     include_secondary: bool,
     include_supplementary: bool,
     include_histogram: bool,
     arguments: FlowArguments,
     metrics: Metrics,
-    quality_histogram: BTreeMap<i64, i64>,
+    /// How many flows have each quality.
+    qualities: ByteCounts<256>,
     flow_quality_stats: Vec<SeriesStats>,
     /// `FlowBasedKeyCodec.readGroupInfo`, filled on first use of each read group.
-    infos: HashMap<String, FlowReadGroupInfo>,
+    infos: HashMap<String, (FlowReadGroupInfo, KnownQualities)>,
+}
+
+impl crate::single_pass_driver::Tally for FlowCollector {
+    fn accept(&mut self, header: &SamHeader, read: &AsRead) -> Result<(), String> {
+        self.accept(header, read.record)
+    }
+
+    fn merge(&mut self, other: Self) {
+        let (all, more) = (&mut self.metrics, other.metrics);
+        all.total_reads += more.total_reads;
+        all.pf_reads += more.pf_reads;
+        all.pf_flows += more.pf_flows;
+        self.qualities.merge(&other.qualities);
+    }
+
+    /// Not where [`SeriesStats`] sums fractions, whose order shows in the last digit.
+    fn in_any_order(&self, _: &AsRead) -> bool {
+        !self.include_histogram
+    }
 }
 
 impl FlowCollector {
@@ -232,7 +255,7 @@ impl FlowCollector {
             include_histogram,
             arguments,
             metrics: Metrics::default(),
-            quality_histogram: BTreeMap::new(),
+            qualities: ByteCounts::default(),
             flow_quality_stats: Vec::new(),
             infos: HashMap::new(),
         }
@@ -256,10 +279,22 @@ impl FlowCollector {
             Outcome::Counted => self.metrics.total_reads += 1,
         }
 
-        let group_id = match record.tags.get(Tag::new(b"RG")) {
-            Some(TagValue::Str(id)) => id.as_str(),
-            _ => "",
-        };
+        let [rg, t0] = [b"RG", b"t0"].map(Tag::new);
+        let tp = record.tags.find(Tag::new(b"tp"));
+        record.tags.with_strs([rg, t0], |[group_id, t0]| {
+            self.accept_read(header, record, group_id.unwrap_or(""), tp.as_deref(), t0)
+        })
+    }
+
+    /// The rest of `acceptRecord`, for a read that counts.
+    fn accept_read(
+        &mut self,
+        header: &SamHeader,
+        record: &BamRecord,
+        group_id: &str,
+        tp: Option<&TagValue>,
+        t0: Option<&str>,
+    ) -> Result<(), String> {
         if !self.infos.contains_key(group_id) {
             let group = header
                 .read_groups
@@ -271,10 +306,12 @@ impl FlowCollector {
                      value of \"htsjdk.samtools.SAMRecord.getReadGroup()\" is null"
                         .to_string()
                 })?;
-            self.infos
-                .insert(group_id.to_string(), FlowReadGroupInfo::new(group)?);
+            self.infos.insert(
+                group_id.to_string(),
+                (FlowReadGroupInfo::new(group)?, KnownQualities::default()),
+            );
         }
-        let info = &self.infos[group_id];
+        let (info, known) = self.infos.get_mut(group_id).expect("just inserted");
         if !info.is_flow_platform {
             return Err(format!(
                 "picard.PicardException: {NOT_A_FLOW_PLATFORM_MESSAGE}"
@@ -282,61 +319,65 @@ impl FlowCollector {
         }
         let flow_order = info
             .flow_order
-            .as_deref()
+            .as_ref()
             .ok_or_else(|| "java.lang.NullPointerException".to_string())?;
-        let read = FlowBasedRead::new(record, flow_order, info.max_class, &self.arguments)?;
+        let tp = match tp {
+            None => {
+                return Err("picard.PicardException: read missing flow matrix attribute: tp".into())
+            }
+            Some(TagValue::ByteArray {
+                values,
+                unsigned: false,
+            }) => values,
+            Some(_) => {
+                return Err(
+                    "java.lang.IllegalArgumentException: tp is not a signed byte array".into(),
+                )
+            }
+        };
+        let read = FlowBasedRead::new(record, flow_order, info.max_class, &self.arguments, tp, t0)?;
+        let quals = read.flow_qualities(known)?;
 
         self.metrics.pf_reads += 1;
         self.metrics.pf_flows += read.key().len() as i64;
-        let quals = flow_qualities(&read);
-
-        let cycles = if self.include_histogram {
-            cycle_count(quals.len())
-        } else {
-            0
-        };
-        let mut cycle_qual_count = vec![0i32; cycles];
-        let mut cycle_qual_sum = vec![0i32; cycles];
-        for (flow, &qual) in quals.iter().enumerate() {
-            let qual = i64::from(qual);
-            self.metrics.pf_q20_equivalent_yield += qual;
-            if qual >= 30 {
-                self.metrics.pf_q20_flows += 1;
-                self.metrics.pf_q30_flows += 1;
-            } else if qual >= 20 {
-                self.metrics.pf_q20_flows += 1;
-            }
-            if self.include_histogram {
-                *self.quality_histogram.entry(qual).or_insert(0) += 1;
-                let cycle = flow / CYCLE_LENGTH;
-                cycle_qual_count[cycle] += 1;
-                cycle_qual_sum[cycle] += qual as i32;
-            }
+        self.qualities.add(&quals);
+        if !self.include_histogram {
+            return Ok(());
         }
-        if self.include_histogram {
-            while self.flow_quality_stats.len() < cycles {
-                self.flow_quality_stats.push(SeriesStats::new());
-            }
-            let negative = record.flags & 0x10 != 0;
-            for cycle in 0..cycles {
-                let id = if !negative { cycle } else { cycles - 1 - cycle };
-                self.flow_quality_stats[id]
-                    .add(f64::from(cycle_qual_sum[cycle]) / f64::from(cycle_qual_count[cycle]));
-            }
+
+        let cycles = cycle_count(quals.len());
+        if self.flow_quality_stats.len() < cycles {
+            self.flow_quality_stats
+                .resize_with(cycles, SeriesStats::new);
+        }
+        let negative = record.flags & 0x10 != 0;
+        for (cycle, quals) in quals.chunks(CYCLE_LENGTH).enumerate() {
+            let id = if !negative { cycle } else { cycles - 1 - cycle };
+            let sum: i32 = quals.iter().map(|&qual| i32::from(qual)).sum();
+            self.flow_quality_stats[id].add(f64::from(sum) / quals.len() as f64);
         }
         Ok(())
     }
 
     /// `finish` and `addMetricsToFile`: the equivalent yield is divided by twenty here.
     pub fn finish(mut self) -> (Metrics, Vec<Histogram>) {
+        let qualities: Vec<i64> = (0..=MAX_QUAL as usize)
+            .map(|qual| self.qualities.of(qual))
+            .collect();
+        for (qual, &flows) in (0i64..).zip(&qualities) {
+            self.metrics.pf_q20_equivalent_yield += qual * flows;
+            self.metrics.pf_q20_flows += if qual >= 20 { flows } else { 0 };
+            self.metrics.pf_q30_flows += if qual >= 30 { flows } else { 0 };
+        }
         self.metrics.pf_q20_equivalent_yield /= 20;
         let mut histograms = Vec::new();
         if self.include_histogram {
             histograms.push(integer_histogram(
                 "QUAL_COUNT",
-                self.quality_histogram
-                    .iter()
-                    .map(|(k, v)| (*k, *v as f64))
+                (0..)
+                    .zip(&qualities)
+                    .filter(|(_, &flows)| flows != 0)
+                    .map(|(qual, &flows)| (qual, flows as f64))
                     .collect(),
             ));
             let stats = &self.flow_quality_stats;
@@ -367,25 +408,4 @@ pub fn integer_histogram(label: &str, bins: Vec<(i64, f64)>) -> Histogram {
         key_class: "java.lang.Integer".to_string(),
         bins: bins.into_iter().map(|(k, v)| (k.to_string(), v)).collect(),
     }
-}
-
-/// `getFlowQualities` over `computeErrorProb`.
-fn flow_qualities(read: &FlowBasedRead) -> Vec<u8> {
-    let key = read.key();
-    let max_hmer = read.max_hmer();
-    let mut column = vec![0.0f64; max_hmer as usize + 1];
-    let mut result = Vec::with_capacity(key.len());
-    for (i, &call) in key.iter().enumerate() {
-        let mut sum = 0.0;
-        for (j, cell) in column.iter_mut().enumerate() {
-            *cell = read.prob(i, j as i32);
-            sum += *cell;
-        }
-        for cell in column.iter_mut() {
-            *cell /= sum;
-        }
-        let error = 1.0 - column[call.min(max_hmer) as usize];
-        result.push(flow_quality(error));
-    }
-    result
 }

@@ -11,9 +11,11 @@
 //! `DUPE`. The heading rows are written padded to the width of the first one, which is why
 //! `[Heading]` comes out as `[Heading],`.
 
+use htsjdk_bam::fasta::FastaError;
 use picard_analysis::create_extended_illumina_manifest::{
-    process_snp, render_row, Flag, Record, Statistics, Strand, VERSION,
+    process_snp, push_extension, Flag, Record, Statistics, Strand, VERSION,
 };
+use picard_analysis::fasta_records::Reference;
 use picard_analysis::infinium::{check_utf8, text_lines, Egt, Reader};
 use picard_analysis::metrics_cli::normalized_absolute;
 use picard_analysis::metrics_cli::{refuse_validation, thrown, Args};
@@ -53,38 +55,51 @@ fn lines(path: &str) -> impl Iterator<Item = String> {
 }
 
 /// The assay rows: up to `count` of the lines after the `[Assay]` header, until one is not as
-/// wide as the header, each split and as a record.
-fn assays<'a>(
-    path: &str,
-    columns: &'a [String],
-    count: usize,
-) -> impl Iterator<Item = (Vec<String>, Record)> + 'a {
+/// wide as the header, each as it is and as a record.
+fn assays(path: &str, columns: &[String], count: usize) -> impl Iterator<Item = (String, Record)> {
     let mut lines = lines(path);
     lines.by_ref().find(|l| l.trim() == "[Assay]");
     lines.next();
-    lines
-        .take(count)
-        .map(|line| line.split(',').map(str::to_string).collect::<Vec<String>>())
-        .take_while(|row| row.len() == columns.len())
-        .map(|row| {
-            let column = |name: &str| columns.iter().position(|c| c == name);
-            let get = |name: &str| column(name).map(|i| row[i].clone()).unwrap_or_default();
-            let record = Record {
-                ilmn_id: get("IlmnID"),
-                name: get("Name"),
-                ilmn_strand: get("IlmnStrand"),
-                snp: get("SNP").to_uppercase(),
-                address_a: get("AddressA_ID"),
-                allele_a_probe_seq: get("AlleleA_ProbeSeq"),
-                address_b: get("AddressB_ID"),
-                allele_b_probe_seq: get("AlleleB_ProbeSeq"),
-                genome_build: get("GenomeBuild"),
-                chr: get("Chr"),
-                map_info: get("MapInfo").trim().parse().unwrap_or(0),
-                ref_strand: Strand::parse(&get("RefStrand")),
-            };
-            (row, record)
-        })
+    let width = columns.len();
+    let places = [
+        "IlmnID",
+        "Name",
+        "IlmnStrand",
+        "SNP",
+        "AddressA_ID",
+        "AlleleA_ProbeSeq",
+        "AddressB_ID",
+        "AlleleB_ProbeSeq",
+        "GenomeBuild",
+        "Chr",
+        "MapInfo",
+        "RefStrand",
+    ]
+    .map(|name| columns.iter().position(|column| column == name));
+    lines.take(count).map_while(move |line| {
+        let row: Vec<&str> = line.split(',').collect();
+        if row.len() != width {
+            return None;
+        }
+        let fields = places.map(|at| at.map_or("", |at| row[at]));
+        let [ilmn_id, name, ilmn_strand, snp, address_a, probe_a, address_b, probe_b, build, chr, map_info, ref_strand] =
+            fields;
+        let record = Record {
+            ilmn_id: ilmn_id.to_string(),
+            name: name.to_string(),
+            ilmn_strand: ilmn_strand.to_string(),
+            snp: snp.to_uppercase(),
+            address_a: address_a.to_string(),
+            allele_a_probe_seq: probe_a.to_string(),
+            address_b: address_b.to_string(),
+            allele_b_probe_seq: probe_b.to_string(),
+            genome_build: build.to_string(),
+            chr: chr.to_string(),
+            map_info: map_info.trim().parse().unwrap_or(0),
+            ref_strand: Strand::parse(ref_strand),
+        };
+        Some((line, record))
+    })
 }
 
 fn main() {
@@ -134,12 +149,11 @@ fn main() {
         refuse_validation(TOOL, &errors);
     }
 
-    let fasta = std::fs::read(&reference).unwrap_or_else(|e| thrown(&format!("{e}")));
-    let sequences: Vec<(String, Vec<u8>)> = htsjdk_bam::fasta::read_fasta(&fasta[..])
-        .unwrap_or_else(|e| thrown(&format!("{e:?}")))
-        .into_iter()
-        .map(|s| (s.name, s.bases))
-        .collect();
+    let fasta = Reference::open(&reference).unwrap_or_else(|e| match e {
+        FastaError::Io(e) => thrown(&format!("{e}")),
+        e => thrown(&format!("{e:?}")),
+    });
+    let mut sequences = fasta.spots();
 
     // `IlluminaManifest`: the heading rows up to "Loci Count", then the assay rows, read twice: to
     // find the duplicates and the dbSNP loci, then to write each row.
@@ -168,20 +182,19 @@ fn main() {
         .map(str::to_string)
         .collect();
     drop(assay_lines);
-    let reference_base = |record: &Record| -> String {
-        let bases = sequences
-            .iter()
-            .find(|(n, _)| *n == record.chr)
-            .map(|(_, b)| b)
+    let mut reference_base = |record: &Record| -> String {
+        let contig = sequences
+            .place_of(&record.chr)
             .unwrap_or_else(|| thrown("java.lang.NullPointerException"));
-        bases
-            .get((record.map_info - 1).max(0) as usize)
-            .map(|b| (b.to_ascii_uppercase() as char).to_string())
+        let at = (record.map_info - 1).max(0) as usize;
+        sequences
+            .get(contig, at..at + 1)
+            .map(|b| (b[0].to_ascii_uppercase() as char).to_string())
             .unwrap_or_else(|| {
                 thrown(&format!(
                     "htsjdk.samtools.SAMException: Malformed query; start point {} lies after end point {}",
                     record.map_info,
-                    bases.len()
+                    fasta.length(contig)
                 ))
             })
     };
@@ -224,12 +237,13 @@ fn main() {
     }
 
     // dbSNP: every position a record spans, mapped to its ID, for the loci the manifest has.
-    let mut known: foldhash::HashMap<String, String> = foldhash::HashMap::default();
+    let mut known: foldhash::HashMap<(usize, i64), String> = foldhash::HashMap::default();
     if let Some(path) = &dbsnp {
         let mut vcf = VcfReader::open(path).unwrap_or_else(|e| thrown(&e));
         // The loci a record may overlap, found by an overlap index: a scan of every locus for
         // every record was quadratic on a chip.
         let loci = picard_analysis::overlap::Spans::new(spans.drain(..));
+        vcf.raw_positions(None);
         while let Some(record) = vcf.try_next() {
             let v = record.unwrap_or_else(|e| thrown(&e)).variant;
             let Some(contig) = contigs.iter().position(|c| *c == v.contig) else {
@@ -239,7 +253,7 @@ fn main() {
                 continue;
             }
             for pos in v.start..=v.stop {
-                known.insert(format!("{}.{pos}", v.contig), v.id.clone());
+                known.insert((contig, pos), v.id.clone());
             }
         }
     }
@@ -351,10 +365,12 @@ fn main() {
             .unwrap_or_else(|e| thrown(&format!("picard.PicardException: {e}")))
     };
     put(&out);
-    for (i, (row, record)) in assays(&input, &columns, count).enumerate() {
+    for (i, (mut line, record)) in assays(&input, &columns, count).enumerate() {
         let mut extension = process_snp(&record, &reference_base(&record));
-        extension.rs_id = known
-            .get(&format!("{}.{}", record.chr, record.map_info))
+        extension.rs_id = contigs
+            .iter()
+            .position(|contig| *contig == record.chr)
+            .and_then(|contig| known.get(&(contig, i64::from(record.map_info))))
             .cloned()
             .unwrap_or_else(|| "null".to_string());
         if dupe[i] {
@@ -376,7 +392,7 @@ fn main() {
                 .join(","),
             );
         }
-        let mut line = render_row(&row, extension);
+        push_extension(&mut line, extension);
         line.push('\n');
         put(&line);
     }

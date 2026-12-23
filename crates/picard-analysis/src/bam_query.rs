@@ -6,7 +6,7 @@
 
 use crate::record_validation::Validator;
 use htsjdk_bam::header::SamHeader;
-use htsjdk_bam::index::{read_bai, BamIndex, Chunk};
+use htsjdk_bam::index::{read_bai, BamIndex, Bin, Chunk};
 use htsjdk_bam::record::BamRecord;
 use noodles_bgzf::VirtualPosition;
 use std::fs::File;
@@ -34,19 +34,28 @@ fn region_bins(start: i32, end: i32) -> Vec<i32> {
 /// which reads more records for its filter to drop and changes none it keeps.
 pub fn chunks(index: &BamIndex, intervals: &[(i32, i32, i32)]) -> Vec<Chunk> {
     let mut all = Vec::new();
+    // The bins of each sequence that is asked for, by their numbers.
+    let mut by_number: Vec<Vec<&Bin>> = vec![Vec::new(); index.references.len()];
     for &(sequence, start, end) in intervals {
-        let Some(content) = usize::try_from(sequence)
+        let Some((content, bins)) = usize::try_from(sequence)
             .ok()
-            .and_then(|s| index.references.get(s))
+            .and_then(|s| Some((index.references.get(s)?, &mut by_number[s])))
         else {
             continue;
         };
-        let bins = region_bins(start, end);
+        if bins.is_empty() {
+            bins.extend(&content.bins);
+            bins.sort_unstable_by_key(|bin| bin.bin_number);
+        }
         // `LinearIndex.getMinimumOffset`.
         let window = (if start <= 0 { 0 } else { start - 1 } >> 14) as usize;
         let minimum = content.linear_index.get(window).copied().unwrap_or(0);
-        for bin in &content.bins {
-            if bins.contains(&bin.bin_number) {
+        for number in region_bins(start, end) {
+            let from = bins.partition_point(|bin| bin.bin_number < number);
+            for bin in bins[from..]
+                .iter()
+                .take_while(|bin| bin.bin_number == number)
+            {
                 all.extend(bin.chunks.iter().filter(|c| c.end > minimum).copied());
             }
         }
@@ -101,6 +110,14 @@ impl Query {
             validator: Validator::new(header, &stream.binary_sequences),
             bytes: Vec::new(),
         })
+    }
+
+    /// How much of the file its chunks are.
+    pub fn compressed_bytes(&self) -> u64 {
+        let chunks = self.chunks.as_slice().iter();
+        chunks
+            .map(|chunk| (chunk.end >> 16) - (chunk.start >> 16))
+            .sum()
     }
 
     fn next_record(&mut self) -> std::io::Result<Option<BamRecord>> {

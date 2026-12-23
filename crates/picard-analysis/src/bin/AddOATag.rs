@@ -16,12 +16,9 @@
 //! Set `RAYON_NUM_THREADS=1` to measure the single-threaded floor, and leave it unset (all cores)
 //! to measure the parallel path.
 
-use picard_analysis::add_oa_tag::add_oa_records;
+use picard_analysis::add_oa_tag::{oa_tag, overlaps};
 use picard_analysis::args::arg;
 use picard_analysis::stream_output::Output;
-
-/// How many records are tagged in parallel at a time, between reading and writing.
-const CHUNK: usize = 16 * 1024;
 
 /// Coarse phase timing to stderr when `PICARD_RS_TIMING=1`, matching the metrics bench binary.
 fn phase(label: &str, start: std::time::Instant) -> std::time::Instant {
@@ -66,20 +63,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // The extension decides the format, and everything that is not `.sam` is a BAM. Nothing was
     // written before every record had been tagged and encoded, so a failure leaves no file.
     let mut out = Output::create(&output, &header, false)?;
-    let mut records = records.peekable();
-    while records.peek().is_some() {
-        let mut chunk: Vec<_> = records.by_ref().take(CHUNK).collect();
-        // The parallel per-record OA stamping; the whole point of the benchmark.
-        match &intervals {
-            Some(intervals) => picard_analysis::add_oa_tag::add_oa_records_overlapping(
-                &header, &mut chunk, intervals,
-            ),
-            None => add_oa_records(&header, &mut chunk),
-        }
-        for record in &chunk {
-            out.write(record)?;
-        }
-    }
+    let names: Vec<String> = header.sequences.iter().map(|s| s.name.clone()).collect();
+    let records = records.keeping_tags(&[b"NM", b"OA"]).without_sequences();
+    out.pour(records, true, (), |_, read, out| {
+        let record = &*read.record;
+        let wanted = (intervals.as_ref()).is_none_or(|within| overlaps(record, &names, within));
+        let tag = wanted.then(|| oa_tag(record, &names));
+        let tag = tag.map(|(tag, value)| (tag, Some(value)));
+        out.put_edited(read, tag.as_slice())
+    })?;
     out.finish(create_index, create_index)?;
     phase("write_file", t);
     Ok(())

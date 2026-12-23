@@ -25,7 +25,9 @@ use picard_analysis::collect_variant_calling_metrics::{
 };
 use picard_analysis::java_hash_map::string_hash_code;
 use picard_analysis::overlap::{PositionSet, Spans};
-use picard_analysis::vcf_io::{die, fail_all, header_dictionary, VcfReader};
+use picard_analysis::vcf_io::{
+    allele_indices, die, fail_all, header_dictionary, whole_numbers, RawCall, Record, VcfReader,
+};
 
 /// One interval of an interval list, uniqued the way `IntervalList.uniqued` does.
 struct Interval {
@@ -105,12 +107,26 @@ fn alleles_of(record: &VariantContext) -> (String, Vec<String>) {
     (reference, alternates)
 }
 
-fn site_of(
-    record: &VariantContext,
-    samples: &[String],
-    snps: &PositionSet,
-    indels: &PositionSet,
-) -> Site {
+/// A call off its line, as [`site_of`] makes one of a genotype.
+fn raw_call(raw: RawCall) -> Call {
+    let mut call = Call {
+        alleles: Vec::new(),
+        gq: -1,
+        allele_depths: None,
+    };
+    for (key, value) in raw.fields() {
+        match key {
+            "GT" => call.alleles = allele_indices(value).collect(),
+            "GQ" => call.gq = value.parse().expect("a whole number"),
+            "AD" => call.allele_depths = Some(whole_numbers(value)),
+            _ => {}
+        }
+    }
+    call
+}
+
+fn site_of(read: &Record, samples: &[String], snps: &PositionSet, indels: &PositionSet) -> Site {
+    let record = &read.variant;
     let (reference, alternates) = alleles_of(record);
     let index_of = |allele: &htsjdk_vcf::allele::Allele| -> usize {
         record
@@ -119,31 +135,32 @@ fn site_of(
             .position(|other| other == allele)
             .unwrap_or(0)
     };
-    let calls = samples
-        .iter()
-        .map(|sample| {
-            let genotype = record
-                .genotypes
-                .iter()
-                .find(|genotype| genotype.sample_name == *sample);
-            match genotype {
-                None => Call {
-                    alleles: vec![None],
-                    gq: -1,
-                    allele_depths: None,
-                },
-                Some(genotype) => Call {
-                    alleles: genotype
-                        .alleles
-                        .iter()
-                        .map(|allele| (!allele.is_no_call()).then(|| index_of(allele)))
-                        .collect(),
-                    gq: genotype.gq.unwrap_or(-1),
-                    allele_depths: genotype.ad.clone(),
-                },
-            }
-        })
-        .collect();
+    let decoded = samples.iter().map(|sample| {
+        let genotype = record
+            .genotypes
+            .iter()
+            .find(|genotype| genotype.sample_name == *sample);
+        match genotype {
+            None => Call {
+                alleles: vec![None],
+                gq: -1,
+                allele_depths: None,
+            },
+            Some(genotype) => Call {
+                alleles: genotype
+                    .alleles
+                    .iter()
+                    .map(|allele| (!allele.is_no_call()).then(|| index_of(allele)))
+                    .collect(),
+                gq: genotype.gq.unwrap_or(-1),
+                allele_depths: genotype.ad.clone(),
+            },
+        }
+    });
+    let calls = match read.calls() {
+        Some(raw) => raw.samples().map(raw_call).collect(),
+        None => decoded.collect(),
+    };
     Site {
         reference,
         alternates,
@@ -360,6 +377,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut vcf = VcfReader::open(&input).unwrap_or_else(|e| die(&e));
     let mut known =
         VcfReader::open(&dbsnp).unwrap_or_else(|e| fail_all(std::slice::from_mut(&mut vcf), &e));
+    vcf.raw_calls();
+    known.raw_positions(None);
     let intervals = match arg(&args, "TARGET_INTERVALS=") {
         None => Vec::new(),
         Some(path) => match std::fs::read_to_string(path) {
@@ -425,11 +444,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         samples.iter().map(|_| Default::default()).collect();
 
     for record in vcf {
-        let record = &record.variant;
-        if !intervals.is_empty() && !within(record) {
+        if !intervals.is_empty() && !within(&record.variant) {
             continue;
         }
-        let site = site_of(record, &samples, &snp_sites, &indel_sites);
+        let site = site_of(&record, &samples, &snp_sites, &indel_sites);
         if site.is_excluded() {
             continue;
         }

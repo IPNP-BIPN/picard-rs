@@ -35,13 +35,14 @@ use htsjdk_vcf::allele::Allele;
 use htsjdk_vcf::chromosome_counts::{
     calculate_chromosome_counts, ALLELE_COUNT_KEY, ALLELE_FREQUENCY_KEY,
 };
-use htsjdk_vcf::encoder::VcfEncoder;
+use htsjdk_vcf::encoder::{is_missing_value, VcfEncoder};
 use htsjdk_vcf::header::{Cardinality, HeaderLine, LineType, VcfHeader};
 use htsjdk_vcf::variant::{Genotype, Value, VariantContext};
 use picard_analysis::metrics_cli::{absolute, thrown, Args};
 use picard_analysis::vcf_io::{
-    add_other_meta_data_line, header_dictionary, is_compressed_vcf, thrown as write_thrown, Record,
-    VcfReader, VcfWriter,
+    add_other_meta_data_line, allele_indices, chromosome_counts, fields, header_dictionary, is_bcf,
+    is_compressed_vcf, raw_columns, thrown as write_thrown, with_info, Record, VcfReader,
+    VcfWriter,
 };
 
 /// Java's `String.split(regex)` for a one-character pattern: trailing empty strings removed.
@@ -208,17 +209,13 @@ fn put(pairs: &mut Vec<(String, Value)>, key: &str, value: Value) {
 
 /// One iteration of `writeVcf`'s loop: the merged record, or why it threw.
 fn merge_record(
-    vc: &VariantContext,
+    mut merged: VariantContext,
     thresholds: &HashMap<String, [String; 2]>,
     calls: &HashMap<String, String>,
 ) -> Result<VariantContext, String> {
-    let mut merged = vc.clone();
-    if let Some([x, y]) = thresholds.get(&vc.id) {
-        put(&mut merged.attributes, "zthresh_X", Value::Str(x.clone()));
-        put(&mut merged.attributes, "zthresh_Y", Value::Str(y.clone()));
-    }
-    let original = vc
-        .genotypes
+    let genotypes = std::mem::take(&mut merged.genotypes);
+    let vc = &merged;
+    let original = genotypes
         .first()
         .ok_or("java.lang.IndexOutOfBoundsException: Index 0 out of bounds for length 0")?;
 
@@ -282,6 +279,10 @@ fn merge_record(
         }
     }
     merged.genotypes = vec![genotype].into();
+    if let Some([x, y]) = thresholds.get(&merged.id) {
+        put(&mut merged.attributes, "zthresh_X", Value::Str(x.clone()));
+        put(&mut merged.attributes, "zthresh_Y", Value::Str(y.clone()));
+    }
 
     // `calculateChromosomeCounts(builder, false)`.
     let counts = calculate_chromosome_counts(&merged, false, &[]);
@@ -294,6 +295,82 @@ fn merge_record(
             .retain(|(k, _)| k != ALLELE_COUNT_KEY && k != ALLELE_FREQUENCY_KEY);
     }
     Ok(merged)
+}
+
+/// The line [`merge_record`]'s record is encoded as, off the input's own; `None` where only the
+/// record can tell, or refuse.
+fn merged_line(
+    record: &Record,
+    thresholds: &HashMap<String, [String; 2]>,
+    calls: &HashMap<String, String>,
+) -> Option<String> {
+    let vc = &record.variant;
+    let (columns, sample) = raw_columns(record.raw.as_deref()?)?;
+    let [contig, start, id, reference, alternates, quality, filter, info, format] = columns;
+    if alternates == "." {
+        return None;
+    }
+    let of_info = |key: &str| {
+        let value = |field: &str| -> Option<Allele> {
+            let text = field.strip_prefix(key)?.strip_prefix('=')?;
+            (!text.contains(',')).then(|| format_allele(text).ok())?
+        };
+        fields(info, b';').find_map(value)
+    };
+    let mut letters = calls.get(&vc.id)?.chars();
+    let mut called = || -> Option<Option<usize>> {
+        let allele = match letters.next()? {
+            'A' => of_info("ALLELE_A")?,
+            'B' => of_info("ALLELE_B")?,
+            '0' => return Some(None),
+            _ => return None,
+        };
+        Some(Some(vc.alleles.iter().position(|own| *own == allele)?))
+    };
+    let zcall = [called()?, called()?];
+    let pair = |[first, second]: [Option<usize>; 2]| {
+        let text = |at: Option<usize>| at.map_or(".".to_string(), |at| at.to_string());
+        format!("{}/{}", text(first), text(second))
+    };
+    let (gta, gtz);
+    // The genotype keeps only the attributes that have no field of their own.
+    let mut attributes: Vec<(&str, &str)> =
+        fields(format, b':').zip(fields(sample, b':')).collect();
+    let mut original = allele_indices(attributes.first()?.1);
+    gta = pair([original.next()?, original.next()?]);
+    gtz = pair(zcall);
+    attributes
+        .retain(|(key, value)| *value != "." && !matches!(*key, "GT" | "GQ" | "DP" | "AD" | "PL"));
+    // One made of missing values alone may be left out by the encoder.
+    if attributes.is_empty() || attributes.iter().any(|(_, value)| is_missing_value(value)) {
+        return None;
+    }
+    attributes.retain(|(key, _)| !matches!(*key, "GTA" | "GTZ"));
+    attributes.extend([("GTA", gta.as_str()), ("GTZ", gtz.as_str())]);
+    attributes.sort_unstable();
+    let mut values = chromosome_counts(vc.alleles.len() - 1, zcall.into_iter().flatten()).to_vec();
+    if let Some([x, y]) = thresholds.get(&vc.id) {
+        if x.is_empty() || y.is_empty() {
+            return None;
+        }
+        values.extend([("zthresh_X", x.clone()), ("zthresh_Y", y.clone())]);
+    }
+    let info = with_info(info, &values);
+    let mut line = [
+        contig, start, id, reference, alternates, quality, filter, &info, "GT",
+    ]
+    .join("\t");
+    for (key, _) in &attributes {
+        line.push(':');
+        line.push_str(key);
+    }
+    line.push('\t');
+    line.push_str(&gtz);
+    for (_, value) in &attributes {
+        line.push(':');
+        line.push_str(value);
+    }
+    Some(line)
 }
 
 /// `VCFHeader.addMetaDataLine` for an INFO or FORMAT line: kept only when no line of that kind
@@ -379,26 +456,46 @@ fn run(args: &Args, output: &str) -> Result<(), String> {
         Err(e) => return refuse(&mut vcf, format!("{e}")),
     };
     let mut failure = None;
+    let ids = ["AC", "AF", "AN"];
+    if ids.iter().all(|id| header.has_info_line(id)) && !is_bcf(output) {
+        vcf.raw_lines(&header);
+    }
     while let Some(record) = vcf.try_next() {
         let record = record?;
-        let merged = match merge_record(&record.variant, &thresholds, &calls) {
+        if let Some(line) = merged_line(&record, &thresholds, &calls) {
+            let added = writer.add_line(&line, record.variant.stop);
+            if let Err(e) = added.or_else(write_thrown) {
+                return refuse(&mut vcf, format!("{e}"));
+            }
+            continue;
+        }
+        let record = vcf.decoded(record);
+        let merged = match merge_record(record.variant, &thresholds, &calls) {
             Ok(merged) => merged,
             Err(e) => {
                 failure = Some(e);
                 break;
             }
         };
-        if let Err(e) = encoder.encode(&merged) {
-            failure = Some(format!("java.lang.IllegalStateException: {e:?}"));
-            break;
-        }
-        let record = Record {
-            variant: merged,
-            lazy_genotypes: None,
-            fully_decoded: false,
-            raw_sites: None,
+        let line = match encoder.encode(&merged) {
+            Ok(line) => line,
+            Err(e) => {
+                failure = Some(format!("java.lang.IllegalStateException: {e:?}"));
+                break;
+            }
         };
-        if let Err(e) = writer.add(&record).or_else(write_thrown) {
+        let added = if is_bcf(output) {
+            writer.add(&Record {
+                variant: merged,
+                lazy_genotypes: None,
+                fully_decoded: false,
+                raw: None,
+                calls: None,
+            })
+        } else {
+            writer.add_line(&line, merged.stop)
+        };
+        if let Err(e) = added.or_else(write_thrown) {
             return refuse(&mut vcf, format!("{e}"));
         }
     }

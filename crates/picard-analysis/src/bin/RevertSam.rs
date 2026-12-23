@@ -11,10 +11,12 @@
 
 use htsjdk_bam::record::BamRecord;
 use picard_analysis::args::arg;
+use picard_analysis::bam_stream::AsRead;
 use picard_analysis::revert_sam::{
     revert_header, revert_primary, sort_before_writing, Options, RevertError, Sanitizer, SortOrder,
 };
-use picard_analysis::sort_sam::SortingCollection;
+use picard_analysis::rewrite::Put;
+use picard_analysis::sort_sam::{sorting_args, Sorting};
 use picard_analysis::stream_output::Output;
 
 /// A collection argument as Barclay builds it: the default, each value appended, `null` emptying it.
@@ -250,22 +252,35 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // The discard-fraction refusal happens after `out.close()`, so the output exists and then the
     // tool throws. Writing before the exit is not tidiness: a row that stopped short of the write
     // would differ from the reference on the file as well as on the message.
-    // Reverted as they are read: the work per record is too small to pay for waking rayon's pool,
-    // which the writer's deflating has busy enough.
-    let reverted = records.filter_map(|record| revert_primary(record, &options));
     let out_header = revert_header(&header, &options);
+    let revert = |_: &mut (), read: &mut AsRead, out: &mut dyn Put| {
+        revert_primary(read.take_whole(), &options).map_or(Ok(()), |record| out.put(&record))
+    };
     // The writer sorts what it is not handed presorted, through a SortingCollection, and every
     // record is read before the output is created.
+    let path = output.as_deref().unwrap_or_default();
     let sorted: Box<dyn Iterator<Item = std::io::Result<BamRecord>>> =
         match sort_before_writing(&header, &options) {
-            Some(compare) => {
-                let mut sorting = SortingCollection::from_args(compare, &args)?;
-                for record in reverted {
-                    sorting.add(record)?;
+            Some(order) => {
+                // The outputs of a read group each are of one format.
+                let first = outputs.first().map_or(path, |(_, path)| path);
+                let sorting = Sorting::new(order, first, &out_header, sorting_args(&args)?);
+                let records = records.keeping_tags(&[]).without_sequences();
+                let (sorted, _) = sorting.pour(records, (), revert)?;
+                if !by_read_group && !options.sanitize {
+                    let mut out = Output::create(path, &out_header, false)?;
+                    sorted.write_to(&mut out)?;
+                    return out.finish_create_index();
                 }
-                Box::new(sorting.into_sorted()?)
+                Box::new(sorted)
             }
-            None => Box::new(reverted.map(Ok)),
+            None if !by_read_group => {
+                let mut out = Output::create(path, &out_header, false)?;
+                let records = records.keeping_tags(&[]).without_sequences();
+                out.pour(records, true, (), revert)?;
+                return out.finish_create_index();
+            }
+            None => Box::new(records.filter_map(|record| revert_primary(record, &options).map(Ok))),
         };
 
     // `OUTPUT_BY_READGROUP`: a writer per read group, each with the single header's fields and its
@@ -278,7 +293,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             outs.push((Some(id.clone()), Output::create(path, &one, false)?));
         }
     } else {
-        let path = output.as_deref().unwrap_or_default();
         outs.push((None, Output::create(path, &out_header, false)?));
     }
     let mut emit = |record: BamRecord| -> Result<(), Box<dyn std::error::Error>> {

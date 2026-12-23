@@ -4,13 +4,12 @@
 //! Ported from Picard 3.4.0 `CollectTargetedMetrics`, `CollectHsMetrics` and
 //! `CollectTargetedPcrMetrics`. What runs is [`crate::targeted_metrics`].
 
-use htsjdk_bam::fasta::read_fasta_file;
 use htsjdk_bam::interval::IntervalList;
-use htsjdk_bam::record::BamRecord;
-use htsjdk_bam::tag::Tag;
 use htsjdk_metrics::file::{MetricBean, MetricsFile, Value};
 use htsjdk_metrics::format::format_double;
 
+use crate::bam_stream::AsRead;
+use crate::fasta_records::places;
 use crate::targeted_metrics::{
     calculate_gc, collect, hs_penalty, library_size, Level, Options, Panel, ReadGroup, Span,
     TargetMetrics,
@@ -306,15 +305,15 @@ fn probe_name(path: &str) -> String {
 /// `IntervalList.fromFiles`: every file's intervals, in file order, not uniqued.
 fn read_intervals(paths: &[&str], names: &[String]) -> Vec<Span> {
     let mut out = Vec::new();
+    let places = places(names);
     for path in paths {
         let text = std::fs::read_to_string(path).unwrap_or_else(|e| fail(&format!("{e}")));
         let list = IntervalList::parse_body(names.to_vec(), &text)
             .unwrap_or_else(|e| fail(&format!("{e:?}")));
         for iv in &list.intervals {
-            let seq = names
-                .iter()
-                .position(|n| *n == iv.contig)
-                .unwrap_or_else(|| fail(&format!("unknown contig {}", iv.contig)));
+            let Some(&seq) = places.get(iv.contig.as_str()) else {
+                fail(&format!("unknown contig {}", iv.contig));
+            };
             out.push((seq as i32, iv.start, iv.end));
         }
     }
@@ -481,6 +480,7 @@ pub fn main_for(tool: Tool) {
 
     let (header, records) = crate::bam_stream::Input::open(&input)
         .unwrap_or_else(|e| fail(&e.message()))
+        .keeping_tags(&[])
         .into_parts();
     let names: Vec<String> = header.sequences.iter().map(|s| s.name.clone()).collect();
     let raw_targets = read_intervals(&targets_paths, &names);
@@ -488,12 +488,15 @@ pub fn main_for(tool: Tool) {
     let targets = uniqued(raw_targets.clone());
     let genome_size: i64 = header.sequences.iter().map(|s| s.length as i64).sum();
     let target_gc = reference.as_ref().map(|path| {
-        let contigs = read_fasta_file(path).unwrap_or_else(|e| fail(&format!("{e:?}")));
+        let contigs =
+            crate::fasta_records::Reference::open(path).unwrap_or_else(|e| fail(&format!("{e:?}")));
+        let mut contigs = contigs.spots();
         targets
             .iter()
             .map(|&(seq, start, end)| {
-                let bases = &contigs[seq as usize].bases;
-                calculate_gc(&bases[(start - 1) as usize..end as usize])
+                let span = (start - 1) as usize..end as usize;
+                let bases = contigs.get(seq as usize, span);
+                calculate_gc(bases.expect("bases of the contig"))
             })
             .collect()
     });
@@ -514,11 +517,7 @@ pub fn main_for(tool: Tool) {
             platform_unit: g.attributes.get("PU").map(str::to_string),
         })
         .collect();
-    let group_of = |record: &BamRecord| -> Option<usize> {
-        record.tags.with_str(Tag::new(b"RG"), |id| {
-            id.and_then(|id| groups.iter().position(|g| g.id == id))
-        })
-    };
+    let group_of = |read: &AsRead| read.group_place(&header.read_groups);
     let outcome =
         collect(records, group_of, &groups, &panel, &options).unwrap_or_else(|e| thrown(&e));
 
