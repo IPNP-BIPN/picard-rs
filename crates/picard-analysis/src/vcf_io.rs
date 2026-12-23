@@ -1284,9 +1284,9 @@ const AHEAD_BYTES: usize = 4 << 20;
 
 /// The input's lines, `\n` included, inflated when the file is gzip.
 enum Lines {
-    Plain(std::io::BufReader<std::fs::File>),
+    Plain(Box<dyn std::io::BufRead + Send>),
     Bgzf {
-        reader: htsjdk_bgzf::BgzfReader<std::io::BufReader<std::fs::File>>,
+        reader: Box<htsjdk_bgzf::BgzfReader<std::io::BufReader<std::fs::File>>>,
         block: Vec<u8>,
         at: usize,
     },
@@ -1317,14 +1317,21 @@ impl Lines {
         use std::io::BufRead;
 
         let mut reader = std::io::BufReader::with_capacity(BUFFER_SIZE, std::fs::File::open(path)?);
-        Ok(if reader.fill_buf()?.starts_with(&[0x1f, 0x8b]) {
+        let head = reader.fill_buf()?;
+        let (gzip, extra) = (head.starts_with(&[0x1f, 0x8b]), head.get(3).copied());
+        Ok(if gzip && extra.is_some_and(|flags| flags & 4 == 0) {
+            // No extra field, so no BGZF: `gzip`'s own, one stream.
+            let inflated = flate2::bufread::MultiGzDecoder::new(reader);
+            let inflated = std::io::BufReader::with_capacity(BUFFER_SIZE, inflated);
+            Lines::Plain(Box::new(inflated))
+        } else if gzip {
             Lines::Bgzf {
-                reader: htsjdk_bgzf::BgzfReader::new(reader),
+                reader: Box::new(htsjdk_bgzf::BgzfReader::new(reader)),
                 block: Vec::new(),
                 at: 0,
             }
         } else {
-            Lines::Plain(reader)
+            Lines::Plain(Box::new(reader))
         })
     }
 

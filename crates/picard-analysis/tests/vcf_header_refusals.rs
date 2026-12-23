@@ -91,3 +91,25 @@ fn a_header_that_does_not_parse_is_refused_before_a_missing_index() {
     }
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// `gzip`'s own output is no BGZF, and htsjdk reads it by its name all the same.
+#[test]
+fn a_gzipped_vcf_is_read() {
+    let dir = std::env::temp_dir().join(format!("picard-rs-vcf-gzip-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let vcf = "##fileformat=VCFv4.2\n##contig=<ID=chr1,length=9>\n\
+               #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\nchr1\t2\t.\tA\tC\t.\t.\t.\n";
+    let mut gzip = flate2::write::GzEncoder::new(Vec::new(), Default::default());
+    std::io::Write::write_all(&mut gzip, vcf.as_bytes()).unwrap();
+    std::fs::write(dir.join("in.vcf.gz"), gzip.finish().unwrap()).unwrap();
+    let out = dir.join("out.vcf");
+    let argv = [
+        format!("INPUT={}", dir.join("in.vcf.gz").display()),
+        format!("OUTPUT={}", out.display()),
+    ];
+    let ran = common::run(env!("CARGO_BIN_EXE_SortVcf"), &argv);
+    assert_eq!(ran.code, 0, "{}", ran.said);
+    let written = std::fs::read_to_string(out).unwrap();
+    assert_eq!(written.lines().last(), vcf.lines().last());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
