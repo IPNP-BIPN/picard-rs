@@ -1279,6 +1279,54 @@ struct Merger<'s> {
     program_id: Option<String>,
     /// The place in `header` of each sequence of the aligned reads' header, or -1.
     places: Vec<i32>,
+    /// Where a quick pass puts what it unmaps, for [`say`].
+    noted: Option<&'s Noted>,
+}
+
+/// The aligned reads made unmapped, each after why.
+type Noted = Mutex<Vec<(&'static str, BamRecord)>>;
+
+fn warn(why: &str, aligned: &BamRecord, header: &SamHeader) {
+    let said = format!("{why}; making unmapped: {}", describe(aligned, header));
+    vcf_io::log("WARNING", "AbstractAlignmentMerger", &said);
+}
+
+/// Warns of the reads that a quick pass noted, which has them without the tags that it does not look
+/// at: those are read again. The reads of a name come together, and in the merge's order.
+fn say(noted: Vec<(&'static str, BamRecord)>, aligned: &Source, header: &SamHeader) {
+    if noted.is_empty() {
+        return;
+    }
+    let mut by_name: HashMap<String, Vec<(&str, BamRecord)>> = HashMap::new();
+    for (why, rec) in noted {
+        let of = by_name.entry(rec.read_name.clone()).or_default();
+        of.push((why, rec));
+    }
+    let mut names = Vec::new();
+    for whole in aligned.records(&Spares::default(), None::<fn([u8; 2]) -> bool>, None) {
+        let Some(noted) = by_name.get_mut(&whole.read_name) else {
+            continue;
+        };
+        if names.last() != Some(&whole.read_name) {
+            names.push(whole.read_name.clone());
+        }
+        // The merge changes no more of a read than which hit is the primary, and `HI`.
+        let is_whole = |rec: &BamRecord| {
+            (rec.flags ^ whole.flags) & !SECONDARY == 0
+                && rec.reference_index == whole.reference_index
+                && rec.alignment_start == whole.alignment_start
+        };
+        for (_, rec) in noted.iter_mut().filter(|(_, rec)| is_whole(rec)) {
+            let hit = rec.tags.find(Tag::new(b"HI")).map(|hit| hit.into_owned());
+            rec.tags = whole.tags.clone();
+            if rec.tags.find(Tag::new(b"HI")).as_deref() != hit.as_ref() {
+                set_tag(rec, b"HI", hit);
+            }
+        }
+    }
+    for (why, rec) in names.iter().flat_map(|name| &by_name[name]) {
+        warn(why, rec, header);
+    }
 }
 
 impl Merger<'_> {
@@ -1434,7 +1482,19 @@ impl Merger<'_> {
                 .map_or(0, |s| s.length);
             length < aligned.alignment_start
         };
-        if cigar_maps_no_bases_to_ref(&unaligned.cigar) || beyond_end() {
+        let unmapped = if cigar_maps_no_bases_to_ref(&unaligned.cigar) {
+            Some("Record contains no unclipped bases")
+        } else {
+            beyond_end().then_some("Record mapped off end of reference")
+        };
+        if let Some(why) = unmapped {
+            match self.noted {
+                None => warn(why, aligned, aligned_header),
+                Some(noted) => {
+                    let mut noted = noted.lock().expect("no thread has failed");
+                    noted.push((why, aligned.clone()));
+                }
+            }
             make_read_unmapped(unaligned);
         } else if contaminant {
             let strategy = self.settings.unmapping;
@@ -2940,7 +3000,9 @@ fn main() {
         header,
         program_id,
         places: Vec::new(),
+        noted: None,
     };
+    let noted = Noted::default();
     // Records in coordinate order are written when all are merged, any others as they come: an output
     // that is not a file cannot be begun again.
     let twice = settings.sort_order == "coordinate" || goes_to_a_file(&output);
@@ -2948,6 +3010,7 @@ fn main() {
         let random = picker.random.clone();
         let mut pass = |quick: bool| {
             picker.random = random.clone();
+            merger.noted = quick.then_some(&noted);
             merge_pass(
                 &mut merger,
                 &mut picker,
@@ -2963,9 +3026,15 @@ fn main() {
             )
         };
         // What is thrown may show a read with every tag it has, and comes after what is said of the
-        // reads before it: both are for a pass in turn over all of each.
-        match twice.then(|| pass(true)) {
-            Some(Ok(sink)) => Ok(sink),
+        // reads before it: both are for a pass in turn over all of each. So is what is said of reads
+        // that are not in the order of the file.
+        let quick = twice.then(|| pass(true));
+        let noted = std::mem::take(&mut *noted.lock().expect("no thread has failed"));
+        match quick {
+            Some(Ok(sink)) if noted.is_empty() || !force_sort => {
+                say(noted, &aligned, &aligned_header);
+                Ok(sink)
+            }
             _ => pass(false),
         }
     };

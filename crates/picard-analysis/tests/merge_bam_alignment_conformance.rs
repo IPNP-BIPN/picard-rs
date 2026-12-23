@@ -763,6 +763,7 @@ fn logged(
         .arg(format!("OUTPUT={}", output.display()))
         .arg(format!("SORT_ORDER={order}"))
         .arg("QUIET=true")
+        .arg("VALIDATION_STRINGENCY=SILENT")
         .stdin(std::process::Stdio::from(cat(&whole)))
         .output()
         .unwrap();
@@ -819,4 +820,64 @@ fn only_a_file_is_merged_again_with_the_aligned_reads_sorted() {
         (code, said),
         (1, format!("ERROR SamAlignmentMerger {refused}\n{thrown}\n"))
     );
+}
+
+/// AbstractAlignmentMerger.java:686: a read with nothing left to align, as one aligned past the end
+/// of its contig has once it is clipped, is made unmapped, and its alignment logged as the aligner
+/// gave it. The same is said whether the reads are merged in turn or by several threads. The lines
+/// are those of Picard 3.5.0 on these files.
+#[test]
+fn a_read_made_unmapped_is_logged_with_its_alignment() {
+    let read = |name: &str, flag: u16, tags: &str| {
+        format!("{name}\t{flag}\t*\t0\t0\t*\t*\t0\t0\tACGTACGT\tIIIIIIII\tRG:Z:rg1{tags}\n")
+    };
+    let hit = |name: &str, flag: u16, start: i32, cigar: &str, tags: &str| {
+        let bases = if cigar == "4H4M" {
+            "ACGT\tIIII"
+        } else {
+            "ACGTACGT\tIIIIIIII"
+        };
+        format!("{name}\t{flag}\tchr1\t{start}\t60\t{cigar}\t*\t0\t0\t{bases}{tags}")
+    };
+    let unmapped = [
+        read("a", 4, "\tXT:i:1"),
+        read("b", 4, ""),
+        read("c", 77, ""),
+        read("c", 141, ""),
+    ];
+    let unmapped = format!("{UNMAPPED_HEADER}{}", unmapped.concat());
+    let aligned = [
+        hit("a", 16, 1, "8M", "\tzz:Z:kept\tNM:i:0"),
+        hit("b", 0, 41, "8M", "\tzz:Z:kept"),
+        hit("c", 65, 1, "8M", "\tHI:i:0"),
+        hit("c", 129, 50, "4H4M", "\tHI:i:0\tzz:Z:x"),
+        hit("c", 321, 60, "8M", "\tHI:i:1\tzz:Z:y"),
+        hit("c", 385, 20, "8M", "\tHI:i:1"),
+    ];
+    let aligned = format!("{ALIGNED_HEADER_40}{}\n", aligned.join("\n"));
+    let none_left =
+        "WARNING AbstractAlignmentMerger Record contains no unclipped bases; making unmapped: ";
+    let expected = [
+        none_left.to_string() + &hit("a", 16, 1, "8M", "\tNM:i:0\tzz:Z:kept"),
+        none_left.to_string() + &hit("b", 0, 41, "8M", "\tzz:Z:kept"),
+        none_left.to_string()
+            + "c\t129\tchr1\t50\t60\t4S4M\t*\t0\t0\tNNNNACGT\t####IIII\tHI:i:0\tzz:Z:x",
+        none_left.to_string() + &hit("c", 321, 60, "8M", "\tHI:i:1\tzz:Z:y"),
+        String::new(),
+    ];
+    for order in ["coordinate", "queryname"] {
+        let (code, said, _) = logged(order, &unmapped, &aligned, false, order);
+        assert_eq!((code, said), (0, expected.join("\n")), "{order}");
+    }
+    // The aligned reads out of order, which are sorted and merged in turn.
+    let (head, last) = aligned.split_at(aligned.find("b\t0").unwrap());
+    let (b, c) = last.split_at(last.find("c\t65").unwrap());
+    let (_, said, _) = logged(
+        "resorted",
+        &unmapped,
+        &format!("{head}{c}{b}"),
+        false,
+        "queryname",
+    );
+    assert!(said.ends_with(&expected.join("\n")), "{said}");
 }
