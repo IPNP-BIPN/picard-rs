@@ -24,8 +24,9 @@
 //!   `java.util.Random(1)` that lives as long as the run, so the draws happen in read order.
 //! * **An `IllegalStateException` restarts the merge.** `SamAlignmentMerger.mergeAlignment` catches
 //!   one -- the aligned reads out of queryname order, or the merge finding them behind the unmapped
-//!   reads -- sorts the aligned reads by queryname and runs the whole merge again. The strategy and
-//!   its generator are not rebuilt, so the second run continues the first run's draws.
+//!   reads -- sorts the aligned reads by queryname and runs the whole merge again, unless
+//!   `UNMAPPED_BAM` is a pipe. The strategy and its generator are not rebuilt, so the second run
+//!   continues the first run's draws.
 //! * **Only coordinate output gets NM, MD and UQ.** They are recomputed against the reference as
 //!   the sorted records are written; queryname and unsorted output is written as the records are
 //!   merged, with whatever tags the aligner gave them.
@@ -55,7 +56,8 @@ use picard_analysis::metrics_cli::{
 use picard_analysis::rewrite::{Put, Thrown};
 use picard_analysis::set_nm_md_and_uq_tags::{fixed_tags, Options as NmOptions};
 use picard_analysis::sort_sam::{SortOrder, SortedRecords, Sorting, DEFAULT_MAX_RECORDS_IN_RAM};
-use picard_analysis::stream_output::{goes_to_a_file, Output};
+use picard_analysis::stream_output::{check_file_is_readable, goes_to_a_file, Output};
+use picard_analysis::vcf_io;
 
 const TOOL: &str = "MergeBamAlignment";
 
@@ -2296,7 +2298,7 @@ fn merge_dictionaries(
                          {} and tag {tag} has the two values: {a} and {b}.",
                         s1.name
                     );
-                    picard_analysis::vcf_io::log_error("SAMSequenceDictionary", &message);
+                    vcf_io::log_error("SAMSequenceDictionary", &message);
                     return Err(Failure::Other(format!(
                         "java.lang.IllegalArgumentException: {message}"
                     )));
@@ -2851,12 +2853,7 @@ fn main() {
         .chain(read2.iter())
         .chain(std::iter::once(&reference))
     {
-        if !std::path::Path::new(path).is_file() {
-            thrown(&format!(
-                "htsjdk.samtools.SAMException: Cannot read non-existent file: file://{}",
-                absolute(path)
-            ));
-        }
+        check_file_is_readable(path).unwrap_or_else(|e| thrown(&e));
     }
 
     // Every input is read through once here, so that a file that cannot be read fails the run
@@ -2973,8 +2970,25 @@ fn main() {
         }
     };
     let mut result = merge(false);
-    if let Err(Failure::IllegalState(_)) = result {
-        result = merge(true);
+    if let Err(Failure::IllegalState(message)) = &result {
+        let log = |level, said: &str| vcf_io::log(level, "SamAlignmentMerger", said);
+        if std::path::Path::new(&unmapped_path).is_file() {
+            let message = if message.is_empty() { "null" } else { message };
+            log(
+                "WARNING",
+                &format!(
+                    "Exception merging bam alignment - attempting to sort aligned reads and try \
+                     again: {message}"
+                ),
+            );
+            result = merge(true);
+        } else {
+            log(
+                "ERROR",
+                "Input is not regular file, cannot sort and restart. Please queryname sort the \
+                 input prior to piping it in.",
+            );
+        }
     }
     let sink = match result {
         Ok(sink) => sink,

@@ -733,3 +733,90 @@ fn the_primary_is_picards() {
     );
     dump.check("merge_bam_alignment_hits");
 }
+
+/// Runs the tool on `unmapped` and `aligned`, `chr1` being forty bases long, the former on standard
+/// input where it is `piped`: the exit code, what is logged without the clock and the output.
+fn logged(
+    name: &str,
+    unmapped: &str,
+    aligned: &str,
+    piped: bool,
+    order: &str,
+) -> (i32, String, String) {
+    let dir = std::env::temp_dir().join(format!("picard-rs-mba-{name}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = |name: &str, text: &str| {
+        std::fs::write(dir.join(name), text).unwrap();
+        dir.join(name).display().to_string()
+    };
+    let reference = file("ref.fasta", &format!(">chr1\n{}\n", acgt(40)));
+    file("ref.dict", "@HD\tVN:1.6\n@SQ\tSN:chr1\tLN:40\n");
+    let whole = file("u.sam", unmapped);
+    let output = dir.join("o.sam");
+    let ran = Command::new(env!("CARGO_BIN_EXE_MergeBamAlignment"))
+        .arg(format!(
+            "UNMAPPED_BAM={}",
+            if piped { "/dev/stdin" } else { &whole }
+        ))
+        .arg(format!("ALIGNED_BAM={}", file("a.sam", aligned)))
+        .arg(format!("REFERENCE_SEQUENCE={reference}"))
+        .arg(format!("OUTPUT={}", output.display()))
+        .arg(format!("SORT_ORDER={order}"))
+        .arg("QUIET=true")
+        .stdin(std::process::Stdio::from(cat(&whole)))
+        .output()
+        .unwrap();
+    let said = String::from_utf8(ran.stderr).unwrap();
+    let said = said
+        .lines()
+        .filter_map(|line| match line.splitn(4, '\t').collect::<Vec<_>>()[..] {
+            ["INFO", ..] => None,
+            [level @ ("WARNING" | "ERROR"), _, class, said] => {
+                Some(format!("{level} {class} {said}\n"))
+            }
+            _ => line.starts_with("Exception").then(|| format!("{line}\n")),
+        });
+    let said = said.collect();
+    let written = std::fs::read_to_string(&output).unwrap_or_default();
+    std::fs::remove_dir_all(&dir).unwrap();
+    (ran.status.code().unwrap(), said, written)
+}
+
+/// What `path` holds, in a pipe.
+fn cat(path: &str) -> std::process::ChildStdout {
+    let cat = Command::new("cat")
+        .arg(path)
+        .stdout(std::process::Stdio::piped())
+        .spawn();
+    cat.unwrap().stdout.unwrap()
+}
+
+/// SamAlignmentMerger.java:179-192, new in 3.5.0: what came through a pipe is gone, so the merge
+/// cannot begin again with the aligned reads sorted.
+#[test]
+fn only_a_file_is_merged_again_with_the_aligned_reads_sorted() {
+    let read =
+        |name: &str| format!("{name}\t4\t*\t0\t0\t*\t*\t0\t0\tACGTACGT\tIIIIIIII\tRG:Z:rg1\n");
+    let hit =
+        |name: &str| format!("{name}\t0\tchr1\t1\t60\t8M\t*\t0\t0\tACGTACGT\tIIIIIIII\tRG:Z:rg1\n");
+    let unmapped = format!("{UNMAPPED_HEADER}{}{}", read("a"), read("b"));
+    let sorted = format!("{ALIGNED_HEADER_40}{}{}", hit("a"), hit("b"));
+    let unsorted = format!("{ALIGNED_HEADER_40}{}{}", hit("b"), hit("a"));
+    let (code, said, merged) = logged("file", &unmapped, &unsorted, false, "queryname");
+    let why = "Underlying iterator is not queryname sorted";
+    let again =
+        "Exception merging bam alignment - attempting to sort aligned reads and try again: ";
+    assert_eq!(
+        (code, said),
+        (0, format!("WARNING SamAlignmentMerger {again}{why}\n"))
+    );
+    let piped = logged("sorted", &unmapped, &sorted, true, "queryname");
+    assert_eq!(piped, (0, String::new(), merged));
+    let (code, said, _) = logged("piped", &unmapped, &unsorted, true, "queryname");
+    let refused = "Input is not regular file, cannot sort and restart. Please queryname sort the input prior to piping it in.";
+    let thrown = format!("Exception in thread \"main\" java.lang.IllegalStateException: {why}");
+    assert_eq!(
+        (code, said),
+        (1, format!("ERROR SamAlignmentMerger {refused}\n{thrown}\n"))
+    );
+}
