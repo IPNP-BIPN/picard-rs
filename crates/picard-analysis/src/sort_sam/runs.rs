@@ -354,9 +354,9 @@ pub struct SortingCollection {
     /// The place of the next record among those added.
     number: u64,
     batch: Batch,
-    /// What was written, and an empty batch to fill while the full one is; `None` while a thread has
-    /// them, and once that has failed.
-    idle: Option<(Spilled, Batch)>,
+    /// What was written, and an empty batch to fill while the full one is; not while a thread has
+    /// them. Once that has failed, why: a tool that then reads its input in turn asks once more.
+    idle: Result<(Spilled, Batch), String>,
     writing: Option<Writing>,
     /// Whether it is one of several that threads fill, each of which writes its own runs.
     shared: bool,
@@ -373,7 +373,7 @@ impl SortingCollection {
             max_bytes: BATCH,
             number: 0,
             batch: Batch::default(),
-            idle: Some((
+            idle: Ok((
                 Spilled {
                     order,
                     dir: tmp_dir,
@@ -397,7 +397,7 @@ impl SortingCollection {
         let mut share = SortingCollection::new(self.order, self.max_records / threads, dir);
         share.max_bytes = BATCH.min(ALL_BATCHES / threads);
         share.shared = true;
-        if let Some((spilled, _)) = &mut share.idle {
+        if let Ok((spilled, _)) = &mut share.idle {
             spilled.most = (RUNS / threads).max(16);
         }
         share
@@ -496,8 +496,9 @@ impl SortingCollection {
         // records are read.
         let (mut spilled, spare) = self.written()?;
         if self.shared {
-            spilled.spill(&mut self.batch)?;
-            self.idle = Some((spilled, spare));
+            let done = spilled.spill(&mut self.batch);
+            done.inspect_err(|e| self.idle = Err(e.to_string()))?;
+            self.idle = Ok((spilled, spare));
             return Ok(());
         }
         let mut full = std::mem::replace(&mut self.batch, spare);
@@ -510,16 +511,18 @@ impl SortingCollection {
 
     /// What [`Self::idle`] has, once it is there.
     fn written(&mut self) -> io::Result<(Spilled, Batch)> {
-        match self.writing.take() {
+        let idle = std::mem::replace(&mut self.idle, Err(String::new()));
+        let written = match self.writing.take() {
             Some(writing) => writing.join().expect("the run writer does not panic"),
-            None => (self.idle.take()).ok_or_else(|| io::Error::other("a run was not written")),
-        }
+            None => idle.map_err(io::Error::other),
+        };
+        written.inspect_err(|e| self.idle = Err(e.to_string()))
     }
 
     /// Whether any run has gone to disk.
     fn has_spilled(&self) -> bool {
         let idle = self.idle.as_ref();
-        self.writing.is_some() || idle.is_some_and(|(spilled, _)| !spilled.levels.is_empty())
+        self.writing.is_some() || idle.is_ok_and(|(spilled, _)| !spilled.levels.is_empty())
     }
 
     /// All the runs, the last one in RAM or not.
@@ -1092,7 +1095,7 @@ mod tests {
         }
         let (spilled, spare) = sorting.written().unwrap();
         let spills = spilled.levels.first().map_or(0, |level| level.runs.len());
-        sorting.idle = Some((spilled, spare));
+        sorting.idle = Ok((spilled, spare));
         (emitted(sorting.into_sorted().unwrap()), spills)
     }
 
@@ -1146,6 +1149,27 @@ mod tests {
                 assert!(stored.ends_with(&rest));
                 assert!(rest[0].starts_with(&run.head(mark).unwrap()));
             }
+        }
+    }
+
+    /// A tool that reads its input again in turn asks a second time.
+    #[test]
+    fn why_a_run_was_not_written_is_said_each_time() {
+        let (_, records) = read_sam("r\t4\t*\t0\t0\t*\t*\t0\t0\tA\tI\n").unwrap();
+        // No directory can be made there.
+        let sorting = SortingCollection::new(SortOrder::Coordinate, 1, "/dev/null/x".into());
+        for mut sorting in [sorting.share(), sorting] {
+            let mut said = Vec::new();
+            for _ in 0..10 {
+                if let Err(e) = sorting.add(&records[0], false) {
+                    said.push(format!("{e:?}"));
+                }
+            }
+            assert!(said.len() > 1);
+            assert!(
+                said.iter().all(|s| s.contains("Not a directory")),
+                "{said:?}"
+            );
         }
     }
 
