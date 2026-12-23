@@ -26,6 +26,7 @@ use std::io::Write;
 
 use picard_analysis::args::arg;
 use picard_analysis::fasta_records::{each_line, places, unreadable, Line};
+use picard_analysis::fastq_to_sam::open_fastq;
 
 /// One interval of a Picard interval list: 1-based, inclusive, on the contig at `index` in the
 /// list's own dictionary (`None` for a contig the dictionary lacks).
@@ -106,7 +107,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // The contig's place in the file, how many of its bases have gone by, and its masked spans.
     let (mut contigs, mut at) = (0, 0);
     let mut spans: Vec<(usize, usize)> = Vec::new();
-    each_line(std::fs::File::open(&input)?, true, |line| {
+    each_line(open_fastq(&input)?, true, |line| {
         match line {
             Line::Name(_) => {
                 spans = spans_on(intervals.as_deref().unwrap_or_default(), contigs);

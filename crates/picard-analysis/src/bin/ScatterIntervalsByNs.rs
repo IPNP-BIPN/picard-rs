@@ -19,15 +19,8 @@
 use std::io::Write;
 
 use picard_analysis::args::arg;
+use picard_analysis::fastq_to_sam::open_fastq;
 use picard_analysis::scatter_intervals_by_ns::{scatter_intervals_by_ns, Options, OutputType};
-
-/// The `.dict` beside a reference, which is where its dictionary lives.
-fn dictionary_path(reference: &str) -> String {
-    match reference.rsplit_once('.') {
-        Some((stem, _)) => format!("{stem}.dict"),
-        None => format!("{reference}.dict"),
-    }
-}
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     picard_analysis::argument_check::check("ScatterIntervalsByNs");
@@ -50,9 +43,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
     };
 
-    let fasta = std::fs::File::open(&reference)?;
+    let fasta = open_fastq(&reference)?;
     // The whole-file read of the reference came first, so its error does too.
-    let dictionary = std::fs::read_to_string(dictionary_path(&reference))
+    let dictionary = picard_analysis::metrics_cli::dictionary_text(&reference)
         .map_err(|e| picard_analysis::fasta_records::unreadable(&reference).unwrap_or(e))?;
     let list = scatter_intervals_by_ns(fasta, &dictionary, &opts).map_err(|e| {
         match picard_analysis::fasta_records::unreadable(&reference) {

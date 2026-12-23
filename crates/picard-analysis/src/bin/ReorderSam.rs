@@ -42,7 +42,7 @@ fn read_as_sam(path: &str) -> Result<String, Box<dyn std::error::Error>> {
 /// `SAMSequenceDictionaryExtractor.extractDictionary`: a FASTA's dictionary is the `.dict` file
 /// beside it, and any other file is read for its own header.
 fn read_dictionary(path: &str) -> Result<String, Box<dyn std::error::Error>> {
-    for suffix in [".fasta", ".fa"] {
+    for suffix in [".fasta", ".fasta.gz", ".fa", ".fa.gz"] {
         if let Some(stem) = path.strip_suffix(suffix) {
             let beside = format!("{stem}.dict");
             if std::path::Path::new(&beside).exists() {

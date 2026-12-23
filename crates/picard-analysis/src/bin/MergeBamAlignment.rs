@@ -2944,14 +2944,13 @@ fn main() {
         output: output.clone(),
     };
     let dictionary_text =
-        std::fs::read_to_string(std::path::Path::new(&reference).with_extension("dict"))
-            .unwrap_or_else(|_| {
-                thrown(&format!(
-                    "picard.PicardException: No sequence dictionary found for {}.  Use Picard's \
+        picard_analysis::metrics_cli::dictionary_text(&reference).unwrap_or_else(|_| {
+            thrown(&format!(
+                "picard.PicardException: No sequence dictionary found for {}.  Use Picard's \
              CreateSequenceDictionary to create a sequence dictionary.",
-                    absolute(&reference)
-                ))
-            });
+                absolute(&reference)
+            ))
+        });
     let reference_dictionary = htsjdk_bam::sam_file::read_sam(&dictionary_text)
         .unwrap_or_else(|e| thrown(&format!("htsjdk.samtools.SAMFormatException: {e:?}")))
         .0

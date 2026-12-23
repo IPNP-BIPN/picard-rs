@@ -256,10 +256,16 @@ pub fn check_reference_dictionary(input: &str, header: &SamHeader, reference: Op
     }
 }
 
-/// `AbstractFastaSequenceFile.findSequenceDictionary` then `loadDictionary`: the `.dict` that
-/// replaces the FASTA extension, else the one appended to the whole name; `None` when neither
-/// exists or it has no `@SQ`.
+/// `loadDictionary` of [`dictionary_text`]; `None` when there is none or it has no `@SQ`.
 fn reference_dictionary(reference: &str) -> Option<Vec<htsjdk_bam::header::SequenceRecord>> {
+    let text = dictionary_text(reference).ok()?;
+    let (header, _) = read_sam(&text).unwrap_or_else(|e| fail(&format!("{e:?}")));
+    (!header.sequences.is_empty()).then_some(header.sequences)
+}
+
+/// `AbstractFastaSequenceFile.findSequenceDictionary`: the `.dict` that replaces the FASTA
+/// extension, which may end in `.gz`, else the one appended to the whole name.
+pub fn dictionary_text(reference: &str) -> std::io::Result<String> {
     const FASTA: [&str; 10] = [
         ".fasta.gz",
         ".fasta",
@@ -275,11 +281,8 @@ fn reference_dictionary(reference: &str) -> Option<Vec<htsjdk_bam::header::Seque
     let stem = FASTA
         .iter()
         .find_map(|extension| reference.strip_suffix(extension));
-    let text = stem
-        .and_then(|stem| std::fs::read_to_string(format!("{stem}.dict")).ok())
-        .or_else(|| std::fs::read_to_string(format!("{reference}.dict")).ok())?;
-    let (header, _) = read_sam(&text).unwrap_or_else(|e| fail(&format!("{e:?}")));
-    (!header.sequences.is_empty()).then_some(header.sequences)
+    stem.and_then(|stem| std::fs::read_to_string(format!("{stem}.dict")).ok())
+        .map_or_else(|| std::fs::read_to_string(format!("{reference}.dict")), Ok)
 }
 
 /// `File.getAbsolutePath()`.

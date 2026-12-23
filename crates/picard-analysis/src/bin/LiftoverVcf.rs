@@ -736,8 +736,7 @@ fn main() {
     let file = &file;
 
     // The target reference and its dictionary, which must sit beside it.
-    let dict_path = std::path::Path::new(&reference).with_extension("dict");
-    let dictionary = match std::fs::read_to_string(&dict_path) {
+    let dictionary = match picard_analysis::metrics_cli::dictionary_text(&reference) {
         Ok(text) => parse_sam_dictionary(&text),
         Err(_) => {
             read_failure_first();
