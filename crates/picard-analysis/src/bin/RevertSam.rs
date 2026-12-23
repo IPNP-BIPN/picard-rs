@@ -9,11 +9,15 @@
 //! the usage block rather than throwing; the other two are `PicardException`s thrown from
 //! `doWork`, one before any record is read and one after the whole file has been written.
 
+use std::collections::BTreeMap;
+use std::sync::Mutex;
+
 use htsjdk_bam::record::BamRecord;
 use picard_analysis::args::arg;
 use picard_analysis::bam_stream::AsRead;
 use picard_analysis::revert_sam::{
-    revert_header, revert_primary, sort_before_writing, Options, RevertError, Sanitizer, SortOrder,
+    hard_clips_unreadable, revert_header, revert_primary, sort_before_writing, Options,
+    RevertError, Sanitizer, SortOrder,
 };
 use picard_analysis::rewrite::Put;
 use picard_analysis::sort_sam::{sorting_args, Sorting};
@@ -99,6 +103,39 @@ fn validation(
 fn thrown(message: &str) -> ! {
     eprintln!("Exception in thread \"main\" picard.PicardException: {message}");
     std::process::exit(1);
+}
+
+/// `hardClippingWarnCounter`: the warnings of the hard clips that could not be read, which come in the
+/// file's order once all of it is reverted, whatever thread met them and however the run ends.
+#[derive(Default)]
+struct Unreadable(Mutex<BTreeMap<u64, String>>);
+
+impl Unreadable {
+    const MOST: usize = 100;
+
+    fn note(&self, number: u64, name: &str) {
+        let mut names = self.0.lock().expect("no thread has failed");
+        names.insert(number, name.to_string());
+        if names.len() > Unreadable::MOST {
+            names.pop_last();
+        }
+    }
+}
+
+impl Drop for Unreadable {
+    fn drop(&mut self) {
+        let names = self
+            .0
+            .get_mut()
+            .unwrap_or_else(|failed| failed.into_inner());
+        let warn = |said: &str| picard_analysis::vcf_io::log("WARNING", "RevertSam", said);
+        for name in names.values() {
+            warn(&format!("Problem with tag XB or XQ, in read {name}"));
+        }
+        if names.len() == Unreadable::MOST {
+            warn("No more such warnings will be issued, even if problem persists.");
+        }
+    }
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -249,8 +286,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // tool throws. Writing before the exit is not tidiness: a row that stopped short of the write
     // would differ from the reference on the file as well as on the message.
     let out_header = revert_header(&header, &options);
+    let unreadable = Unreadable::default();
+    let revert_one = |number: u64, record: BamRecord| {
+        if hard_clips_unreadable(&record, &options) {
+            unreadable.note(number, &record.read_name);
+        }
+        revert_primary(record, &options)
+    };
     let revert = |_: &mut (), read: &mut AsRead, out: &mut dyn Put| {
-        revert_primary(read.take_whole(), &options).map_or(Ok(()), |record| out.put(&record))
+        let reverted = revert_one(read.number, read.take_whole());
+        reverted.map_or(Ok(()), |record| out.put(&record))
     };
     // The writer sorts what it is not handed presorted, through a SortingCollection, and every
     // record is read before the output is created.
@@ -276,7 +321,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 out.pour(records, true, (), revert)?;
                 return out.finish_create_index();
             }
-            None => Box::new(records.filter_map(|record| revert_primary(record, &options).map(Ok))),
+            None => {
+                let mut numbers = 0..;
+                let numbered = move |record| (numbers.next().expect("no end"), record);
+                let reverted = records.map(numbered);
+                Box::new(reverted.filter_map(|(number, record)| revert_one(number, record).map(Ok)))
+            }
         };
 
     // `OUTPUT_BY_READGROUP`: a writer per read group, each with the single header's fields and its
@@ -322,6 +372,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     for (_, out) in outs {
         out.finish_create_index()?;
     }
+    drop(unreadable);
     if let Some(error) = error {
         eprintln!(
             "Exception in thread \"main\" {}: {}",
