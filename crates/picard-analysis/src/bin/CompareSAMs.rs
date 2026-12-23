@@ -32,7 +32,7 @@ enum Input {
 
 fn read(path: &str) -> Result<Input, Box<dyn std::error::Error + Send + Sync>> {
     let mut raw = Vec::new();
-    std::fs::File::open(path)?.read_to_end(&mut raw)?;
+    bam_stream::open_file(path)?.read_to_end(&mut raw)?;
     let raw = picard_analysis::cram_input::uncram(raw);
     if !raw.starts_with(&[0x1f, 0x8b]) {
         return Ok(Input::Text(String::from_utf8(raw)?));
@@ -57,7 +57,7 @@ fn streamed(
 ) -> Option<SamComparisonMetric> {
     for path in files {
         let mut magic = Vec::new();
-        std::fs::File::open(path)
+        bam_stream::open_file(path)
             .ok()?
             .take(2)
             .read_to_end(&mut magic)

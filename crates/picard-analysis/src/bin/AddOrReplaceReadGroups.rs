@@ -111,7 +111,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     let mut magic = Vec::new();
-    std::fs::File::open(&input)?
+    picard_analysis::bam_stream::open_file(&input)?
         .take(4)
         .read_to_end(&mut magic)?;
     // A CRAM's reader hands out plain `SAMRecord`s, as SAM text's does.

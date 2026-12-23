@@ -63,7 +63,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // `getSAMString` prints it, straight from what was read: Picard does not round-trip a BAM's
     // records through SAM text, and neither does this.
     let mut magic = Vec::new();
-    std::fs::File::open(&input)?
+    picard_analysis::bam_stream::open_file(&input)?
         .take(4)
         .read_to_end(&mut magic)?;
     let bam = magic.starts_with(&[0x1f, 0x8b]) || picard_analysis::cram_input::is_cram(&magic);

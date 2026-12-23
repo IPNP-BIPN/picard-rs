@@ -32,7 +32,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let mut magic = Vec::new();
-    std::fs::File::open(&input)?
+    picard_analysis::bam_stream::open_file(&input)?
         .take(4)
         .read_to_end(&mut magic)?;
     // `IOUtil.assertDirectoryIsWritable(OUTPUT)`, once the input is known to be readable.

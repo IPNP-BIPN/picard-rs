@@ -169,7 +169,7 @@ fn has_index(input: &str) -> bool {
 /// Whether the input is read as SAM text: neither BGZF nor CRAM, which arrives as a BAM.
 fn is_sam(input: &str) -> bool {
     let mut head = Vec::new();
-    let _ = std::fs::File::open(input).and_then(|f| f.take(4).read_to_end(&mut head));
+    let _ = crate::bam_stream::open_file(input).and_then(|f| f.take(4).read_to_end(&mut head));
     !(head.starts_with(&[0x1f, 0x8b]) || crate::cram_input::is_cram(&head))
 }
 

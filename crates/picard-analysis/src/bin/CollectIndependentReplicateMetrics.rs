@@ -456,7 +456,7 @@ fn main() {
     let filter_unpaired = args.bool("FILTER_UNPAIRED_READS", true);
 
     // doWork's checks, in its order.
-    let raw_is_bam = std::fs::File::open(&input)
+    let raw_is_bam = picard_analysis::bam_stream::open_file(&input)
         .ok()
         .and_then(|mut f| {
             let mut magic = [0u8; 2];

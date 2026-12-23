@@ -178,6 +178,7 @@ impl Input {
         // Every tool asserts this of its input before it opens it.
         crate::stream_output::check_file_is_readable(path)
             .unwrap_or_else(|e| crate::metrics_cli::thrown(&e));
+        let (named, path) = (path, &at_rest(path).map_err(InputError::Io)?);
         let mut head = Vec::new();
         File::open(path)
             .and_then(|f| f.take(4).read_to_end(&mut head))
@@ -203,7 +204,7 @@ impl Input {
             let text = String::from_utf8(raw).map_err(InputError::Utf8)?;
             let (header, mut records) = read_sam_with(&text, stringency).map_err(|e| match e {
                 ParseError::NotEnoughFields(fields) => {
-                    crate::metrics_cli::thrown(&not_enough_fields(path, &text, fields))
+                    crate::metrics_cli::thrown(&not_enough_fields(named, &text, fields))
                 }
                 e => InputError::Sam(e),
             })?;
@@ -243,7 +244,7 @@ impl Input {
     /// opened as it was the first time.
     pub fn reopen(path: &str, streamed: bool) -> Result<Input, InputError> {
         if streamed {
-            stream(path)
+            stream(&at_rest(path).map_err(InputError::Io)?)
         } else {
             Input::open(path)
         }
@@ -1463,6 +1464,46 @@ fn validate(validator: Option<&mut Validator>, record: &BamRecord, passed: bool)
     }
 }
 
+/// `path`, or where it is not a file, as `/dev/stdin` is not, the copy of what it gave: an input is
+/// opened several times, and a pipe gives its bytes once. The copies go when the process ends.
+// shortcut: the copy is on disk, in TMP_DIR; read a pipe as it comes once that is too slow or large.
+fn at_rest(path: &str) -> io::Result<String> {
+    static COPIES: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+    extern "C" fn remove() {
+        let copies = COPIES
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        copies
+            .iter()
+            .for_each(|(_, copy)| drop(std::fs::remove_file(copy)));
+    }
+    // Opened again, `/dev/stdin` goes on from where it was on macOS, a file given with `<` or not.
+    let goes_on = cfg!(target_os = "macos") && path == "/dev/stdin";
+    if !goes_on && std::fs::metadata(path)?.is_file() {
+        return Ok(path.to_string());
+    }
+    let mut copies = COPIES.lock().expect("no thread has failed");
+    if let Some((_, copy)) = copies.iter().find(|(of, _)| of == path) {
+        return Ok(copy.clone());
+    }
+    let dir = crate::sort_sam::tmp_dir(&crate::args::process());
+    let name = format!("picard-rs-input-{}-{}", std::process::id(), copies.len());
+    let copy = dir.join(name).display().to_string();
+    let mut file = File::options().write(true).create_new(true).open(&copy)?;
+    if copies.is_empty() {
+        // SAFETY: the handler takes nothing and unwinds nowhere.
+        unsafe { libc::atexit(remove) };
+    }
+    copies.push((path.to_string(), copy.clone()));
+    io::copy(&mut File::open(path)?, &mut file)?;
+    Ok(copy)
+}
+
+/// The file at `path`, which may be a pipe that [`Input::open`] is given too.
+pub fn open_file(path: &str) -> io::Result<File> {
+    File::open(at_rest(path)?)
+}
+
 /// The second pass, over a file the first has vouched for.
 fn stream(path: &str) -> Result<Input, InputError> {
     let mut stream = RecordStream::new(inflater(Blocks::new(BufReader::new(
@@ -1488,14 +1529,8 @@ fn stream(path: &str) -> Result<Input, InputError> {
 /// inflating anything; `None` when the file cannot be read. `Some(false)` is a file that
 /// [`Input::open`] refuses.
 pub fn structure_clean(path: &str) -> Option<bool> {
-    let file = File::open(path).ok()?;
+    let file = open_file(path).ok()?;
     let metadata = file.metadata().ok()?;
-    if !metadata.is_file() {
-        // A pipe has no positions to skip to.
-        let mut blocks = Blocks::new(BufReader::new(file));
-        io::copy(&mut blocks, &mut io::sink()).ok()?;
-        return Some(!blocks.damaged);
-    }
     // Those checks read the block headers only, so the blocks' bodies stay on the disk, to be read
     // once, by the pass that inflates them.
     let length = metadata.len();
@@ -1533,7 +1568,7 @@ pub(crate) fn block_length(h: &[u8]) -> Option<usize> {
 /// The whole-file read, for a BAM the first pass could not vouch for.
 fn whole(path: &str) -> Result<Input, InputError> {
     let mut raw = Vec::new();
-    File::open(path)
+    open_file(path)
         .and_then(|mut f| f.read_to_end(&mut raw))
         .map_err(InputError::Io)?;
     let raw = crate::cram_input::uncram(raw);
@@ -1555,7 +1590,7 @@ fn whole(path: &str) -> Result<Input, InputError> {
 /// anything else, which the caller answers by reading the file whole, as before. Holds no more
 /// than the header and a few blocks, for a tool that only needs the header and copies the blocks.
 pub fn header_if_clean(path: &str) -> Option<SamHeader> {
-    let file = File::open(path).ok()?;
+    let file = open_file(path).ok()?;
     let mut stream = RecordStream::new(inflater(Blocks::new(BufReader::new(file))));
     let header = stream.header().ok()?;
     let mut inflater = stream.into_inner();
@@ -1641,7 +1676,7 @@ fn read_up_to(inner: &mut impl Read, out: &mut Vec<u8>, n: usize) -> io::Result<
 /// htsjdk. `None` when the header itself does not read, for the caller's whole-file read to give
 /// the refusal it gave.
 pub fn header_only(path: &str) -> Option<SamHeader> {
-    let file = File::open(path).ok()?;
+    let file = open_file(path).ok()?;
     RecordStream::new(BufReader::new(htsjdk_bgzf::BgzfReader::new(
         BufReader::new(file),
     )))

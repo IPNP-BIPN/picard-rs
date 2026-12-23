@@ -297,7 +297,7 @@ fn unqueryable(file: &str, index_map: &[(String, String)]) -> bool {
         return false;
     }
     let mut head = [0u8; 4];
-    let read = std::fs::File::open(file)
+    let read = crate::bam_stream::open_file(file)
         .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut head))
         .is_ok();
     let is_cram = read && crate::cram_input::is_cram(&head);

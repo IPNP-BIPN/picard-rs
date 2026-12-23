@@ -63,7 +63,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     check_file_is_readable(&input).unwrap_or_else(|e| thrown(&e));
     check_file_is_writable(&output).unwrap_or_else(|e| thrown(&e));
     let mut head = Vec::new();
-    std::fs::File::open(&input)?
+    picard_analysis::bam_stream::open_file(&input)?
         .take(4)
         .read_to_end(&mut head)?;
     // Nothing is written until every record is read.
@@ -214,7 +214,9 @@ struct BamStream {
 impl BamStream {
     fn open(path: &str) -> Result<(SamHeader, BamStream), Box<dyn std::error::Error>> {
         let mut stream = BamStream {
-            bgzf: BgzfReader::new(BufReader::new(std::fs::File::open(path)?)),
+            bgzf: BgzfReader::new(BufReader::new(picard_analysis::bam_stream::open_file(
+                path,
+            )?)),
             buf: Vec::new(),
             pos: 0,
             eof: false,
