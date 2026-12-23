@@ -19,9 +19,9 @@
 //! `INCLUDE_NON_PRIMARY_ALIGNMENTS`, and a vendor-failed read unless `INCLUDE_NON_PF_READS`, both
 //! off by default.
 
+use crate::base_class::reverse_complement;
 use htsjdk_bam::fastq::{phred_to_fastq, write_record, FastqRecord};
 use htsjdk_bam::record::BamRecord;
-use htsjdk_bam::sequence::reverse_complement;
 
 const READ_PAIRED: u16 = 0x1;
 const READ_NEGATIVE_STRAND: u16 = 0x10;

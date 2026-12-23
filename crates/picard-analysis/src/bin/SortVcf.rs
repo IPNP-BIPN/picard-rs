@@ -16,6 +16,7 @@
 use htsjdk_vcf::header::VcfHeader;
 use htsjdk_vcf::merge::{smart_merge_headers, Source};
 use picard_analysis::args::arg;
+use picard_analysis::fasta_records::places;
 use picard_analysis::liftover_vcf::LineSpool;
 use picard_analysis::sort_sam::DEFAULT_MAX_RECORDS_IN_RAM;
 use picard_analysis::sort_vcf::{smart_merge_header_lines, UNKNOWN_CONTIG};
@@ -23,6 +24,9 @@ use picard_analysis::vcf_io::{
     assert_same_dictionary, die, fail_all, header_dictionary, is_bcf, parse_sam_dictionary,
     sample_names_in_order, set_sequence_dictionary, thrown, Kept, VcfReader, VcfWriter,
 };
+
+/// In place of an input's index: the line held is the one to write.
+const RAW: u32 = u32::MAX;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     picard_analysis::argument_check::check("SortVcf");
@@ -140,35 +144,39 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     header.samples = sample_list;
 
     let output_dictionary = header_dictionary(&header).unwrap_or_default();
-    let contigs: Vec<String> = output_dictionary.iter().map(|s| s.name.clone()).collect();
+    let contigs = places(output_dictionary.iter().map(|s| &s.name));
     // `sortInputs`: every input's records, in input order, into one `SortingCollection` that
     // spills past MAX_RECORDS_IN_RAM. A text record is held as its line, decoded again on its way
     // out; a BCF record, which the reader holds whole already, is held whole and spooled by index.
     let mut spool = LineSpool::new(true, max_records_in_ram, tmp_dir);
     let mut whole: Vec<Option<Kept>> = Vec::new();
     let (mut count, mut unknown_contig) = (0usize, false);
-    // Into a text output, a site no column of which changes is read and written raw.
-    let raw = !is_bcf(&output);
+    // Into a text output, a line no column of which changes is held as it will be written.
     for (input, vcf) in files.iter_mut().enumerate() {
-        if raw {
-            vcf.raw_sites();
+        if !is_bcf(&output) {
+            vcf.raw_lines(&header);
         }
         while let Some(record) = vcf.try_next() {
             let record = record.unwrap_or_else(|exception| die(&exception));
             let variant = &record.variant;
-            let contig = contigs.iter().position(|c| *c == variant.contig);
+            let contig = contigs.get(variant.contig.as_str()).copied();
             unknown_contig |= contig.is_none();
             count += 1;
             let start = variant.start;
-            let mut held = (input as u32).to_le_bytes().to_vec();
+            let contig = contig.unwrap_or(0) as u32;
+            if let Some(line) = &record.raw {
+                let (raw, stop) = (RAW.to_le_bytes(), variant.stop.to_le_bytes());
+                spool.add(contig, start, &[&raw, &stop, line.as_bytes()])?;
+                continue;
+            }
+            let input = (input as u32).to_le_bytes();
             match vcf.keep(record) {
-                Kept::Line(line) => held.extend_from_slice(&line),
+                Kept::Line(line) => spool.add(contig, start, &[&input, &line])?,
                 record => {
-                    held.extend_from_slice(&whole.len().to_le_bytes());
+                    spool.add(contig, start, &[&input, &whole.len().to_le_bytes()])?;
                     whole.push(Some(record));
                 }
             }
-            spool.add(contig.unwrap_or(0) as u32, start, &held)?;
         }
     }
     // A record on a contig the dictionary lacks fails any comparison, as in `sort_records`.
@@ -189,30 +197,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .iter()
         .map(htsjdk_vcf::record_parse::InfoTypes::new)
         .collect();
-    let raw_types: Vec<_> = headers
-        .iter()
-        .map(picard_analysis::vcf_io::RawTypes::new)
-        .collect();
-    for held in spool.into_lines()? {
-        let held = held?;
-        let input = u32::from_le_bytes(held[..4].try_into().expect("four bytes")) as usize;
+    let mut lines = spool.into_lines()?;
+    while let Some(held) = lines.next_line()? {
+        let input = u32::from_le_bytes(held[..4].try_into().expect("four bytes"));
+        if input == RAW {
+            let stop = i64::from_le_bytes(held[4..12].try_into().expect("eight bytes"));
+            let line = std::str::from_utf8(&held[12..]).expect("a line held as text");
+            writer.add_line(line, stop).or_else(thrown)?;
+            continue;
+        }
+        let input = input as usize;
         let kept = if !is_bcf(&inputs[input]) {
             Kept::Line(held[4..].into())
         } else {
             let at = usize::from_le_bytes(held[4..].try_into().expect("an index"));
             whole[at].take().expect("each held once")
         };
-        // shortcut: raw only for an input without samples, whose line has no genotype block to
-        // keep lazy; one with samples is decoded again, as the reader's own raw path would.
-        let raw_line = match &kept {
-            Kept::Line(line) if raw && headers[input].samples.is_empty() => {
-                std::str::from_utf8(line).ok().and_then(|text| {
-                    picard_analysis::vcf_io::raw_record(text, &headers[input], &raw_types[input])
-                })
-            }
-            _ => None,
-        };
-        let record = raw_line.unwrap_or_else(|| files[input].restore(kept, &info_types[input]));
+        let record = files[input].restore(kept, &info_types[input]);
         writer.add(&record).or_else(thrown)?;
     }
     writer.finish().or_else(thrown)?;

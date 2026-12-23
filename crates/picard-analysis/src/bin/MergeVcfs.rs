@@ -141,6 +141,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut writer =
         VcfWriter::create(&output, &header, index_dictionary, MissingFields::default())
             .unwrap_or_else(|error| fail_all(&mut files, &error.exception()));
+    // The order is by contig and start: a text output copies each line as read.
+    if !picard_analysis::vcf_io::is_bcf(&output) {
+        for vcf in &mut files {
+            vcf.raw_lines(&header);
+        }
+    }
     let comparator = comparator.expect("at least one input");
     let inputs = files.len();
     let files = std::cell::RefCell::new(files);

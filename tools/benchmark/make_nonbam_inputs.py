@@ -138,8 +138,9 @@ write("verifyidintensity.txt", ["ID\t%Mix\t\tLLK\t\tLLK0\t\n", "-" * 65 + "\n"] 
 
 # FASTQ from the benchmark's queryname BAM.
 if not (N / "reads.fq").exists() or (N / "reads.fq").stat().st_size == 0:
-    subprocess.run(f"samtools fastq -@4 -F 0x900 -1 {N}/r1.fq -2 {N}/r2.fq -0 {N}/reads.fq "
-                   f"-s /dev/null {B}/qname.bam", shell=True, check=True, stderr=subprocess.DEVNULL)
+    subprocess.run(["samtools", "fastq", "-@4", "-F", "0x900", "-1", N / "r1.fq", "-2", N / "r2.fq",
+                    "-0", N / "reads.fq", "-s", "/dev/null", B / "qname.bam"],
+                   check=True, stderr=subprocess.DEVNULL)
 
 # An Illumina run: one lane, two tiles of 200,000 clusters, 25T8B25T, on the corpus's layout
 # (tools/coverage/MakeIlluminaCoverageFixtures.java): BCLs per cycle, filter and locs per tile,

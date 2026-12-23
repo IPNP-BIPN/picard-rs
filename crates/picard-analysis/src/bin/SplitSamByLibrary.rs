@@ -77,15 +77,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let mut unknown = None;
         // A BAM input's records are written back from the bytes they were read from; a SAM one's
         // are re-encoded, as the text always was.
-        for record in records {
-            match libraries.route(&record) {
-                Some(index) => outputs[index].write(&record)?,
+        let to_bam = outputs.iter().all(Output::takes_encoded);
+        let mut records = records
+            .keeping_tags(&[b"RG"])
+            .without_sequences()
+            .lend_encoded(to_bam);
+        while let Some(mut read) = records.next_encoded() {
+            match libraries.route(read.record) {
+                Some(index) => outputs[index].write_as_read(&mut read)?,
                 None => {
                     if unknown.is_none() {
                         let path = path_of("unknown");
                         unknown = Some(Output::create(&path, &libraries.unknown, false)?);
                     }
-                    unknown.as_mut().expect("opened").write(&record)?
+                    unknown.as_mut().expect("opened").write_as_read(&mut read)?
                 }
             }
         }

@@ -11,13 +11,11 @@
 //! `picard.sam.markduplicates.util.ReadEndsForMarkDuplicates.isSingleEndReadKnownFragment` and
 //! `picard.sam.FlowBasedDuplicationMetrics` in Picard 3.5.0.
 
-use std::io;
-
 use htsjdk_bam::header::SamHeader;
 use htsjdk_bam::record::BamRecord;
 use htsjdk_bam::tag::{Tag, TagValue};
 
-use crate::{best, ReadEnds, Span};
+use crate::{best, Packed, Span};
 
 /// `END_INSIGNIFICANT_VALUE`: the end coordinate of a read that says nothing of its fragment's.
 const INSIGNIFICANT: i32 = 0;
@@ -239,64 +237,86 @@ impl FlowArguments {
         Ok(sum)
     }
 
-    /// `generateDuplicateIndexes` over the fragments in `ReadEndsMDComparator`'s order: the index in
-    /// the file of every duplicate.
-    pub(crate) fn duplicates(
-        &self,
-        fragments: impl Iterator<Item = io::Result<Vec<ReadEnds>>>,
-    ) -> io::Result<Vec<usize>> {
-        let mut duplicates = Vec::new();
-        let mut set: Vec<ReadEnds> = Vec::new();
-        // `firstOfNextChunk`, as its place in the set, and the least and greatest start and end
-        // coordinates of the set.
-        let mut first = 0;
-        let (mut starts, mut ends) = (EMPTY, EMPTY);
-        let mut close = |set: &[ReadEnds]| {
-            if !set.is_empty() {
-                let keeper = best(set);
-                let others = set.iter().enumerate().filter(|(i, _)| *i != keeper);
-                duplicates.extend(others.map(|(_, end)| end.read1_index_in_file));
-            }
-        };
-        for chunk in fragments {
-            for next in chunk? {
-                let known = next.read2_coordinate != INSIGNIFICANT;
-                let joins = set.get(first).is_some_and(|first| {
-                    first.library == next.library
-                        && first.barcode == next.barcode
-                        && first.read1_reference_index == next.read1_reference_index
-                        && first.orientation == next.orientation
-                        && within(
-                            starts,
-                            next.read1_coordinate,
-                            self.unpaired_start_uncertainty,
-                        )
-                        && (first.read2_coordinate == INSIGNIFICANT
-                            || !known
-                            || within(ends, next.read2_coordinate, self.unpaired_end_uncertainty))
-                });
-                if !joins {
-                    close(&set);
-                    set.clear();
-                    first = 0;
-                    starts = (next.read1_coordinate, next.read1_coordinate);
-                    ends = if known {
-                        (next.read2_coordinate, next.read2_coordinate)
-                    } else {
-                        EMPTY
-                    };
-                } else if known {
-                    starts = widened(starts, next.read1_coordinate);
-                    ends = widened(ends, next.read2_coordinate);
-                    if set[first].read2_coordinate == INSIGNIFICANT {
-                        first = set.len();
-                    }
-                }
-                set.push(next);
+    /// `generateDuplicateIndexes` over the fragments, given in `ReadEndsMDComparator`'s order.
+    pub(crate) fn sets(&self) -> Sets<'_> {
+        Sets {
+            flow: self,
+            duplicates: Vec::new(),
+            set: Vec::new(),
+            first: 0,
+            starts: EMPTY,
+            ends: EMPTY,
+        }
+    }
+}
+
+/// The sets among the fragments, one of which is open.
+pub(crate) struct Sets<'f> {
+    flow: &'f FlowArguments,
+    /// The index in the file of every duplicate of those that are closed.
+    duplicates: Vec<usize>,
+    set: Vec<Packed>,
+    /// `firstOfNextChunk`, as its place in the set.
+    first: usize,
+    /// The least and greatest start and end coordinates of the set.
+    starts: (i32, i32),
+    ends: (i32, i32),
+}
+
+impl Sets<'_> {
+    pub(crate) fn push(&mut self, next: Packed) {
+        let flow = self.flow;
+        let known = next.read2_coordinate != INSIGNIFICANT;
+        let joins = self.set.get(self.first).is_some_and(|first| {
+            first.library == next.library
+                && first.barcode == next.barcode
+                && first.read1_reference_index == next.read1_reference_index
+                && first.orientation == next.orientation
+                && within(
+                    self.starts,
+                    next.read1_coordinate,
+                    flow.unpaired_start_uncertainty,
+                )
+                && (first.read2_coordinate == INSIGNIFICANT
+                    || !known
+                    || within(
+                        self.ends,
+                        next.read2_coordinate,
+                        flow.unpaired_end_uncertainty,
+                    ))
+        });
+        if !joins {
+            self.close();
+            self.first = 0;
+            self.starts = (next.read1_coordinate, next.read1_coordinate);
+            self.ends = if known {
+                (next.read2_coordinate, next.read2_coordinate)
+            } else {
+                EMPTY
+            };
+        } else if known {
+            self.starts = widened(self.starts, next.read1_coordinate);
+            self.ends = widened(self.ends, next.read2_coordinate);
+            if self.set[self.first].read2_coordinate == INSIGNIFICANT {
+                self.first = self.set.len();
             }
         }
-        close(&set);
-        Ok(duplicates)
+        self.set.push(next);
+    }
+
+    fn close(&mut self) {
+        if !self.set.is_empty() {
+            let keeper = best(&self.set);
+            let others = self.set.drain(..).enumerate().filter(|(i, _)| *i != keeper);
+            self.duplicates
+                .extend(others.map(|(_, end)| end.read1_index_in_file));
+        }
+    }
+
+    /// The index in the file of every duplicate.
+    pub(crate) fn finish(mut self) -> Vec<usize> {
+        self.close();
+        self.duplicates
     }
 }
 
@@ -373,7 +393,7 @@ fn flow_order<'h>(header: &'h SamHeader, record: &BamRecord) -> Option<&'h str> 
             header
                 .read_groups
                 .iter()
-                .find(|group| Some(group.id.as_str()) == id)
+                .rfind(|group| Some(group.id.as_str()) == id)
         })
         .and_then(order)
         .or_else(|| header.read_groups.iter().find_map(order))

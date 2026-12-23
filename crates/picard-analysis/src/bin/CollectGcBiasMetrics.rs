@@ -17,13 +17,37 @@
 //! (`r_charts`). The reference ignores R's exit status, so a chart that fails (an empty summary)
 //! does not fail the run, and the port's run does not either.
 
-use htsjdk_bam::fasta::read_fasta_file;
+use htsjdk_bam::header::SamHeader;
+use picard_analysis::bam_stream::AsRead;
+use picard_analysis::fasta_records::{Reference, Spots};
 use picard_analysis::gc_bias_collector::{GcBiasCollector, Level, Options};
-use picard_analysis::metrics_cli::{
-    check_coordinate_sorted, fail, open_input, thrown, Args, ReferenceWalker,
-};
+use picard_analysis::metrics_cli::{check_coordinate_sorted, fail, open_input_to_fold, Args};
+use picard_analysis::single_pass_driver::{tally, Tally};
 
 const TOOL: &str = "CollectGcBiasMetrics";
+
+/// What is collected of some of the records, and the reference they are compared with.
+#[derive(Clone)]
+struct Part<'r> {
+    collector: GcBiasCollector,
+    contigs: Spots<'r>,
+    margin: usize,
+}
+
+impl Tally for Part<'_> {
+    fn accept(&mut self, header: &SamHeader, read: &AsRead) -> Result<(), String> {
+        let bases = self.contigs.under(read.record, self.margin);
+        self.collector.accept(header, read.record, bases)
+    }
+
+    fn merge(&mut self, other: Self) {
+        self.collector.merge(other.collector);
+    }
+
+    fn in_any_order(&self, read: &AsRead) -> bool {
+        GcBiasCollector::in_any_order(read.record)
+    }
+}
 
 fn main() {
     picard_analysis::argument_check::check("CollectGcBiasMetrics");
@@ -70,14 +94,17 @@ fn main() {
         }
     }
 
-    let (header, records) = open_input(&input).into_parts();
+    // A run that is not split by read group has no use for a read's own.
+    let split = levels.iter().any(|level| *level != Level::AllReads);
+    let (header, records) = open_input_to_fold(&input)
+        .keeping_tags(if split { &[b"RG"] } else { &[] })
+        .into_parts();
     picard_analysis::metrics_cli::check_reference_dictionary(&input, &header, Some(&reference));
-    let contigs = read_fasta_file(&reference).unwrap_or_else(|e| fail(&format!("{e:?}")));
+    let contigs = Reference::open(&reference).unwrap_or_else(|e| fail(&format!("{e:?}")));
     check_coordinate_sorted(&input, &header, assume_sorted);
 
     // setup.
-    let bases: Vec<&[u8]> = contigs.iter().map(|c| c.bases.as_slice()).collect();
-    let mut collector = GcBiasCollector::new(
+    let collector = GcBiasCollector::new(
         &Options {
             levels,
             window,
@@ -85,26 +112,16 @@ fn main() {
             ignore_duplicates,
         },
         &header,
-        &bases,
+        Some(&contigs),
     );
 
-    let mut walker = ReferenceWalker::default();
-    let mut count = 0i64;
-    for record in records {
-        let record = &record;
-        let mut reference_bases: Option<&[u8]> = None;
-        if record.reference_index != -1 {
-            walker.get(record.reference_index);
-            reference_bases = Some(&contigs[record.reference_index as usize].bases);
-        }
-        if let Err(e) = collector.accept(&header, record, reference_bases) {
-            thrown(&e);
-        }
-        count += 1;
-        if stop_after > 0 && count >= stop_after {
-            break;
-        }
-    }
+    let new = Part {
+        collector,
+        contigs: contigs.spots(),
+        // As far off a read as its window starts, and that window's length.
+        margin: window.max(0) as usize + 1,
+    };
+    let collector = tally(&header, records, true, stop_after, new).collector;
 
     let (details_file, summary_file) =
         collector.files(&picard_analysis::command_line::default_headers(TOOL));

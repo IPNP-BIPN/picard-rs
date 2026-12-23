@@ -118,7 +118,7 @@ fn every_metrics_file_matches_picards() {
         let mut collector = GroupCollector::new(Options::default());
         for record in reader {
             let rec = record.unwrap_or_else(|e| panic!("{name}: {e:?}"));
-            collector.accept(&rec, Some(reference.as_bytes()));
+            collector.accept(&rec, Some(reference.as_bytes().into()));
         }
         collector.finish().unwrap_or_else(|e| panic!("{name}: {e}"));
 

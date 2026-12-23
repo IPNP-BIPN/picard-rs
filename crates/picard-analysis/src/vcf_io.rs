@@ -35,14 +35,13 @@
 //! Anything that touches the genotypes decodes them (`MakeSitesOnlyVcf`'s `subsetToSamples`), and a
 //! decoded record is re-encoded whatever the sample order was.
 
-use std::collections::HashSet;
-
 use htsjdk_vcf::encoder::{EncodeError, MissingFields, VcfEncoder};
 use htsjdk_vcf::genotype_parse::VcfGenotypeSource;
 use htsjdk_vcf::header::{HeaderLine, VcfHeader};
+use htsjdk_vcf::header_parse::VcfVersion;
 use htsjdk_vcf::reader::{read_vcf, GenotypeParsing, ReadFailure, VcfFile};
 use htsjdk_vcf::record_parse::{split_condensed, NUM_STANDARD_FIELDS};
-use htsjdk_vcf::variant::VariantContext;
+use htsjdk_vcf::variant::{format_vcf_double, Genotype, VariantContext};
 
 /// One record as the codec hands it over: decoded, plus the block it would copy if nothing decodes
 /// it first.
@@ -56,11 +55,14 @@ pub struct Record {
     /// and whose attributes are already in the order the record iterates them. A BCF writer runs
     /// `fullyDecode` on any other record first, and that decides the INFO order it writes.
     pub fully_decoded: bool,
-    /// The eight site columns as the line had them, when [`raw_sites`] proved the encoder would
-    /// write them back byte for byte; the context then carries no INFO attributes. Only a reader
-    /// asked with [`VcfReader::raw_sites`] makes one, for a tool that neither reads INFO nor
-    /// changes a site column.
-    pub raw_sites: Option<String>,
+    /// The whole line as the encoder would write it, when [`raw_record`] proved what that is
+    /// without decoding it; the context then carries no INFO attributes and no genotypes. Only a
+    /// reader asked with [`VcfReader::raw_lines`] makes one, for a tool that neither reads INFO or
+    /// the genotypes nor changes a column.
+    pub raw: Option<String>,
+    /// INFO and the columns after it, of a record read by [`VcfReader::raw_calls`] without being
+    /// decoded: see [`Record::calls`].
+    pub calls: Option<String>,
 }
 
 impl Record {
@@ -69,6 +71,90 @@ impl Record {
     pub fn decode(&mut self) {
         self.lazy_genotypes = None;
     }
+
+    /// What the line has for INFO and the samples, when [`VcfReader::raw_calls`] read it; `None`
+    /// for a record that was decoded, whose context has both.
+    pub fn calls(&self) -> Option<RawCalls<'_>> {
+        let columns = self.calls.as_deref()?;
+        let (info, block) = cut(columns, b'\t').unzip();
+        Some(RawCalls {
+            info: info.unwrap_or(columns),
+            block: block.and_then(|block| cut(block, b'\t')),
+        })
+    }
+}
+
+/// See [`Record::calls`].
+#[derive(Clone, Copy)]
+pub struct RawCalls<'a> {
+    info: &'a str,
+    /// FORMAT, and the samples' columns.
+    block: Option<(&'a str, &'a str)>,
+}
+
+impl<'a> RawCalls<'a> {
+    /// The text of an INFO value; of a key written twice the last, which the codec's map keeps.
+    pub fn info(self, key: &str) -> Option<&'a str> {
+        let values = fields(self.info, b';').filter_map(|field| match field.strip_prefix(key)? {
+            "" => Some("true"),
+            value => value.strip_prefix('='),
+        });
+        values.last()
+    }
+
+    /// Each sample's call, in the header's order.
+    pub fn samples(self) -> impl Iterator<Item = RawCall<'a>> {
+        let block = self.block.into_iter();
+        block.flat_map(|(keys, samples)| {
+            fields(samples, b'\t').map(move |values| RawCall { keys, values })
+        })
+    }
+}
+
+/// One sample's call off a line, whose values [`genotypes_as_encoded`] has looked at.
+#[derive(Clone, Copy)]
+pub struct RawCall<'a> {
+    keys: &'a str,
+    values: &'a str,
+}
+
+impl<'a> RawCall<'a> {
+    /// Each FORMAT key with its value. A missing one is left out, as the codec does, but for GT.
+    pub fn fields(self) -> impl Iterator<Item = (&'a str, &'a str)> {
+        let fields = short_fields(self.keys, b':').zip(short_fields(self.values, b':'));
+        fields.filter(|&(key, value)| value != "." || key == "GT")
+    }
+
+    /// The call at `site` as the codec decodes it, `header` being the file's with this sample alone.
+    pub fn decode(
+        self,
+        site: &VariantContext,
+        header: &VcfHeader,
+        version: VcfVersion,
+    ) -> Vec<Genotype> {
+        use htsjdk_vcf::genotype_parse::{parse_genotypes, GenotypeContext};
+        let context = GenotypeContext {
+            line: "",
+            header,
+            version,
+            contig: &site.contig,
+            pos: site.start,
+            line_number: 0,
+        };
+        let block = format!("{}\t{}", self.keys, self.values);
+        parse_genotypes(&block, &site.alleles, &context).expect("a call the grammar proved")
+    }
+}
+
+/// The alleles a [`RawCall`]'s GT names, by their place in the record; `None` for a no-call.
+pub fn allele_indices(gt: &str) -> impl Iterator<Item = Option<usize>> + '_ {
+    gt.split(['/', '|']).map(|index| index.parse().ok())
+}
+
+/// The numbers of a [`RawCall`]'s AD or PL.
+pub fn whole_numbers(list: &str) -> Vec<i32> {
+    let numbers = short_fields(list, b',').map(|number| number.parse());
+    numbers.collect::<Result<_, _>>().expect("whole numbers")
 }
 
 /// A whole file, read by `VCFFileReader(file, false)` and iterated.
@@ -126,7 +212,8 @@ pub fn read_lazy(text: &str) -> Result<LazyVcf, ReadFailure> {
                 variant: variant.clone(),
                 lazy_genotypes,
                 fully_decoded: false,
-                raw_sites: None,
+                raw: None,
+                calls: None,
             }
         })
         .collect();
@@ -192,11 +279,6 @@ pub fn encode_exception(error: &EncodeError) -> String {
 struct Encoders {
     full: VcfEncoder<'static>,
     sites: VcfEncoder<'static>,
-    /// The INFO and FILTER ids the header declares, which a raw site is checked against as the
-    /// encoder checks a decoded one; `None` when missing fields are allowed.
-    declared: Option<(HashSet<String>, HashSet<String>)>,
-    /// Whether the header has samples, whose columns a raw site without a block cannot supply.
-    samples: bool,
 }
 
 impl Encoders {
@@ -210,91 +292,28 @@ impl Encoders {
             lines: header.lines.clone(),
             samples: Vec::new(),
         }));
-        let declared = (missing == MissingFields::Refuse).then(|| {
-            let (mut info, mut filters) = (HashSet::new(), HashSet::new());
-            // The shapes `VcfEncoder::new` collects, both FILTER shapes included.
-            for line in &header.lines {
-                match line {
-                    HeaderLine::Compound { key, id, .. } if key == "INFO" => {
-                        info.insert(id.clone());
-                    }
-                    HeaderLine::Filter { id, .. } => {
-                        filters.insert(id.clone());
-                    }
-                    HeaderLine::Structured { key, fields } if key == "FILTER" => {
-                        for (name, value) in fields {
-                            if name == "ID" {
-                                filters.insert(value.clone());
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            (info, filters)
-        });
         Self {
             full: VcfEncoder::new(full).with_missing_fields(missing),
             sites: VcfEncoder::new(sites).with_missing_fields(missing),
-            declared,
-            samples: !header.samples.is_empty(),
         }
-    }
-
-    /// A raw site's line: its columns as read, after the header check the encoder makes, FILTER
-    /// in the line's order and then INFO in its (sorted) order.
-    fn encode_raw(&self, record: &Record, site: &str, out: &mut String) -> Result<(), EncodeError> {
-        assert!(
-            !site.is_empty(),
-            "a record read by raw_positions is not written"
-        );
-        if let Some((info_ids, filter_ids)) = &self.declared {
-            let mut columns = site.splitn(NUM_STANDARD_FIELDS, '\t').skip(6);
-            let (filter, info) = (columns.next().unwrap_or("."), columns.next().unwrap_or("."));
-            let missing = |key: &str, field: &'static str| EncodeError::MissingFromHeader {
-                key: key.to_string(),
-                field,
-                contig: record.variant.contig.clone(),
-                start: record.variant.start,
-            };
-            if filter != "." && filter != "PASS" {
-                if let Some(f) = filter.split(';').find(|f| !filter_ids.contains(*f)) {
-                    return Err(missing(f, "FILTER"));
-                }
-            }
-            if info != "." {
-                let key = |field: &'_ str| {
-                    field
-                        .split_once('=')
-                        .map_or(field, |(key, _)| key)
-                        .to_string()
-                };
-                if let Some(k) = info.split(';').map(key).find(|k| !info_ids.contains(k)) {
-                    return Err(missing(&k, "INFO"));
-                }
-            }
-        }
-        out.push_str(site);
-        match &record.lazy_genotypes {
-            Some(block) => {
-                out.push('\t');
-                out.push_str(block);
-            }
-            None => assert!(
-                record.variant.genotypes.is_empty() && !self.samples,
-                "a raw site whose genotypes were decoded"
-            ),
-        }
-        out.push('\n');
-        Ok(())
     }
 
     /// One record's line, newline included, appended to `out`.
     fn encode(&self, record: &Record, out: &mut String) -> Result<(), EncodeError> {
-        if let Some(site) = &record.raw_sites {
-            return self.encode_raw(record, site, out);
+        if let Some(line) = &record.raw {
+            assert!(
+                !line.is_empty(),
+                "a record read by raw_positions is not written"
+            );
+            out.push_str(line);
+            out.push('\n');
+            return Ok(());
         }
         match &record.lazy_genotypes {
+            // Still as read, the block is copied by the encoder itself.
+            Some(block) if record.variant.genotypes.unparsed() == Some(block) => {
+                self.sites.encode_into(&record.variant, out)?
+            }
             Some(block) => {
                 let mut site = record.variant.clone();
                 site.genotypes = Default::default();
@@ -788,7 +807,9 @@ impl VcfWriter {
     pub fn add(&mut self, record: &Record) -> Result<(), WriteError> {
         // Anything but a copied block encodes the genotypes, which is when a deferred one is
         // refused, before the record reaches the index or the file.
-        if record.lazy_genotypes.is_none() || matches!(self.sink, Sink::Bcf { .. }) {
+        if (record.lazy_genotypes.is_none() && record.raw.is_none())
+            || matches!(self.sink, Sink::Bcf { .. })
+        {
             record
                 .variant
                 .genotypes
@@ -798,6 +819,26 @@ impl VcfWriter {
         let at = self.position()?;
         self.index(record, at)?;
         self.write(record)
+    }
+
+    /// [`VcfWriter::add`] of a [`Record::raw`] line held without its record, which ended at `stop`.
+    pub fn add_line(&mut self, line: &str, stop: i64) -> Result<(), WriteError> {
+        let mut columns = line.splitn(3, '\t');
+        let (contig, start) = (
+            columns.next(),
+            columns.next().and_then(|at| at.parse().ok()),
+        );
+        let at = self.position()?;
+        self.index_at(
+            contig.expect("a line"),
+            start.expect("its position"),
+            stop,
+            at,
+        )?;
+        self.line.clear();
+        self.line.push_str(line);
+        self.line.push('\n');
+        self.write_line()
     }
 
     /// Where the next record starts: a byte count, or the BGZF virtual offset.
@@ -812,13 +853,23 @@ impl VcfWriter {
     /// builder can hand one tabix creator to two writers.
     pub fn index(&mut self, record: &Record, position: u64) -> Result<(), WriteError> {
         let variant = &record.variant;
+        self.index_at(&variant.contig, variant.start, variant.stop, position)
+    }
+
+    fn index_at(
+        &mut self,
+        contig: &str,
+        start: i64,
+        stop: i64,
+        position: u64,
+    ) -> Result<(), WriteError> {
         match &mut self.index {
             Index::None => {}
             Index::Tribble { creator, .. } => creator.add_feature(
                 &htsjdk_tribble::index_write::Feature {
-                    contig: variant.contig.clone(),
-                    start: variant.start as i32,
-                    end: variant.stop as i32,
+                    contig: contig.to_string(),
+                    start: start as i32,
+                    end: stop as i32,
                 },
                 position as i64,
             ),
@@ -829,19 +880,19 @@ impl VcfWriter {
             } => {
                 // `sequenceDictionary.getSequence(name).getSequenceLength()` when a new contig
                 // opens, which throws on a contig the dictionary lacks.
-                let sequence_length = match lengths.get(&variant.contig) {
+                let sequence_length = match lengths.get(contig) {
                     None if !dictionary.is_empty() => {
                         return Err(WriteError::Exception(MISSING_SEQUENCE.to_string()))
                     }
                     length => length.copied().unwrap_or(0),
                 };
                 let feature = htsjdk_tribble::tabix::FeatureRef {
-                    contig: &variant.contig,
-                    start: variant.start as i32,
-                    end: variant.stop as i32,
+                    contig,
+                    start: start as i32,
+                    end: stop as i32,
                     // `VariantContext.toString()`, which only the contig-out-of-order refusal
                     // quotes and which this port does not reproduce.
-                    description: &variant.contig,
+                    description: contig,
                     sequence_length,
                 };
                 creator
@@ -862,17 +913,10 @@ impl VcfWriter {
     /// or the encoder's refusal, and its bytes written.
     pub fn write(&mut self, record: &Record) -> Result<(), WriteError> {
         match &mut self.sink {
-            Sink::Text { out, at } => {
+            Sink::Text { .. } | Sink::Bgzf(_) => {
                 self.line.clear();
                 self.encoders.encode(record, &mut self.line)?;
-                let bytes = latin1(&self.line);
-                out.write(&bytes)?;
-                *at += bytes.len() as u64;
-            }
-            Sink::Bgzf(bgzf) => {
-                self.line.clear();
-                self.encoders.encode(record, &mut self.line)?;
-                std::io::Write::write_all(bgzf, &latin1(&self.line))?;
+                self.write_line()?;
             }
             Sink::Bcf {
                 out,
@@ -882,8 +926,8 @@ impl VcfWriter {
             } => {
                 use htsjdk_vcf::bcf2::writer::Origin;
                 assert!(
-                    record.raw_sites.is_none(),
-                    "a raw site has no INFO to write as BCF"
+                    record.raw.is_none(),
+                    "a raw line has no INFO to write as BCF"
                 );
                 let origin = if record.fully_decoded {
                     Origin::Bcf2Codec
@@ -903,6 +947,20 @@ impl VcfWriter {
                 }
                 *at += encoded.len() as u64;
             }
+        }
+        Ok(())
+    }
+
+    /// The text line encoded, written.
+    fn write_line(&mut self) -> Result<(), WriteError> {
+        let bytes = latin1(&self.line);
+        match &mut self.sink {
+            Sink::Text { out, at } => {
+                out.write(&bytes)?;
+                *at += bytes.len() as u64;
+            }
+            Sink::Bgzf(bgzf) => std::io::Write::write_all(bgzf, &bytes)?,
+            Sink::Bcf { .. } => unreachable!("a BCF record is not a line"),
         }
         Ok(())
     }
@@ -1061,7 +1119,7 @@ pub fn read_to_string(path: &str) -> std::io::Result<String> {
         bytes
     };
     // htsjdk's readers replace what does not decode; see `utf8_at`.
-    Ok(String::from_utf8_lossy(&bytes).into_owned())
+    Ok(String::from_utf8(bytes).unwrap_or_else(|e| lossy(e.as_bytes()).into_owned()))
 }
 
 /// A VCF's text, inflated when the file is gzip, which `VCFFileReader` reads whatever its name.
@@ -1074,7 +1132,7 @@ pub fn read_text(path: &str) -> Result<String, String> {
         bytes
     };
     // htsjdk's readers replace what does not decode; see `utf8_at`.
-    Ok(String::from_utf8_lossy(&bytes).into_owned())
+    Ok(String::from_utf8(bytes).unwrap_or_else(|e| lossy(e.as_bytes()).into_owned()))
 }
 
 /// `VCFFileReader.isBCF` and `VariantContextWriterBuilder.isBCF`: the name decides, not the bytes.
@@ -1103,7 +1161,8 @@ pub fn read_bcf_path(path: &str) -> Result<LazyVcf, String> {
             variant: variant.clone(),
             lazy_genotypes: None,
             fully_decoded: true,
-            raw_sites: None,
+            raw: None,
+            calls: None,
         })
         .collect();
     Ok(LazyVcf { file, records })
@@ -1201,10 +1260,11 @@ struct TextSource {
     ahead_number: usize,
     /// Whether the input has been read to its end.
     exhausted: bool,
-    /// Whether a line may keep its site columns raw: see [`VcfReader::raw_sites`].
-    raw: bool,
-    /// Whether those columns are never written: see [`VcfReader::raw_positions`].
-    positions: bool,
+    /// What a line is kept raw by: see [`VcfReader::raw_lines`].
+    raw: Option<RawTypes>,
+    /// Whether a record was decoded whose genotypes may yet be parsed, which is when the codec's
+    /// place in the file is asked for.
+    decoded: bool,
 }
 
 /// A line read ahead: its bytes (what [`VcfReader::keep`] keeps), where it began, and how it
@@ -1239,7 +1299,33 @@ enum Failure {
     Parse(String),
 }
 
+/// Each line of a text file, inflated when it is gzip whatever its name, without its terminator.
+pub fn each_line(path: &str, mut on: impl FnMut(&str)) -> std::io::Result<()> {
+    let mut lines = Lines::open(path)?;
+    let mut line = Vec::new();
+    while lines.read(&mut line).map_err(std::io::Error::other)? {
+        on(without_terminator(&lossy(&line)));
+        line.clear();
+    }
+    Ok(())
+}
+
 impl Lines {
+    fn open(path: &str) -> std::io::Result<Lines> {
+        use std::io::BufRead;
+
+        let mut reader = std::io::BufReader::with_capacity(BUFFER_SIZE, std::fs::File::open(path)?);
+        Ok(if reader.fill_buf()?.starts_with(&[0x1f, 0x8b]) {
+            Lines::Bgzf {
+                reader: htsjdk_bgzf::BgzfReader::new(reader),
+                block: Vec::new(),
+                at: 0,
+            }
+        } else {
+            Lines::Plain(reader)
+        })
+    }
+
     /// The next line appended to `line`, or false at the end of the input.
     fn read(&mut self, line: &mut Vec<u8>) -> Result<bool, String> {
         use std::io::BufRead;
@@ -1301,16 +1387,18 @@ fn latin1_len(text: &str) -> usize {
     }
 }
 
+/// `String::from_utf8_lossy`, the strict check first: it is the faster of the two on the valid text
+/// nearly all of it is.
+pub fn lossy(text: &[u8]) -> std::borrow::Cow<'_, str> {
+    std::str::from_utf8(text).map_or_else(|_| String::from_utf8_lossy(text), Into::into)
+}
+
 /// One line's text as htsjdk's line readers decode it: with the platform charset, UTF-8, through
 /// an `InputStreamReader` for a plain VCF and `ByteArrayOutputStream.toString()` for a block
 /// compressed one, both of which replace a sequence that does not decode with U+FFFD rather than
 /// throw. So a VCF with a bad byte reads on, and fails, if at all, as its text then fails.
 fn utf8_at(line: &[u8], _offset: u64) -> Result<std::borrow::Cow<'_, str>, String> {
-    // The strict check first: it is the faster of the two on the valid text nearly every line is.
-    Ok(match std::str::from_utf8(line) {
-        Ok(text) => std::borrow::Cow::Borrowed(text),
-        Err(_) => String::from_utf8_lossy(line),
-    })
+    Ok(lossy(line))
 }
 
 /// `str::lines`' line: without its `\n`, and without a `\r` before that.
@@ -1338,41 +1426,26 @@ fn decode_at(
 ) -> Result<Option<Record>, Failure> {
     use htsjdk_vcf::genotype_parse::{parse_genotypes, DeferredVcfGenotypes, GenotypeContext};
     use htsjdk_vcf::genotypes_context::GenotypesContext;
-    use htsjdk_vcf::record_parse::{column_count, decode_line_with, split_condensed_borrowed};
+    use htsjdk_vcf::record_parse::decode_line_with;
 
     let text = utf8_at(buffer, offset).map_err(Failure::Utf8)?;
     let line = without_terminator(&text);
-    // A genotype block is copied only while it stays lazy, so a raw line needs one that does.
-    let raw = raw.filter(|_| file.header.samples.is_empty() || (sorted && lazy));
-    let fast = raw.and_then(|types| {
-        if line.starts_with('#') {
-            return None;
-        }
-        let max_tokens = column_count(&file.header).min(NUM_STANDARD_FIELDS + 1);
-        let parts = split_condensed_borrowed(line, '\t', max_tokens, true);
-        let (variant, sites) = raw_sites(line, &parts, &file.header, types)?;
-        Some((variant, sites, parts.get(NUM_STANDARD_FIELDS).copied()))
-    });
-    // The raw path has split the line already: its block is the one to copy.
-    let raw_block = fast.as_ref().map(|(_, _, block)| block.map(str::to_string));
-    let (mut variant, genotype_block, raw_sites) = match fast {
-        Some((variant, sites, block)) => (variant, block.map(str::to_string), Some(sites)),
-        None => {
-            let decoded = decode_line_with(
-                line,
-                &file.header,
-                info_types,
-                line_number,
-                file.codec_version,
-            )
-            .map_err(|e| Failure::Parse(format!("{}: {}", e.class(), e.message())))?;
-            let Some(decoded) = decoded else {
-                // A `#` line: no record, no refusal, and no increment of the counter.
-                return Ok(None);
-            };
-            (decoded.variant, decoded.genotype_block, None)
-        }
+    if let Some(record) = raw.and_then(|types| raw_record(line, &file.header, types)) {
+        return Ok(Some(record));
+    }
+    let decoded = decode_line_with(
+        line,
+        &file.header,
+        info_types,
+        line_number,
+        file.codec_version,
+    )
+    .map_err(|e| Failure::Parse(format!("{}: {}", e.class(), e.message())))?;
+    let Some(decoded) = decoded else {
+        // A `#` line: no record, no refusal, and no increment of the counter.
+        return Ok(None);
     };
+    let (mut variant, genotype_block) = (decoded.variant, decoded.genotype_block);
     // `parseVCFLine` increments on entry.
     let line_number = line_number + 1;
     if let Some(block) = genotype_block {
@@ -1384,9 +1457,7 @@ fn decode_at(
                 variant.start,
             );
             variant.genotypes = GenotypesContext::deferred_vcf(block, samples.clone(), parser);
-            return Ok(Some(finish_record(
-                variant, lazy, line, raw_block, raw_sites,
-            )));
+            return Ok(Some(finish_record(variant, lazy, line)));
         }
         let context = GenotypeContext {
             line,
@@ -1403,36 +1474,171 @@ fn decode_at(
             variant.genotypes.decode();
         }
     }
-    Ok(Some(finish_record(
-        variant, lazy, line, raw_block, raw_sites,
-    )))
+    Ok(Some(finish_record(variant, lazy, line)))
 }
 
-/// A decoded line's record, with the copy of its block [`read_lazy`] keeps: the one the raw path
-/// split off when it took the line, and that line's site columns.
-fn finish_record(
-    variant: VariantContext,
-    lazy: bool,
-    line: &str,
-    raw_block: Option<Option<String>>,
-    raw_sites: Option<String>,
-) -> Record {
+/// A decoded line's record, with the copy of its block [`read_lazy`] keeps.
+fn finish_record(variant: VariantContext, lazy: bool, line: &str) -> Record {
     use htsjdk_vcf::record_parse::split_condensed_borrowed;
     let lazy_genotypes = lazy
         .then(|| {
-            raw_block.unwrap_or_else(|| {
-                split_condensed_borrowed(line, '\t', NUM_STANDARD_FIELDS + 1, true)
-                    .into_iter()
-                    .nth(NUM_STANDARD_FIELDS)
-                    .map(str::to_string)
-            })
+            // As the genotypes hold it, when they do: the same columns split off the same way.
+            variant
+                .genotypes
+                .unparsed()
+                .map(str::to_string)
+                .or_else(|| {
+                    split_condensed_borrowed(line, '\t', NUM_STANDARD_FIELDS + 1, true)
+                        .into_iter()
+                        .nth(NUM_STANDARD_FIELDS)
+                        .map(str::to_string)
+                })
         })
         .flatten();
     Record {
         variant,
         lazy_genotypes,
         fully_decoded: false,
-        raw_sites,
+        raw: None,
+        calls: None,
+    }
+}
+
+/// `str::split_once` at an ASCII character. std's calls `memchr` and then `memcmp` for each one it
+/// finds, which costs more than the few bytes between two of them; this looks at eight at a time.
+pub fn cut(text: &str, by: u8) -> Option<(&str, &str)> {
+    const ONES: u64 = u64::from_ne_bytes([1; 8]);
+    let (eights, rest) = text.as_bytes().as_chunks::<8>();
+    let in_eight = |eight: &[u8; 8]| {
+        let differ = u64::from_le_bytes(*eight) ^ (ONES * u64::from(by));
+        // The lowest high bit left is that of the first byte that does not differ.
+        let found = differ.wrapping_sub(ONES) & !differ & (ONES << 7);
+        (found != 0).then_some(found.trailing_zeros() as usize / 8)
+    };
+    let at = (eights.iter().enumerate())
+        .find_map(|(n, eight)| Some(8 * n + in_eight(eight)?))
+        .or_else(|| Some(8 * eights.len() + rest.iter().position(|&byte| byte == by)?))?;
+    Some((&text[..at], &text[at + 1..]))
+}
+
+/// `str::split` at an ASCII character, as [`cut`] finds it.
+pub fn fields(text: &str, by: u8) -> impl Iterator<Item = &str> {
+    let mut rest = Some(text);
+    std::iter::from_fn(move || {
+        let text = rest?;
+        let (field, after) = match cut(text, by) {
+            Some((field, after)) => (field, Some(after)),
+            None => (text, None),
+        };
+        rest = after;
+        Some(field)
+    })
+}
+
+/// [`fields`] for a text whose fields are a few bytes each, which are looked at one by one.
+fn short_fields(text: &str, by: u8) -> impl Iterator<Item = &str> {
+    let mut rest = Some(text);
+    std::iter::from_fn(move || {
+        let text = rest?;
+        let at = text.bytes().position(|byte| byte == by);
+        let (field, after) = text.split_at(at.unwrap_or(text.len()));
+        rest = at.map(|_| &after[1..]);
+        Some(field)
+    })
+}
+
+/// Whether `list` is whole numbers between commas, each without a sign or a leading zero and of
+/// up to nine digits, which an `int` always holds.
+fn are_whole(list: &str) -> bool {
+    let (mut digits, mut number) = (0, 0u32);
+    for byte in list.bytes() {
+        match byte {
+            b',' if digits > 0 => (digits, number) = (0, 0),
+            b'0'..=b'9' if digits < 9 && (digits == 0 || number > 0) => {
+                digits += 1;
+                number = 10 * number + u32::from(byte - b'0');
+            }
+            _ => return false,
+        }
+    }
+    digits > 0
+}
+
+/// The columns of a [`Record::raw`] line up to FORMAT, and the samples' after it.
+pub fn raw_columns(line: &str) -> Option<([&str; 9], &str)> {
+    let mut rest = line;
+    let mut columns = [""; 9];
+    for column in &mut columns {
+        (*column, rest) = cut(rest, b'\t')?;
+    }
+    Some((columns, rest))
+}
+
+/// The INFO of a [`Record::raw`] line with `values` put in it, both in the order of their keys.
+pub fn with_info(info: &str, values: &[(&str, String)]) -> String {
+    fn put(out: &mut String, parts: [&str; 3]) {
+        if !out.is_empty() {
+            out.push(';');
+        }
+        out.extend(parts);
+    }
+    let mut out = String::with_capacity(info.len() + 64);
+    let mut values = values.iter().peekable();
+    for field in fields(info, b';').filter(|field| *field != ".") {
+        let key = cut(field, b'=').map_or(field, |(key, _)| key);
+        let mut replaced = false;
+        while let Some((new, value)) = values.next_if(|(new, _)| *new <= key) {
+            put(&mut out, [new, "=", value]);
+            replaced = *new == key;
+        }
+        if !replaced {
+            put(&mut out, [field, "", ""]);
+        }
+    }
+    for (new, value) in values {
+        put(&mut out, [new, "=", value]);
+    }
+    out
+}
+
+/// `VariantContextUtils.calculateChromosomeCounts` as the encoder writes it, over the alleles
+/// `called` by their place in a record of `alternates` alternate alleles.
+pub fn chromosome_counts(
+    alternates: usize,
+    called: impl Iterator<Item = usize>,
+) -> [(&'static str, String); 3] {
+    let mut counts = vec![0u32; alternates + 1];
+    called.for_each(|allele| counts[allele] += 1);
+    let total: u32 = counts.iter().sum();
+    let frequency = |count: &u32| f64::from(*count) / f64::from(total.max(1));
+    let list = |texts: Vec<String>| texts.join(",");
+    let alternates = &counts[1..];
+    let frequencies = alternates.iter().map(frequency).map(format_vcf_double);
+    [
+        ("AC", list(alternates.iter().map(u32::to_string).collect())),
+        ("AF", list(frequencies.collect())),
+        ("AN", total.to_string()),
+    ]
+}
+
+/// `value` in decimal, as `Display` writes it, for one written many times a record.
+pub fn push_int(out: &mut String, value: i64) {
+    let mut digits = [0u8; 20];
+    let mut at = digits.len();
+    let mut rest = value.unsigned_abs();
+    loop {
+        at -= 1;
+        digits[at] = b'0' + (rest % 10) as u8;
+        rest /= 10;
+        if rest == 0 {
+            break;
+        }
+    }
+    if value < 0 {
+        out.push('-');
+    }
+    for &digit in &digits[at..] {
+        out.push(digit as char);
     }
 }
 
@@ -1441,14 +1647,14 @@ fn finish_record(
 /// to two decimals, or without them when they are zero. That double is within 0.5 ulp of the
 /// text, far inside the 0.005 that rounding to two places forgives. `None` for any other text.
 fn plain_qual(text: &str) -> Option<std::borrow::Cow<'_, str>> {
-    let (whole, decimals) = text.split_once('.').unwrap_or((text, ""));
+    let (whole, decimals) = cut(text, b'.').unwrap_or((text, ""));
     let digits = |part: &str| part.bytes().all(|b| b.is_ascii_digit());
     let plain = !whole.is_empty()
         && digits(whole)
         && digits(decimals)
         && (whole == "0" || !whole.starts_with('0'))
         && decimals.len() <= 2
-        && (decimals.is_empty() == !text.contains('.'))
+        && (decimals.is_empty() == (whole.len() == text.len()))
         && whole.trim_start_matches('0').len() + decimals.len() <= 15;
     if !plain {
         return None;
@@ -1462,50 +1668,254 @@ fn plain_qual(text: &str) -> Option<std::borrow::Cow<'_, str>> {
     })
 }
 
-/// A record line as the raw path reads it: its site columns kept as the encoder would write them
-/// back, its genotype block kept to be copied. `None` for a line the grammar does not prove,
-/// which takes the full decode.
+/// A record line as the raw path reads it: the line the encoder would write for it, and its fixed
+/// site columns. `None` for a line the grammar does not prove, which takes the full decode.
 pub fn raw_record(line: &str, header: &VcfHeader, types: &RawTypes) -> Option<Record> {
-    use htsjdk_vcf::record_parse::{column_count, split_condensed_borrowed};
     let line = without_terminator(line);
     if line.starts_with('#') {
         return None;
     }
-    let max_tokens = column_count(header).min(NUM_STANDARD_FIELDS + 1);
-    let parts = split_condensed_borrowed(line, '\t', max_tokens, true);
-    let (variant, sites) = raw_sites(line, &parts, header, types)?;
+    // The site columns, then the genotypes in one; INFO is the last where there are none.
+    let expected = NUM_STANDARD_FIELDS + usize::from(!header.samples.is_empty());
+    let mut parts = [""; NUM_STANDARD_FIELDS + 1];
+    let mut rest = line;
+    for part in &mut parts[..expected - 1] {
+        (*part, rest) = cut(rest, b'\t')?;
+    }
+    parts[expected - 1] = rest;
+    let parts = &parts[..expected];
+    let (variant, mut raw) = raw_sites(line, parts, types)?;
+    let info_at = parts[NUM_STANDARD_FIELDS - 1].as_ptr() as usize - line.as_ptr() as usize;
+    let calls = types.calls.then(|| line[info_at..].to_string());
+    if let Some(block) = parts.get(NUM_STANDARD_FIELDS) {
+        let alleles = variant.alleles.len();
+        if types.parsed && !genotypes_as_encoded(block, alleles, header.samples.len(), types) {
+            return None;
+        }
+        match &types.columns {
+            _ if !types.kept => {}
+            None => {
+                raw.push('\t');
+                raw.push_str(block);
+            }
+            Some(columns) => {
+                let read: Vec<&str> = fields(block, b'\t').collect();
+                for &column in columns {
+                    raw.push('\t');
+                    raw.push_str(read[column]);
+                }
+            }
+        }
+    }
     Some(Record {
         variant,
-        lazy_genotypes: parts
-            .get(NUM_STANDARD_FIELDS)
-            .map(|block| block.to_string()),
+        lazy_genotypes: None,
         fully_decoded: false,
-        raw_sites: Some(sites),
+        raw: Some(raw),
+        calls,
     })
 }
 
-/// What [`raw_sites`] asks of an INFO id: whether its first declaration is a Flag, as the
-/// codec's `InfoTypes` decides; absent when the header does not declare it. The second field says
-/// whether the site columns are kept to be written: a reader whose records are never written
-/// checks the grammar alone ([`VcfReader::raw_positions`]).
-pub struct RawTypes(foldhash::HashMap<String, bool>, bool);
+/// Whether the encoder writes back, byte for byte, the FORMAT column and the `samples` sample
+/// columns of `block` once the codec has parsed them, for a record of `alleles` alleles.
+///
+/// FORMAT must be GT and then ascending keys, the order `calcVCFGenotypeKeys` sorts them into,
+/// each declared and each with a value in some sample, without which the encoder drops it. FT is
+/// left out for its own rules and GL for becoming PL. A sample's values must be the text their
+/// parse prints: whole numbers without a sign or a leading zero, a GQ no more than the 99 it is
+/// capped at, allele indices of the record between separators of one kind. A `.` is written
+/// back, but for the last value, where the encoder trims it.
+///
+/// A line that is not `kept` is only read: it may have its keys in any order, none twice, with or
+/// without a value, any GQ and a last `.`.
+fn genotypes_as_encoded(block: &str, alleles: usize, samples: usize, types: &RawTypes) -> bool {
+    use htsjdk_vcf::encoder::is_missing_value;
+    let whole = |text: &str| are_whole(text) && !text.contains(',');
+    // From 4.3 a value is percent-decoded.
+    if block.contains('%') {
+        return false;
+    }
+    let mut columns = fields(block, b'\t');
+    let mut keys = [""; 32];
+    let mut count = 0;
+    for key in short_fields(columns.next().unwrap_or_default(), b':') {
+        let ascending = match count {
+            0 => key == "GT",
+            1 => !key.is_empty(),
+            n if types.kept => key > keys[n - 1],
+            n => !key.is_empty() && !keys[..n].contains(&key),
+        };
+        let declared = types.declared.as_ref();
+        if !ascending
+            || count == keys.len()
+            || (count > 0 && matches!(key, "GT" | "FT" | "GL"))
+            || declared.is_some_and(|declared| !declared.formats.contains(key))
+        {
+            return false;
+        }
+        keys[count] = key;
+        count += 1;
+    }
+    let mut seen = 0u32;
+    let mut read = 0;
+    for column in columns {
+        read += 1;
+        let mut last = "";
+        for (at, value) in short_fields(column, b':').enumerate() {
+            let written_back = match keys[..count].get(at) {
+                None => false,
+                Some(&"GT") => {
+                    let separator = if value.bytes().any(|byte| byte == b'|') {
+                        b'|'
+                    } else {
+                        b'/'
+                    };
+                    short_fields(value, separator).all(|index| {
+                        index == "."
+                            || (whole(index) && index.parse().is_ok_and(|i: usize| i < alleles))
+                    })
+                }
+                Some(_) if value == "." => {
+                    last = value;
+                    continue;
+                }
+                Some(&"DP") => whole(value),
+                Some(&"GQ") => whole(value) && (value.len() <= 2 || !types.kept),
+                Some(&("AD" | "PL")) => are_whole(value),
+                Some(_) => !value.is_empty(),
+            };
+            if !written_back {
+                return false;
+            }
+            seen |= 1 << at;
+            last = if at == 0 { "GT" } else { value };
+        }
+        if types.kept && is_missing_value(last) {
+            return false;
+        }
+    }
+    read == samples && (!types.kept || seen.count_ones() as usize == count)
+}
+
+/// What [`raw_record`] holds a line against.
+pub struct RawTypes {
+    /// The INFO ids either header has: whether the input's first declaration is a Flag, as the
+    /// codec's `InfoTypes` decides, `None` where it has none; and whether the output has the id.
+    info: foldhash::HashMap<String, (Option<bool>, bool)>,
+    /// The other ids the output's header has, for a record with one it lacks is the encoder's to
+    /// refuse; `None` when no header is held against the records.
+    declared: Option<Declared>,
+    /// Whether the line is kept to be written, or only proved.
+    kept: bool,
+    /// Whether its INFO and genotypes are kept to be read: [`Record::calls`].
+    calls: bool,
+    /// Whether the codec parses the genotypes, and so refuses a bad one and has the encoder write
+    /// them; otherwise the block is copied whatever it holds.
+    parsed: bool,
+    /// The columns of the genotype block to write, FORMAT being 0; `None` for all, as read.
+    columns: Option<Vec<usize>>,
+}
+
+struct Declared {
+    filters: foldhash::HashSet<String>,
+    formats: foldhash::HashSet<String>,
+}
 
 impl RawTypes {
-    pub fn new(header: &VcfHeader) -> Self {
-        let mut flags = foldhash::HashMap::default();
-        for line in &header.lines {
-            if let htsjdk_vcf::header::HeaderLine::Compound {
+    /// For lines read under `input` and written under `output`, whose genotypes the codec has
+    /// `parsed` or not. `None` when a line cannot be known without the encoder: the samples are
+    /// not the same ones.
+    ///
+    /// The block of an `input` whose samples are in order is copied, parsed or not, in the order it
+    /// has: `output` may well name its columns otherwise.
+    ///
+    /// An `output` without samples is for a tool that drops the genotypes.
+    pub fn new(input: &VcfHeader, output: &VcfHeader, parsed: bool) -> Option<Self> {
+        let same_samples = || {
+            let columns: Vec<usize> = output
+                .samples
+                .iter()
+                .filter_map(|name| input.samples.iter().position(|read| read == name))
+                .collect();
+            let mut sorted = columns.clone();
+            sorted.sort_unstable();
+            (columns.len() == output.samples.len() && sorted.into_iter().eq(0..input.samples.len()))
+                .then_some(columns)
+        };
+        let columns = if output.samples.is_empty() {
+            Some(Vec::new())
+        } else if input.samples.is_empty() {
+            return None;
+        } else if parsed && !is_sorted(&input.samples) {
+            let samples = same_samples()?;
+            (!samples.is_sorted()).then(|| {
+                std::iter::once(0)
+                    .chain(samples.into_iter().map(|at| at + 1))
+                    .collect()
+            })
+        } else {
+            None
+        };
+        Some(RawTypes {
+            kept: true,
+            parsed,
+            columns,
+            ..Self::unwritten(input, Some(output))
+        })
+    }
+
+    /// For lines that are not written; with an `output`, one with an id it lacks is not taken.
+    fn unwritten(input: &VcfHeader, output: Option<&VcfHeader>) -> Self {
+        use htsjdk_vcf::header::LineType;
+        let mut info: foldhash::HashMap<String, (Option<bool>, bool)> = Default::default();
+        for line in &input.lines {
+            if let HeaderLine::Compound {
                 key, id, line_type, ..
             } = line
             {
                 if key == "INFO" {
-                    flags
-                        .entry(id.clone())
-                        .or_insert(*line_type == htsjdk_vcf::header::LineType::Flag);
+                    info.entry(id.clone())
+                        .or_insert((Some(*line_type == LineType::Flag), output.is_none()));
                 }
             }
         }
-        RawTypes(flags, true)
+        let declared = output.map(|output| {
+            let mut declared = Declared {
+                filters: Default::default(),
+                formats: Default::default(),
+            };
+            // The shapes `VcfEncoder::new` collects, both FILTER shapes included.
+            for line in &output.lines {
+                match line {
+                    HeaderLine::Compound { key, id, .. } if key == "INFO" => {
+                        info.entry(id.clone()).or_insert((None, true)).1 = true;
+                    }
+                    HeaderLine::Compound { key, id, .. } if key == "FORMAT" => {
+                        declared.formats.insert(id.clone());
+                    }
+                    HeaderLine::Filter { id, .. } => {
+                        declared.filters.insert(id.clone());
+                    }
+                    HeaderLine::Structured { key, fields } if key == "FILTER" => {
+                        for (name, value) in fields {
+                            if name == "ID" {
+                                declared.filters.insert(value.clone());
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            declared
+        });
+        RawTypes {
+            info,
+            declared,
+            kept: false,
+            calls: false,
+            parsed: true,
+            columns: None,
+        }
     }
 }
 
@@ -1520,27 +1930,16 @@ impl RawTypes {
 /// dropped), no empty value (it becomes `.`), and no bare key that is declared but not a Flag
 /// (it becomes `.` too). Inside the grammar the codec cannot refuse the line either: the
 /// alleles are bases with no repeat, POS and END are integers, nothing is empty, so the error
-/// it would have raised is never skipped. The context carries no INFO attributes.
-fn raw_sites(
-    line: &str,
-    parts: &[&str],
-    header: &VcfHeader,
-    types: &RawTypes,
-) -> Option<(VariantContext, String)> {
+/// it would have raised is never skipped. The context carries no INFO attributes. The order of the
+/// keys is for the writing only: a line that is not `kept` may have them in any.
+fn raw_sites(line: &str, parts: &[&str], types: &RawTypes) -> Option<(VariantContext, String)> {
     use htsjdk_vcf::allele::Allele;
     use htsjdk_vcf::encoder::format_qual_value;
     use htsjdk_vcf::variant::NO_LOG10_PERROR;
 
-    let expected = if header.samples.is_empty() {
-        NUM_STANDARD_FIELDS
-    } else {
-        NUM_STANDARD_FIELDS + 1
-    };
-    if parts.len() != expected
-        || parts[..NUM_STANDARD_FIELDS]
-            .iter()
-            .any(|part| part.is_empty())
-        || !std::ptr::eq(parts[0].as_ptr(), line.as_ptr())
+    if parts[..NUM_STANDARD_FIELDS]
+        .iter()
+        .any(|part| part.is_empty())
     {
         return None;
     }
@@ -1565,7 +1964,7 @@ fn raw_sites(
     }
     let mut alleles = vec![Allele::from_str(reference, true).ok()?];
     if alts != "." {
-        for alt in alts.split(',') {
+        for alt in fields(alts, b',') {
             if alt.is_empty()
                 || !bases(alt)
                 || alt == reference
@@ -1585,8 +1984,7 @@ fn raw_sites(
     } else {
         value / -10.0
     };
-    let keep = types.1;
-    let written = if !keep {
+    let written = if !types.kept {
         String::new()
     } else if !variant.has_log10_p_error() {
         ".".to_string()
@@ -1605,8 +2003,12 @@ fn raw_sites(
         "PASS" => Some(Vec::new()),
         "0" => return None,
         listed => {
-            let filters: Vec<&str> = listed.split(';').collect();
-            if filters.iter().any(|f| f.is_empty()) || !filters.windows(2).all(|w| w[0] <= w[1]) {
+            let filters: Vec<&str> = fields(listed, b';').collect();
+            let declared = types.declared.as_ref();
+            if filters.iter().any(|f| f.is_empty())
+                || !filters.windows(2).all(|w| w[0] <= w[1])
+                || declared.is_some_and(|d| filters.iter().any(|&f| !d.filters.contains(f)))
+            {
                 return None;
             }
             Some(filters.into_iter().map(str::to_string).collect())
@@ -1615,24 +2017,29 @@ fn raw_sites(
     // INFO, and the END it may carry.
     // `parseInfo` refuses whitespace in INFO, so such a line is left for the codec to refuse. A
     // tab is a sites-only line's ninth column folded into INFO; a space is the line's own.
-    if info.contains(['\t', ' ']) {
+    if crate::base_class::any(info.as_bytes(), |b| {
+        (b == b'\t') | (b == b' ') | (b == b'%')
+    }) {
         return None;
     }
     if info != "." {
-        if info.contains('%') {
-            return None;
-        }
         let mut previous: Option<&str> = None;
-        for field in info.split(';') {
-            let (key, value) = match field.split_once('=') {
+        for field in fields(info, b';') {
+            let (key, value) = match cut(field, b'=') {
                 Some((key, value)) => (key, Some(value)),
                 None => (field, None),
             };
-            if key.is_empty() || previous.is_some_and(|p| p >= key) {
+            if key.is_empty() || (types.kept && previous.is_some_and(|p| p >= key)) {
                 return None;
             }
             previous = Some(key);
-            let flag = types.0.get(key).copied();
+            let (flag, declared) = match types.info.get(key) {
+                Some(&known) => known,
+                None => (None, types.declared.is_none()),
+            };
+            if !declared {
+                return None;
+            }
             match value {
                 Some(value) => {
                     if value.is_empty() || flag == Some(true) {
@@ -1657,18 +2064,14 @@ fn raw_sites(
     let (qual_at, info_end) = (at(qual), at(info) + info.len());
     // QUAL is the one column the encoder rewrites in place (`626.4` is `626.40`): it is written
     // as the encoder writes it, around the columns as read.
-    let site = if !keep {
-        String::new()
-    } else if written == qual {
-        line[..info_end].to_string()
-    } else {
-        [
-            &line[..qual_at],
-            &written,
-            &line[qual_at + qual.len()..info_end],
-        ]
-        .concat()
-    };
+    let mut site = String::new();
+    if types.kept {
+        // Room for the genotype block after it.
+        site.reserve_exact(line.len() + written.len());
+        site.push_str(&line[..qual_at]);
+        site.push_str(&written);
+        site.push_str(&line[qual_at + qual.len()..info_end]);
+    }
     Some((variant, site))
 }
 
@@ -1704,6 +2107,11 @@ impl TextSource {
             self.offset += self.line.len() as u64;
         }
         utf8.or(parse).expect("a failure")
+    }
+
+    /// Whether a genotype block nothing looks at is copied without being parsed.
+    fn copied(&self) -> bool {
+        self.lazy && self.genotypes.is_some()
     }
 
     /// One line of the input `offset` bytes in, as the codec decodes it: `None` for a `#` line.
@@ -1769,11 +2177,7 @@ impl TextSource {
         let deferred = self.genotypes.as_ref();
         // The header's INFO types, once for all the lines read ahead.
         let info_types = htsjdk_vcf::record_parse::InfoTypes::new(&file.header);
-        let raw_types = self.raw.then(|| {
-            let mut types = RawTypes::new(&file.header);
-            types.1 = !self.positions;
-            types
-        });
+        let raw = self.raw.as_ref();
         let decoded: Vec<Ahead> = lines
             .into_par_iter()
             .with_min_len(256)
@@ -1788,7 +2192,7 @@ impl TextSource {
                     at,
                     &line,
                     offset,
-                    raw_types.as_ref(),
+                    raw,
                 );
                 Ahead {
                     line,
@@ -1827,8 +2231,9 @@ impl TextSource {
                     self.line_number += 1;
                     // What a parse on first access sees: the codec stands on the line it read
                     // last, which is the one after the record handed out.
-                    if let Some(source) = &self.genotypes {
-                        let text = String::from_utf8_lossy(&self.line);
+                    self.decoded |= record.raw.is_none();
+                    if let Some(source) = self.genotypes.as_ref().filter(|_| self.decoded) {
+                        let text = lossy(&self.line);
                         source.advance(self.line_number, without_terminator(&text));
                     }
                     return Some(Ok(record));
@@ -1856,8 +2261,6 @@ impl VcfReader {
     }
 
     fn open_with(path: &str, parsing: GenotypeParsing) -> Result<VcfReader, String> {
-        use std::io::BufRead;
-
         if is_bcf(path) {
             let LazyVcf { mut file, records } = read_bcf_path(path)?;
             file.records = Vec::new();
@@ -1868,25 +2271,8 @@ impl VcfReader {
                 handed: Vec::new(),
             });
         }
-        let mut reader = std::io::BufReader::with_capacity(
-            BUFFER_SIZE,
-            std::fs::File::open(path).map_err(|e| format!("java.io.IOException: {e}"))?,
-        );
-        let gzip = reader
-            .fill_buf()
-            .map_err(|e| format!("java.io.IOException: {e}"))?
-            .starts_with(&[0x1f, 0x8b]);
-        let lines = if gzip {
-            Lines::Bgzf {
-                reader: htsjdk_bgzf::BgzfReader::new(reader),
-                block: Vec::new(),
-                at: 0,
-            }
-        } else {
-            Lines::Plain(reader)
-        };
         let mut source = TextSource {
-            lines,
+            lines: Lines::open(path).map_err(|e| format!("java.io.IOException: {e}"))?,
             offset: 0,
             line_number: 0,
             samples: std::sync::Arc::from(Vec::new()),
@@ -1899,8 +2285,8 @@ impl VcfReader {
             pending_failure: None,
             ahead_number: 0,
             exhausted: false,
-            raw: false,
-            positions: false,
+            raw: None,
+            decoded: false,
         };
 
         // The header is every `##` line and the one after them, which `read_header_frame` takes
@@ -2052,23 +2438,56 @@ impl VcfReader {
         }
     }
 
-    /// From here on, a record whose site columns would be written back unchanged keeps them raw
-    /// ([`Record::raw_sites`]) and is not decoded past them: no INFO attribute is parsed. For a
-    /// tool that reads no INFO, changes no site column and writes text VCF only; a BCF input has
-    /// no lines to keep.
-    pub fn raw_sites(&mut self) {
+    /// From here on, a record whose line the encoder of `output` would write as this reader can
+    /// tell keeps that line ([`Record::raw`]) and is not decoded past its fixed site columns: no
+    /// INFO attribute, no genotype. For a tool that reads neither, changes no column and writes
+    /// text VCF only; a BCF input has no lines to keep.
+    pub fn raw_lines(&mut self, output: &VcfHeader) {
         if let Source::Text(source) = &mut self.source {
-            source.raw = true;
+            source.raw = RawTypes::new(&self.file.header, output, !source.copied());
         }
     }
 
-    /// [`VcfReader::raw_sites`] for a tool that writes no record: the lines are checked and
-    /// decoded as there, but their site columns are not kept, and a record read so cannot be
-    /// written.
-    pub fn raw_positions(&mut self) {
+    /// `record` with its INFO and genotypes, where only its line was kept.
+    pub fn decoded(&self, record: Record) -> Record {
+        let (Some(line), Source::Text(source)) = (&record.raw, &self.source) else {
+            return record;
+        };
+        let read = decode_at(
+            &self.file,
+            &htsjdk_vcf::record_parse::InfoTypes::new(&self.file.header),
+            &source.samples,
+            source.sorted,
+            source.lazy,
+            source.genotypes.as_ref(),
+            0,
+            line.as_bytes(),
+            0,
+            None,
+        );
+        read.ok().flatten().expect("a line the grammar proved")
+    }
+
+    /// [`VcfReader::raw_lines`] for a tool that writes no record: the lines are checked and
+    /// decoded as there but not kept, and a record read so cannot be written. A line with an
+    /// INFO, FILTER or FORMAT id that `declared` lacks is decoded whole.
+    pub fn raw_positions(&mut self, declared: Option<&VcfHeader>) {
         if let Source::Text(source) = &mut self.source {
-            source.raw = true;
-            source.positions = true;
+            source.raw = Some(RawTypes {
+                parsed: !source.copied(),
+                ..RawTypes::unwritten(&self.file.header, declared)
+            });
+        }
+    }
+
+    /// [`VcfReader::raw_positions`] for a tool that reads INFO or the genotypes as well, off the
+    /// text [`Record::calls`] gives: a record that has it carries neither in its context.
+    pub fn raw_calls(&mut self) {
+        if let Source::Text(source) = &mut self.source {
+            source.raw = Some(RawTypes {
+                calls: true,
+                ..RawTypes::unwritten(&self.file.header, None)
+            });
         }
     }
 
@@ -2407,6 +2826,18 @@ mod tests {
         ##FORMAT=<ID=DP,Number=1,Type=Integer,Description=\"Depth\">\n\
         ##contig=<ID=chr1,length=2000>\n";
 
+    #[test]
+    fn a_text_is_cut_where_std_cuts_it() {
+        let text = "AC=2;;DB;AF=0.5,0.25;caf\u{e9};:\u{3b}\u{bb}END=12345678;ANN=x|y=z;";
+        for from in text.char_indices().map(|(at, _)| at) {
+            for by in [';', '=', ',', ':', '|', '\t'] {
+                let text = &text[from..];
+                assert_eq!(cut(text, by as u8), text.split_once(by));
+                assert!(fields(text, by as u8).eq(text.split(by)));
+            }
+        }
+    }
+
     fn file(samples: &str) -> String {
         format!(
             "{HEADER}#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\t{samples}\n\
@@ -2588,33 +3019,38 @@ mod tests {
             Paths {
                 file,
                 info_types: htsjdk_vcf::record_parse::InfoTypes::new(&file.header),
-                raw_types: RawTypes::new(&file.header),
+                raw_types: RawTypes::new(
+                    &file.header,
+                    &file.header,
+                    !is_sorted(&file.header.samples),
+                )
+                .expect("the same samples"),
                 samples: std::sync::Arc::from(file.header.samples.clone()),
                 encoders: Encoders::new(&file.header, MissingFields::Refuse),
             }
         }
 
+        fn decode(&self, line: &str, raw: Option<&RawTypes>) -> Result<Record, Failure> {
+            let sorted = is_sorted(&self.samples);
+            let record = decode_at(
+                self.file,
+                &self.info_types,
+                &self.samples,
+                sorted,
+                sorted && !self.samples.is_empty(),
+                None,
+                0,
+                line.as_bytes(),
+                0,
+                raw,
+            );
+            record.map(|record| record.expect("a record line"))
+        }
+
         /// One line through both paths: the raw path's line when it took the line, and the
         /// whole decode's line or refusal. A taken line must also decode, to the same site.
         fn both(&self, line: &str) -> (Option<String>, Result<String, String>) {
-            let header = &self.file.header;
-            let lazy = is_sorted(&header.samples) && !header.samples.is_empty();
-            let decode = |raw| {
-                let at = (self.file, &self.info_types, &self.samples);
-                decode_at(
-                    at.0,
-                    at.1,
-                    at.2,
-                    true,
-                    lazy,
-                    None,
-                    0,
-                    line.as_bytes(),
-                    0,
-                    raw,
-                )
-                .map(|record| record.expect("a record line"))
-            };
+            let decode = |raw| self.decode(line, raw);
             let encode = |record: &Record| {
                 let mut out = String::new();
                 self.encoders
@@ -2625,7 +3061,7 @@ mod tests {
             let full = decode(None);
             let raw = decode(Some(&self.raw_types))
                 .ok()
-                .filter(|record| record.raw_sites.is_some());
+                .filter(|record| record.raw.is_some());
             let Some(raw) = raw else {
                 let full = full
                     .map_err(|e| format!("{e:?}"))
@@ -2657,7 +3093,6 @@ mod tests {
                 ),
                 "{line}"
             );
-            assert_eq!(raw.lazy_genotypes, full.lazy_genotypes, "{line}");
             (Some(encode(&raw).unwrap_or_else(|e| e)), encode(&full))
         }
     }
@@ -2676,8 +3111,8 @@ mod tests {
     /// Every line either takes the raw path and writes what the whole decode writes, or is left
     /// to the whole decode; the second list is lines the grammar must leave.
     #[test]
-    fn a_raw_site_is_the_line_the_encoder_writes() {
-        for samples in ["", "\tFORMAT\ta\tb"] {
+    fn a_raw_line_is_the_line_the_encoder_writes() {
+        for samples in ["", "\tFORMAT\ta\tb", "\tFORMAT\tb\ta"] {
             let header =
                 format!("{RAW_HEADER}#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO{samples}\n");
             let file = read_vcf(&header).unwrap();
@@ -2734,7 +3169,7 @@ mod tests {
                 assert_eq!(paths.both(&line).0, None, "{line}");
             }
         }
-        // A key the header lacks is refused as the encoder refuses it: FILTER first.
+        // A key the header lacks is left for the encoder to refuse.
         let file = read_vcf(&format!(
             "{RAW_HEADER}#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n"
         ))
@@ -2745,7 +3180,267 @@ mod tests {
             "chr1\t5\t.\tA\tC\t.\t.\tAC=1;ZZ",
         ] {
             let (raw, full) = paths.both(line);
-            assert_eq!(raw.expect("taken"), full.expect_err("refused"), "{line}");
+            assert!(raw.is_none() && full.is_err(), "{line}");
+        }
+    }
+
+    /// INFO and the genotypes of random lines, good and bad: read off the line they are what the
+    /// codec decodes, and a line it refuses is not read so.
+    #[test]
+    fn raw_calls_are_what_the_codec_decodes() {
+        use htsjdk_vcf::variant::Value;
+        let header =
+            format!("{RAW_HEADER}#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tb\ta\n");
+        let file = read_vcf(&header).unwrap();
+        let paths = Paths::new(&file);
+        let types = RawTypes {
+            calls: true,
+            ..RawTypes::unwritten(&file.header, None)
+        };
+        let mut random = 11u64;
+        let mut next = |n: usize| {
+            random = random
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (random >> 33) as usize % n
+        };
+        let info = [
+            ".",
+            "AC=1",
+            "AC=2,3",
+            "DB",
+            "END=120",
+            "END=99",
+            "ZZ=x",
+            "ZZ=y,z",
+            "AF=0.5",
+            "YY",
+            "NOTE=.",
+            "END=x",
+            "DB=0",
+            "NOTE",
+            "AC=",
+            "",
+            "NOTE=a%20b",
+            "A B",
+        ];
+        let keys = [
+            "GQ", "DP", "AD", "PL", "X", "GTA", "GQ", "DP", "AD", "PL", "FT", "GL", "GT", "",
+        ];
+        let genotypes = [
+            "0/1", "1|2", "./.", ".", "0", "./1", "2/2", "0/3", "0/1|1", "", "/1",
+        ];
+        let values = [
+            ".", "7", "0", "35", "120", "3,4,5", ".", "./.", "0,0,9", "07", "-1", "1.5", "3,.", "",
+        ];
+        let (mut taken, mut refused) = (0, 0);
+        for _ in 0..60_000 {
+            // The last of each list are the odd ones, and seldom drawn.
+            let mut odd = |all: usize, plain: usize| {
+                let seldom = next(12) == 0;
+                next(if seldom { all } else { plain })
+            };
+            let infos: Vec<&str> = (0..1 + odd(4, 3))
+                .map(|_| info[odd(info.len(), 10)])
+                .collect();
+            let format: Vec<&str> = std::iter::once("GT")
+                .chain((0..odd(5, 4)).map(|_| keys[odd(keys.len(), 6)]))
+                .collect();
+            let mut line = format!("chr1\t100\t.\tA\tG,TT\t50\tPASS\t{}", infos.join(";"));
+            line = format!("{line}\t{}", format.join(":"));
+            for _ in 0..2 {
+                line += "\t";
+                line += genotypes[odd(genotypes.len(), 7)];
+                for _ in 1..format.len() + usize::from(odd(40, 39) == 39)
+                    - odd(2, 1).min(format.len() - 1)
+                {
+                    line += ":";
+                    line += values[odd(values.len(), 7)];
+                }
+            }
+            let full = paths.decode(&line, None);
+            refused += usize::from(full.is_err());
+            let Ok(raw) = paths.decode(&line, Some(&types)) else {
+                assert!(full.is_err(), "{line}");
+                continue;
+            };
+            let Some(calls) = raw.calls() else {
+                continue;
+            };
+            taken += 1;
+            let full = full.unwrap_or_else(|e| panic!("{e:?}: {line}")).variant;
+            assert_eq!(
+                (raw.variant.start, raw.variant.stop),
+                (full.start, full.stop),
+                "{line}"
+            );
+            for key in ["AC", "DB", "END", "ZZ", "AF", "YY", "NOTE"] {
+                let value = full.attributes.iter().find(|(name, _)| name == key);
+                let value = value.map(|(_, value)| match value {
+                    Value::Bool(flag) => flag.to_string(),
+                    Value::List(list) => {
+                        let list = list.iter().map(|value| match value {
+                            Value::Str(text) => text.as_str(),
+                            other => panic!("{other:?}"),
+                        });
+                        list.collect::<Vec<_>>().join(",")
+                    }
+                    Value::Str(text) => text.clone(),
+                    other => panic!("{other:?}"),
+                });
+                assert_eq!(calls.info(key), value.as_deref(), "{key}: {line}");
+            }
+            assert_eq!(calls.samples().count(), full.genotypes.len());
+            for (at, (call, name)) in calls.samples().zip(&file.header.samples).enumerate() {
+                let own = VcfHeader {
+                    samples: vec![name.clone()],
+                    ..file.header.clone()
+                };
+                assert_eq!(
+                    call.decode(&raw.variant, &own, file.codec_version),
+                    full.genotypes
+                        .iter()
+                        .skip(at)
+                        .take(1)
+                        .cloned()
+                        .collect::<Vec<_>>(),
+                    "{line}"
+                );
+            }
+            for (call, genotype) in calls.samples().zip(full.genotypes.iter()) {
+                let alleles = genotype.alleles.iter().map(|allele| {
+                    (!allele.is_no_call())
+                        .then(|| full.alleles.iter().position(|a| a == allele).unwrap())
+                });
+                let mut read =
+                    htsjdk_vcf::variant::Genotype::new(&genotype.sample_name, Vec::new());
+                for (key, value) in call.fields() {
+                    match key {
+                        "GT" => assert!(alleles.clone().eq(allele_indices(value)), "{line}"),
+                        "GQ" => read.gq = value.parse().ok(),
+                        "DP" => read.dp = value.parse().ok(),
+                        "AD" => read.ad = Some(whole_numbers(value)),
+                        "PL" => read.pl = Some(whole_numbers(value)),
+                        _ => read.extended.push((key.into(), Value::Str(value.into()))),
+                    }
+                }
+                assert_eq!(
+                    (read.gq, read.dp, &read.ad, &read.pl, &read.extended),
+                    (
+                        genotype.gq,
+                        genotype.dp,
+                        &genotype.ad,
+                        &genotype.pl,
+                        &genotype.extended
+                    ),
+                    "{line}"
+                );
+            }
+        }
+        assert!(taken > 15_000 && refused > 5_000, "{taken} {refused}");
+    }
+
+    #[test]
+    fn values_are_put_in_info_by_their_keys() {
+        let put = |info: &str, values: &[(&str, &str)]| {
+            let values: Vec<_> = values.iter().map(|(k, v)| (*k, v.to_string())).collect();
+            with_info(info, &values)
+        };
+        let counts = [("AC", "1"), ("AF", "0.500"), ("AN", "2")];
+        assert_eq!(put(".", &counts), "AC=1;AF=0.500;AN=2");
+        assert_eq!(put("AC=0;AF=x;AN=9;DB", &counts), "AC=1;AF=0.500;AN=2;DB");
+        assert_eq!(
+            put("AA=1;AE;B=2", &counts),
+            "AA=1;AC=1;AE;AF=0.500;AN=2;B=2"
+        );
+        assert_eq!(
+            put("AC;zz=1", &[("AC", "3"), ("zzz", "4")]),
+            "AC=3;zz=1;zzz=4"
+        );
+        let counts = chromosome_counts(2, [0, 2, 2, 1].into_iter());
+        assert_eq!(with_info("AN=1", &counts), "AC=1,2;AF=0.250,0.500;AN=4");
+        let counts = chromosome_counts(1, std::iter::empty());
+        assert_eq!(with_info(".", &counts), "AC=0;AF=0.00;AN=0");
+    }
+
+    /// Genotypes the codec parses, because the samples are not in order: taken where the encoder
+    /// writes the block back, in the output's order of samples, and left where it does not.
+    #[test]
+    fn raw_genotypes_are_the_ones_the_encoder_writes() {
+        let formats: String = ["AB", "AD", "DP", "FT", "GL", "GQ", "PL"]
+            .map(|id| format!("##FORMAT=<ID={id},Number=.,Type=String,Description=\"x\">\n"))
+            .concat();
+        let header = format!(
+            "{}{formats}##contig=<ID=chr2,length=9>\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\t\
+             FORMAT\tb\ta\n",
+            RAW_HEADER.replace("4.2", "4.3")
+        );
+        let file = read_vcf(&header).unwrap();
+        let paths = Paths::new(&file);
+        let site = "chr1\t100\t.\tA\tG,T\t50\tPASS\tAC=1,2";
+        for block in [
+            "GT\t0/1\t./.",
+            "GT\t0\t1|2",
+            "GT:AB:AD:DP:GQ:PL\t0/1:0.5:3,4,0:7:99:0,1,2\t1/1:.:0,9,0:.:5:7,0,0",
+            "GT:AD:DP\t0/1\t./.:1,2,3:6",
+            "GT:AB:DP\t0/1:.,.:3\t./.",
+            "GT:DP:ZZ\t0/1:1:x\t0/1:2:y",
+        ] {
+            let (raw, full) = paths.both(&format!("{site}\t{block}"));
+            // The last has an id no line declares.
+            assert_eq!(raw.is_none(), block.contains("ZZ"), "{block}");
+            if let Some(raw) = raw {
+                assert_eq!(raw, full.unwrap(), "{block}");
+            }
+        }
+        for block in [
+            "GT:DP:AD\t0/1:7:3,4\t0/1:7:3,4",
+            "GT:DP\t0/1:.\t0/1:7",
+            "GT:DP:GQ\t0/1:.:3\t0/1:.:4",
+            "GT:DP\t0/1:07\t0/1:7",
+            "GT:DP\t0/1:-1\t0/1:7",
+            "GT:GQ\t0/1:100\t0/1:7",
+            "GT:GQ\t0/1:7.5\t0/1:7",
+            "GT:AD\t0/1:3,.\t0/1:3,4",
+            "GT:AB\t0/1:a%3Ab\t0/1:7",
+            "GT:AB\t0/1:\t0/1:7",
+            "GT:FT\t0/1:PASS\t0/1:q10",
+            "GT:GL\t0/1:-1,0,-2\t0/1:-1,0,-2",
+            "GT\t0/3\t0/1",
+            "GT\t0/1|2\t0/1",
+            "GT\t0//1\t0/1",
+            "GT\t00/1\t0/1",
+            "GT\t\t0/1",
+            "GT\t0/1",
+            "GT\t0/1:3\t0/1",
+            "DP\t3\t4",
+        ] {
+            assert_eq!(paths.both(&format!("{site}\t{block}")).0, None, "{block}");
+        }
+        // Under a header with the samples in order, the columns follow it; under one without
+        // samples there are none, and other samples than these are the encoder's to look up.
+        let named = |samples: &[&str]| VcfHeader {
+            lines: file.header.lines.clone(),
+            samples: samples.iter().map(|name| name.to_string()).collect(),
+        };
+        let line = format!("{site}\tGT:DP\t0/1:7\t1/1:8");
+        for (samples, written) in [
+            (&["a", "b"][..], format!("{site}\tGT:DP\t1/1:8\t0/1:7")),
+            (&[], site.to_string()),
+        ] {
+            let types = RawTypes::new(&file.header, &named(samples), true).unwrap();
+            let record = raw_record(&line, &file.header, &types).unwrap();
+            assert_eq!(record.raw, Some(written));
+        }
+        for samples in [&["a"][..], &["a", "c"], &["a", "a"]] {
+            assert!(RawTypes::new(&file.header, &named(samples), true).is_none());
+        }
+        // The block of a file that has them in order is written as it stands under any header.
+        let file = read_vcf(&header.replace("FORMAT\tb\ta", "FORMAT\ta\tb")).unwrap();
+        for samples in [&["a", "b"][..], &["b", "a"], &["c", "d"]] {
+            let types = RawTypes::new(&file.header, &named(samples), true).unwrap();
+            let record = raw_record(&line, &file.header, &types).unwrap();
+            assert_eq!(record.raw.as_ref(), Some(&line));
         }
     }
 

@@ -28,8 +28,11 @@
 //! And the no-call rule is on the **base**, not the quality: `INCLUDE_NO_CALLS` defaults to
 //! false, so the quality at an `N` position is discarded however good it is.
 
+use crate::bam_stream::AsRead;
+use crate::base_class::{is_no_call, ByteCounts};
+use crate::single_pass_driver::Tally;
+use htsjdk_bam::header::SamHeader;
 use htsjdk_bam::record::BamRecord;
-use htsjdk_bam::sequence::is_no_call;
 use htsjdk_bam::tag::{Tag, TagValue};
 use htsjdk_metrics::file::Histogram as OutHistogram;
 
@@ -52,17 +55,32 @@ pub struct Options {
 /// quality above 127 would index negatively and throw rather than wrap. BAM qualities are
 /// 0..93 and `OQ` characters are 33..126, so the range is never approached, but the size is
 /// htsjdk's and is kept.
+#[derive(Clone)]
 pub struct QualityScoreDistribution {
     options: Options,
-    q_counts: [i64; 128],
+    q_counts: ByteCounts<128>,
     oq_counts: [i64; 128],
+}
+
+impl Tally for QualityScoreDistribution {
+    fn accept(&mut self, _: &SamHeader, read: &AsRead) -> Result<(), String> {
+        self.accept(read.record);
+        Ok(())
+    }
+
+    fn merge(&mut self, other: Self) {
+        self.q_counts.merge(&other.q_counts);
+        for (count, more) in self.oq_counts.iter_mut().zip(other.oq_counts) {
+            *count += more;
+        }
+    }
 }
 
 impl QualityScoreDistribution {
     pub fn new(options: Options) -> Self {
         QualityScoreDistribution {
             options,
-            q_counts: [0; 128],
+            q_counts: ByteCounts::default(),
             oq_counts: [0; 128],
         }
     }
@@ -85,9 +103,14 @@ impl QualityScoreDistribution {
         if oq.is_none() {
             // The loop below without the OQ count, as the common record has no OQ: the zip ends
             // where the bases do, as its `break` does.
-            let include_no_calls = self.options.include_no_calls;
-            for (&qual, &base) in quals.iter().zip(bases) {
-                self.q_counts[qual as usize] += i64::from(include_no_calls || !is_no_call(base));
+            let length = quals.len().min(bases.len());
+            let (quals, bases) = (&quals[..length], &bases[..length]);
+            self.q_counts.add(quals);
+            // Few reads have a no-call, and to look for one is a fraction of counting around it.
+            if !self.options.include_no_calls && crate::base_class::any(bases, is_no_call) {
+                for (&qual, &base) in quals.iter().zip(bases) {
+                    self.q_counts.add_to(qual, -i64::from(is_no_call(base)));
+                }
             }
             return;
         }
@@ -101,7 +124,7 @@ impl QualityScoreDistribution {
                 None => break,
             };
             if self.options.include_no_calls || is_call {
-                self.q_counts[qual as usize] += 1;
+                self.q_counts.add_to(qual, 1);
                 if let Some(oq) = &oq {
                     if let Some(&v) = oq.get(i) {
                         self.oq_counts[v as usize] += 1;
@@ -126,7 +149,8 @@ impl QualityScoreDistribution {
                 .map(|(i, &c)| (i as u8, c as f64))
                 .collect()
         };
-        (collect(&self.q_counts), collect(&self.oq_counts))
+        let q_counts = std::array::from_fn(|q| self.q_counts.of(q));
+        (collect(&q_counts), collect(&self.oq_counts))
     }
 
     /// The tool's metrics file under `headers`: the two histograms of [`Self::finish`].

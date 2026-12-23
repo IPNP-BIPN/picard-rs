@@ -142,6 +142,19 @@ pub struct Counts {
     pub ref_g_oxidated_c: i64,
 }
 
+impl std::ops::AddAssign for Counts {
+    fn add_assign(&mut self, other: Self) {
+        self.ref_c_control_a += other.ref_c_control_a;
+        self.ref_c_oxidated_a += other.ref_c_oxidated_a;
+        self.ref_c_control_c += other.ref_c_control_c;
+        self.ref_c_oxidated_c += other.ref_c_oxidated_c;
+        self.ref_g_control_a += other.ref_g_control_a;
+        self.ref_g_oxidated_a += other.ref_g_oxidated_a;
+        self.ref_g_control_c += other.ref_g_control_c;
+        self.ref_g_oxidated_c += other.ref_g_oxidated_c;
+    }
+}
+
 /// `computeAlleleFraction`, on one read at one site.
 ///
 /// The read's own orientation is undone first, and then the question is which END of the pair

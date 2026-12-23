@@ -21,7 +21,6 @@
 //! output entirely when there is nothing to do) are separate surfaces; the port asserts there are no
 //! secondary/supplementary records rather than emitting a half-fixed template.
 
-use htsjdk_bam::fastq::fastq_to_phred;
 use htsjdk_bam::pair::set_mate_info;
 use htsjdk_bam::record::BamRecord;
 use htsjdk_bam::sam_file::{read_sam_with, write_sam};
@@ -165,7 +164,7 @@ fn is_primary(rec: &BamRecord) -> bool {
 /// `RESTORE_ORIGINAL_QUALITIES`: move the `OQ` tag back into `QUAL` and drop it.
 pub fn restore_original_qualities(rec: &mut BamRecord) {
     if let Some(TagValue::Str(oq)) = rec.tags.get(Tag::new(b"OQ")) {
-        rec.base_qualities = fastq_to_phred(oq);
+        rec.base_qualities = crate::base_class::fastq_to_phred(oq);
         rec.tags.remove(Tag::new(b"OQ"));
     }
 }

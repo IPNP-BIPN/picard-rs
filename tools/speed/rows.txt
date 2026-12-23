@@ -4,14 +4,19 @@
 # dbSNP's sites, intervals, chain, GFF), $N nonbam/ (make_nonbam_inputs.py), $P Picard-made
 # inputs (prep lines below, run once, unmeasured), $RUN/$R384 Illumina basecalls, $A arrays,
 # $O the row's output directory. Derived by tools/speed/make_scale_inputs.py.
+# A prep line is known to be done by its place in this list: new ones go last.
 prep CollectVariantCallingMetrics I=$G/big.vcf DBSNP=$N/dbsnp.vcf O=$P/cvcm SD=$D
 prep CrosscheckFingerprints I=$N/fp_many.vcf CROSSCHECK_BY=SAMPLE HAPLOTYPE_MAP=$N/hap.txt O=$P/xc.txt LOD_THRESHOLD=-5 EXIT_CODE_WHEN_MISMATCH=0
 prep ExtractIlluminaBarcodes BASECALLS_DIR=$RUN READ_STRUCTURE=25T8B25T BARCODE_FILE=$N/ill_barcodes.txt LANE=1 OUTPUT_DIR=$P/bc METRICS_FILE=$P/bc_metrics.txt
 prep ExtractIlluminaBarcodes BASECALLS_DIR=$R384 READ_STRUCTURE=25T8B25T BARCODE_FILE=$N/ill_barcodes_384.txt LANE=1 OUTPUT_DIR=$P/bc384 METRICS_FILE=$P/bc384_metrics.txt
+prep VcfFormatConverter I=$G/big.vcf O=$P/big.vcf.gz REQUIRE_INDEX=false
 prep RevertSam I=$Q O=$P/unmapped.bam
 prep CollectInsertSizeMetrics I=$I O=$P/k.txt H=$P/k.pdf
 prep CollectSequencingArtifactMetrics I=$I O=$P/t R=$R
 prep CollectQualityYieldMetrics I=$I O=$P/qy.txt
+prep VcfFormatConverter I=$G/trio_pl.vcf O=$P/trio_pl.vcf.gz REQUIRE_INDEX=false
+prep UpdateVcfSequenceDictionary I=$S/truth.chr20.vcf.gz SD=$D O=$P/truth.vcf.gz CREATE_INDEX=true
+prep ExtractFingerprint I=$I H=$N/hap.txt O=$P/fp_one.vcf R=$R
 AddCommentsToBam I=$W/bench.bam O=$O/a.bam C=hello
 AddOATag I=$I O=$O/b.bam
 AddOrReplaceReadGroups I=$I O=$O/c.bam RGLB=l RGPL=ILLUMINA RGPU=u RGSM=s
@@ -30,27 +35,27 @@ CollectJumpingLibraryMetrics I=$I O=$O/l.txt
 CollectMultipleMetrics I=$I O=$O/m R=$R
 CollectOxoGMetrics I=$I O=$O/n.txt R=$R
 CollectQualityYieldMetrics I=$I O=$O/o.txt
-# CollectQualityYieldMetricsFlow: both sides refuse a non-flow BAM ("Reads should originate from a flow based platform"); no flow data at scale.
-# CollectQualityYieldMetricsSNVQ: both sides need SNVQ tags (Picard throws a NullPointerException without them); none at scale.
+CollectQualityYieldMetricsFlow I=$B/flow.bam O=$O/o2.txt INCLUDE_BQ_HISTOGRAM=true
+CollectQualityYieldMetricsSNVQ I=$B/flow.bam O=$O/o3.txt INCLUDE_BQ_HISTOGRAM=true
 CollectRawWgsMetrics I=$I O=$O/p.txt R=$R
 CollectRnaSeqMetrics I=$I O=$O/q.txt REF_FLAT=$B/refflat.txt STRAND_SPECIFICITY=NONE
 CollectRrbsMetrics I=$I M=$O/r R=$R
-CollectSamErrorMetrics I=$I O=$O/s R=$R V=$S/dbsnp138.chr20.vcf.gz
+CollectSamErrorMetrics I=$I O=$O/s R=$R V=$S/dbsnp138.chr20.vcf.gz MAX_LOCI=2000000
 CollectSequencingArtifactMetrics I=$I O=$O/t R=$R
 CollectTargetedPcrMetrics I=$I O=$O/u.txt R=$R AMPLICON_INTERVALS=$T TARGET_INTERVALS=$T
-CollectUmiPrevalenceMetrics I=$I O=$O/v.txt
+CollectUmiPrevalenceMetrics I=$B/umi.bam O=$O/v.txt
 CollectWgsMetrics I=$I O=$O/w.txt R=$R
 CollectWgsMetricsWithNonZeroCoverage I=$I O=$O/w2.txt CHART=$O/w2.pdf R=$R
 CompareSAMs $I $B/coord.bam O=$O/x.txt
 DownsampleSam I=$I O=$O/y.bam P=0.5
 EstimateLibraryComplexity I=$I O=$O/z.txt
-FilterSamReads I=$I O=$O/fa.bam FILTER=includeAligned
+FilterSamReads I=$P/unmapped.bam O=$O/fa.bam FILTER=excludeAligned
 FixMateInformation I=$Q O=$O/fb.bam
 GatherBamFiles I=$I O=$O/fc.bam
 MarkDuplicates I=$I O=$O/fd.bam M=$O/fd.txt
 MarkDuplicatesWithMateCigar I=$I O=$O/fe.bam M=$O/fe.txt
 SimpleMarkDuplicatesWithMateCigar I=$I O=$O/ff.bam M=$O/ff.txt
-UmiAwareMarkDuplicatesWithMateCigar I=$I O=$O/fg.bam M=$O/fg.txt UMI_METRICS=$O/fg2.txt
+UmiAwareMarkDuplicatesWithMateCigar I=$B/umi.bam O=$O/fg.bam M=$O/fg.txt UMI_METRICS=$O/fg2.txt
 MarkIlluminaAdapters I=$P/unmapped.bam O=$O/fh.bam M=$O/fh.txt
 MeanQualityByCycle I=$I O=$O/fi.txt CHART=$O/fi.pdf
 MergeSamFiles I=$I I=$B/coord.bam O=$O/fj.bam
@@ -58,12 +63,12 @@ PositionBasedDownsampleSam I=$I O=$O/fk.bam FRACTION=0.5
 QualityScoreDistribution I=$I O=$O/fl.txt CHART=$O/fl.pdf
 ReorderSam I=$I O=$O/fm.bam SEQUENCE_DICTIONARY=$B/bench.dict
 ReplaceSamHeader I=$W/bench.bam HEADER=$B/coord.bam O=$O/fn.bam
-RevertOriginalBaseQualitiesAndAddMateCigar I=$Q O=$O/fo.bam
+RevertOriginalBaseQualitiesAndAddMateCigar I=$B/tags.bam O=$O/fo.bam
 RevertSam I=$I O=$O/fp.bam
 MergeBamAlignment UNMAPPED_BAM=$P/unmapped.bam ALIGNED_BAM=$Q R=$R O=$O/fp2.bam
 SamFormatConverter I=$I O=$O/fq.sam
 SamToFastq I=$Q F=$O/fr1.fq F2=$O/fr2.fq VALIDATION_STRINGENCY=SILENT
-SamToFastqWithTags I=$Q F=$O/fs1.fq F2=$O/fs2.fq QUALITY_TAG_GROUP=OQ SEQUENCE_TAG_GROUP=OA
+SamToFastqWithTags I=$B/tags.bam F=$O/fs1.fq F2=$O/fs2.fq QUALITY_TAG_GROUP=QX SEQUENCE_TAG_GROUP=RX
 SetNmMdAndUqTags I=$I O=$O/ft.bam R=$R
 SetNmAndUqTags I=$I O=$O/ft2.bam R=$R
 SortSam I=$I O=$O/fu.bam SORT_ORDER=queryname
@@ -75,7 +80,7 @@ CheckDuplicateMarking I=$B/md.bam
 CollectVariantCallingMetrics I=$G/big.vcf DBSNP=$N/dbsnp.vcf O=$O/cvcm SD=$D
 AccumulateVariantCallingMetrics I=$P/cvcm I=$P/cvcm O=$O/avcm
 FilterVcf I=$G/big.vcf O=$O/filter.vcf MIN_DP=10 MIN_GQ=20 MIN_AB=0.2
-FindMendelianViolations I=$G/big.vcf TRIOS=$G/trio.ped O=$O/mendel.txt
+FindMendelianViolations I=$P/trio_pl.vcf.gz TRIOS=$G/trio.ped O=$O/mendel.txt
 FixVcfHeader I=$N/big_missing.vcf O=$O/fixed.vcf
 GatherVcfs I=$N/part1.vcf I=$N/part2.vcf I=$N/part3.vcf I=$N/part4.vcf O=$O/gathered.vcf
 GenotypeConcordance TRUTH_VCF=$G/big.vcf CALL_VCF=$N/big_call.vcf TRUTH_SAMPLE=child CALL_SAMPLE=child O=$O/gc OUTPUT_VCF=true
@@ -85,7 +90,7 @@ MakeVcfSampleNameMap I=$N/big_one.vcf O=$O/names.txt
 MergeVcfs I=$N/part1.vcf I=$N/part2.vcf I=$N/part3.vcf I=$N/part4.vcf O=$O/merged.vcf
 RenameSampleInVcf I=$N/big_one.vcf O=$O/renamed.vcf NEW_SAMPLE_NAME=renamed
 SortVcf I=$G/shuffled.vcf O=$O/sorted.vcf
-SplitVcfs I=$G/big.vcf SNP_OUTPUT=$O/snp.vcf INDEL_OUTPUT=$O/indel.vcf
+SplitVcfs I=$G/big.vcf SNP_OUTPUT=$O/snp.vcf INDEL_OUTPUT=$O/indel.vcf STRICT=false
 UpdateVcfSequenceDictionary I=$G/big.vcf O=$O/updated.vcf SD=$D
 VcfFormatConverter I=$G/big.vcf O=$O/converted.vcf REQUIRE_INDEX=false
 VcfToIntervalList I=$G/big.vcf O=$O/vcf.interval_list
@@ -102,7 +107,7 @@ CreateBafRegressMetricsFile I=$N/bafregress.txt O=$O/baf
 CreateVerifyIDIntensityContaminationMetricsFile I=$N/verifyidintensity.txt O=$O/verifyid
 ConvertHaplotypeDatabaseToVcf I=$N/hap.txt O=$O/hap.vcf R=$R
 LiftOverHaplotypeMap I=$N/hap.txt O=$O/hap_lifted.txt CHAIN=$G/identity.chain SD=$D
-CheckFingerprint I=$I GENOTYPES=$G/big.vcf HAPLOTYPE_MAP=$N/hap.txt O=$O/cfp EXPECTED_SAMPLE_ALIAS=child R=$R
+CheckFingerprint I=$I GENOTYPES=$P/fp_one.vcf HAPLOTYPE_MAP=$N/hap.txt O=$O/cfp EXPECTED_SAMPLE_ALIAS=NA12878 R=$R
 ExtractFingerprint I=$I O=$O/efp.vcf HAPLOTYPE_MAP=$N/hap.txt R=$R
 IdentifyContaminant I=$I O=$O/contam.vcf HAPLOTYPE_MAP=$N/hap.txt R=$R
 CalculateFingerprintMetrics I=$I O=$O/cfm.txt HAPLOTYPE_MAP=$N/hap.txt R=$R
@@ -136,12 +141,12 @@ AccumulateQualityYieldMetrics I=$P/qy.txt I=$P/qy.txt I=$P/qy.txt I=$P/qy.txt I=
 CompareMetrics I=$P/k.txt I=$P/k.txt O=$O/cmp.txt
 ConvertSequencingArtifactToOxoG INPUT_BASE=$P/t OUTPUT_BASE=$O/oxog
 # The real chr20 VCFs, block-gzipped and indexed, as they come.
-MakeSitesOnlyVcf@gnomad I=$S/gnomad.chr20.vcf.gz O=$O/sites.vcf.gz
-SplitVcfs@gnomad I=$S/gnomad.chr20.vcf.gz SNP_OUTPUT=$O/snp.vcf.gz INDEL_OUTPUT=$O/indel.vcf.gz STRICT=false
-VcfToIntervalList@gnomad I=$S/gnomad.chr20.vcf.gz O=$O/vcf.interval_list
-VcfFormatConverter@gnomad I=$S/gnomad.chr20.vcf.gz O=$O/converted.vcf.gz
-UpdateVcfSequenceDictionary@gnomad I=$S/gnomad.chr20.vcf.gz O=$O/updated.vcf.gz SD=$D
-LiftoverVcf@gnomad I=$S/gnomad.chr20.vcf.gz O=$O/lifted.vcf.gz REJECT=$O/rejected.vcf.gz CHAIN=$G/identity.chain R=$R
-CollectVariantCallingMetrics@gnomad I=$S/gnomad.chr20.vcf.gz DBSNP=$S/dbsnp138.chr20.vcf.gz O=$O/cvcm SD=$D
+MakeSitesOnlyVcf@phase1 I=$S/phase1.chr20.vcf.gz O=$O/sites.vcf.gz
+SplitVcfs@phase1 I=$S/phase1.chr20.vcf.gz SNP_OUTPUT=$O/snp.vcf.gz INDEL_OUTPUT=$O/indel.vcf.gz STRICT=false
+VcfToIntervalList@phase1 I=$S/phase1.chr20.vcf.gz O=$O/vcf.interval_list
+VcfFormatConverter@phase1 I=$S/phase1.chr20.vcf.gz O=$O/converted.vcf.gz
+UpdateVcfSequenceDictionary@phase1 I=$S/phase1.chr20.vcf.gz O=$O/updated.vcf.gz SD=$D
+LiftoverVcf@phase1 I=$S/phase1.chr20.vcf.gz O=$O/lifted.vcf.gz REJECT=$O/rejected.vcf.gz CHAIN=$G/identity.chain R=$R
+CollectVariantCallingMetrics@truth I=$P/truth.vcf.gz DBSNP=$N/dbsnp.vcf O=$O/cvcm SD=$D
 SortVcf@dbsnp I=$S/dbsnp138.chr20.vcf.gz O=$O/sorted.vcf.gz
-CollectVariantCallingMetrics@dbsnp I=$S/dbsnp138.chr20.vcf.gz DBSNP=$S/dbsnp138.chr20.vcf.gz O=$O/cvcm SD=$D
+MergeSamFiles@queryname I=$Q I=$B/coord.bam O=$O/fj2.bam

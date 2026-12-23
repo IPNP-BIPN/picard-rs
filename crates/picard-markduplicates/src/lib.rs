@@ -49,13 +49,13 @@ pub mod flow;
 pub mod murmur3;
 
 use foldhash::{HashMap, HashMapExt};
-use std::cmp::Reverse;
-use std::collections::BinaryHeap;
 use std::fs::File;
 use std::hash::BuildHasher;
-use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::io;
+use std::os::unix::fs::FileExt;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use flow::{FlowArguments, FlowCounts, FlowEnds};
 use htsjdk_bam::cigar::{Cigar, Op};
@@ -210,7 +210,7 @@ pub fn base_quality_score(qualities: &[u8]) -> i16 {
 /// One record, reduced to what the two passes read. The cigar, the qualities and the mate cigar
 /// are kept as what is read of them ([`Span`], [`base_quality_score`] and the read length), so a
 /// file's worth of these holds no per-record allocation but the name.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Record {
     pub name: String,
     pub flags: u16,
@@ -488,20 +488,18 @@ pub fn rapid_parse_int(text: &str) -> Option<i32> {
 /// The last three colon-separated fields are tile, x and y, and the name is REFUSED unless it has
 /// exactly five or seven fields: a name with six is not half-parsed, it has no location at all.
 pub fn location(name: &str) -> Location {
-    let fields: Vec<&str> = name.split(':').collect();
-    if fields.len() < 3 {
-        return Location::default();
-    }
-    if fields.len() != 5 && fields.len() != 7 {
-        return Location::default();
-    }
-    let last_three = &fields[fields.len() - 3..];
+    let mut from_the_end = name.rsplitn(4, ':');
     let mut parsed = [0i32; 3];
-    for (slot, field) in parsed.iter_mut().zip(last_three) {
-        match rapid_parse_int(field) {
+    for slot in parsed.iter_mut().rev() {
+        match from_the_end.next().and_then(rapid_parse_int) {
             Some(value) => *slot = value,
             None => return Location::default(),
         }
+    }
+    // Two fields before those three, or four.
+    let before = from_the_end.next().map(|rest| rest.matches(':').count());
+    if !matches!(before, Some(1 | 3)) {
+        return Location::default();
     }
     Location {
         tile: parsed[0] as i16,
@@ -603,30 +601,8 @@ impl ReadEnds {
 
 /// `MarkDuplicates.buildReadEnds`, over one record.
 pub fn build_read_ends(record: &Record, index: usize, options: &Options) -> ReadEnds {
-    ReadEnds {
-        library: record.library.clone(),
-        read1_reference_index: record.reference_index,
-        read1_coordinate: record.five_prime_coordinate(),
-        read2_reference_index: if record.paired() && !record.mate_unmapped() {
-            record.mate_reference_index
-        } else {
-            -1
-        },
-        read2_coordinate: -1,
-        orientation: if record.reverse_strand() { R } else { F },
-        orientation_for_optical_duplicates: 0,
-        read1_index_in_file: index,
-        read2_index_in_file: index,
-        score: duplicate_score_with(record, options.scoring, options.assume_mate_cigar),
-        location: if options.parse_read_names {
-            location_with(&record.name, &options.read_name_regex)
-        } else {
-            Location::default()
-        },
-        read_group: record.read_group,
-        barcode: record.barcode.clone().filter(|_| options.uses_barcodes()),
-        is_optical_duplicate: false,
-    }
+    let barcode = record.barcode.clone().filter(|_| options.uses_barcodes());
+    Packed::of(record, index, options, 0, 0).unpacked(record.library.clone(), barcode)
 }
 
 /// `OpticalDuplicateFinder.closeEnough`: the same read group, the same tile, and within the
@@ -928,10 +904,10 @@ fn key_with<'a>(
 }
 
 /// The best of a set: the FIRST with the highest score, because the comparison is `>`.
-fn best(list: &[ReadEnds]) -> usize {
+fn best(set: &[Packed]) -> usize {
     let mut best_index = 0;
     let mut max = 0i16;
-    for (index, ends) in list.iter().enumerate() {
+    for (index, ends) in set.iter().enumerate() {
         if ends.score > max || index == 0 {
             max = ends.score;
             best_index = index;
@@ -956,7 +932,7 @@ pub fn mark(records: &[Record], options: &Options) -> Marking {
 /// The pieces are public for a caller that streams the file twice instead of holding it:
 /// [`ReadEndsBuilder`] over the first pass, [`Flags`] and [`Tally`] over the second.
 pub fn mark_sorted(records: &[Record], options: &Options, queryname: bool) -> Marking {
-    let mut ends = ReadEndsBuilder::new(options, queryname);
+    let mut ends = ReadEndsBuilder::new(Gathering::new(options), queryname);
     // Nothing spills without `spilling`, and only a spill does I/O.
     for record in records {
         ends.push(record).expect("an in-memory pass does no I/O");
@@ -1019,24 +995,81 @@ struct Packed {
 const _: () = assert!(std::mem::size_of::<Packed>() == 64);
 
 /// [`Packed::order`]: the chunk's key, then the order inside a chunk.
-type Order = (
-    u32,
-    u32,
-    i32,
-    i32,
-    u8,
-    i32,
-    i32,
-    (i32, i32, i32),
-    usize,
-    usize,
-);
+type Order = (Place, u8, i32, i32, (i32, i32, i32), usize, usize);
+
+/// What [`Packed::order`] begins with, which no chunk has two of: library, barcode, read1.
+type Place = (u32, u32, i32, i32);
 
 impl Packed {
+    /// `buildReadEnds`, with the numbers of the record's library and barcode.
+    fn of(record: &Record, index: usize, options: &Options, library: u32, barcode: u32) -> Packed {
+        Packed {
+            read1_index_in_file: index,
+            read2_index_in_file: index,
+            read1_reference_index: record.reference_index,
+            read1_coordinate: record.five_prime_coordinate(),
+            read2_reference_index: if record.paired() && !record.mate_unmapped() {
+                record.mate_reference_index
+            } else {
+                -1
+            },
+            read2_coordinate: -1,
+            read_group: record.read_group,
+            library,
+            barcode,
+            location: if options.parse_read_names {
+                location_with(&record.name, &options.read_name_regex)
+            } else {
+                Location::default()
+            },
+            score: duplicate_score_with(record, options.scoring, options.assume_mate_cigar),
+            orientation: if record.reverse_strand() { R } else { F },
+            orientation_for_optical_duplicates: 0,
+        }
+    }
+
+    fn unpacked(&self, library: Arc<str>, barcode: Option<String>) -> ReadEnds {
+        ReadEnds {
+            library,
+            read1_reference_index: self.read1_reference_index,
+            read1_coordinate: self.read1_coordinate,
+            read2_reference_index: self.read2_reference_index,
+            read2_coordinate: self.read2_coordinate,
+            orientation: self.orientation,
+            orientation_for_optical_duplicates: self.orientation_for_optical_duplicates,
+            read1_index_in_file: self.read1_index_in_file,
+            read2_index_in_file: self.read2_index_in_file,
+            score: self.score,
+            location: self.location,
+            read_group: self.read_group,
+            barcode,
+            is_optical_duplicate: false,
+        }
+    }
+
+    fn place(&self) -> Place {
+        (
+            self.library,
+            self.barcode,
+            self.read1_reference_index,
+            self.read1_coordinate,
+        )
+    }
+
+    /// Whether `areComparableForDuplicates` has the two in one chunk: of pairs, or of whatever is
+    /// at one place.
+    fn is_with(&self, other: &Packed, compare_read2: bool) -> bool {
+        let read2 = |ends: &Packed| (ends.read2_reference_index, ends.read2_coordinate);
+        self.place() == other.place()
+            && self.orientation == other.orientation
+            && (!compare_read2 || read2(self) == read2(other))
+    }
+
     /// `ReadEndsMDComparator`: library, barcode, read1, orientation, read2, the physical location
-    /// and the indexes in the file. Equal keys are next to one another, each chunk in the order
-    /// [`chunks`] sorts one into; the libraries and barcodes go by their numbers, which only
-    /// changes the order the chunks come in.
+    /// (-1 where none was parsed) and the indexes in the file. The ends of a chunk are next to one
+    /// another; the libraries and barcodes go by their numbers, which only changes the order the
+    /// chunks come in. Within one file the location rarely ties apart from the index; two merged
+    /// files with different name styles do.
     fn order(&self) -> Order {
         let l = self.location;
         let location = if l.known {
@@ -1045,10 +1078,7 @@ impl Packed {
             (-1, -1, -1)
         };
         (
-            self.library,
-            self.barcode,
-            self.read1_reference_index,
-            self.read1_coordinate,
+            self.place(),
             self.orientation,
             self.read2_reference_index,
             self.read2_coordinate,
@@ -1061,7 +1091,7 @@ impl Packed {
     /// The bytes of one end in a spilled run.
     const BYTES: usize = 59;
 
-    fn write_to(&self, out: &mut impl Write) -> io::Result<()> {
+    fn write_to(&self, out: &mut Vec<u8>) {
         let mut bytes = [0u8; Self::BYTES];
         let mut at = 0;
         let mut put = |field: &[u8]| {
@@ -1083,16 +1113,10 @@ impl Packed {
         put(&[u8::from(self.location.known)]);
         put(&self.score.to_le_bytes());
         put(&[self.orientation, self.orientation_for_optical_duplicates]);
-        out.write_all(&bytes)
+        out.extend_from_slice(&bytes);
     }
 
-    /// The next end of a run, `None` at its end.
-    fn read_from(input: &mut BufReader<File>) -> io::Result<Option<Packed>> {
-        if input.fill_buf()?.is_empty() {
-            return Ok(None);
-        }
-        let mut bytes = [0u8; Self::BYTES];
-        input.read_exact(&mut bytes)?;
+    fn read_from(bytes: &[u8; Self::BYTES]) -> Packed {
         let mut at = 0;
         let mut take = |n: usize| {
             at += n;
@@ -1115,7 +1139,7 @@ impl Packed {
         let known = take(1)[0] != 0;
         let score = i16::from_le_bytes(take(2).try_into().expect("2 bytes"));
         let orientations = take(2);
-        Ok(Some(Packed {
+        Packed {
             read1_index_in_file,
             read2_index_in_file,
             read1_reference_index,
@@ -1129,165 +1153,193 @@ impl Packed {
             score,
             orientation: orientations[0],
             orientation_for_optical_duplicates: orientations[1],
-        }))
+        }
     }
 }
 
 /// Where the read ends go once RAM holds `max_in_ram` of a list: Picard's `SortingCollection`
 /// of `ReadEndsForMarkDuplicates`, whose `maxInMemory` the caller works out.
-///
-/// It mirrors `sort_sam::SortingCollection` rather than calling it, as this module needs nothing
-/// but std and the crates it already names.
 #[derive(Debug, Clone)]
 pub struct Spill {
     pub max_in_ram: usize,
     pub tmp_dir: PathBuf,
 }
 
-/// How many runs are merged at once, as in SortSam: merging the runs so far into one run first
-/// gives the same order, since they all come before the runs still to come.
-const MAX_OPEN_RUNS: usize = 256;
+/// The one file for what is spilled, and how many bytes of it are taken. It has no name from the
+/// first, so that nothing is left behind.
+struct Disk {
+    spill: Spill,
+    file: Mutex<Option<(Arc<File>, u64)>>,
+}
+
+impl Disk {
+    /// Room for `length` bytes, and where it is.
+    fn room(&self, length: u64) -> io::Result<(Arc<File>, u64)> {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let mut held = lock(&self.file);
+        if held.is_none() {
+            let n = NEXT.fetch_add(1, Ordering::Relaxed);
+            let name = format!("readends.{}.{n}.tmp", std::process::id());
+            let path = self.spill.tmp_dir.join(name);
+            let mut options = File::options();
+            let file = options
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .open(&path)?;
+            // shortcut: unlinking an open file keeps it readable on Unix only; Windows is not a
+            // target.
+            std::fs::remove_file(&path)?;
+            *held = Some((Arc::new(file), 0));
+        }
+        let (file, taken) = held.as_mut().expect("just made");
+        *taken += length;
+        Ok((file.clone(), *taken - length))
+    }
+}
+
+/// What a thread that panicked had locked: the panic is passed on where the thread is joined.
+fn lock<T>(held: &Mutex<T>) -> MutexGuard<'_, T> {
+    held.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Sorted ends on disk.
+#[derive(Default)]
+struct Run {
+    at: u64,
+    length: usize,
+    /// The place of every [`Run::STEP`]th.
+    marks: Vec<Place>,
+}
+
+impl Run {
+    const STEP: usize = 64;
+
+    /// The ends sorted and written. Stable, so that ends that tie keep the order they came in.
+    fn write(disk: &Disk, mut ends: Vec<Packed>) -> io::Result<Run> {
+        ends.sort_by_key(Packed::order);
+        let (file, at) = disk.room((ends.len() * Packed::BYTES) as u64)?;
+        let mut bytes = Vec::new();
+        let mut to = at;
+        for some in ends.chunks(1024) {
+            bytes.clear();
+            some.iter().for_each(|ends| ends.write_to(&mut bytes));
+            file.write_all_at(&bytes, to)?;
+            to += bytes.len() as u64;
+        }
+        Ok(Run {
+            at,
+            length: ends.len(),
+            marks: ends.iter().step_by(Run::STEP).map(Packed::place).collect(),
+        })
+    }
+
+    /// Adds to `ends` those from one place on and before the other, where there is one.
+    fn read(
+        &self,
+        file: &File,
+        (from, to): (Place, Option<Place>),
+        bytes: &mut Vec<u8>,
+        ends: &mut Vec<Packed>,
+    ) -> io::Result<()> {
+        // The first may be after the last mark before it.
+        let first = self.marks.partition_point(|mark| *mark < from);
+        let first = first.saturating_sub(1) * Run::STEP;
+        let last = to.map_or(self.length, |to| {
+            let last = self.marks.partition_point(|mark| *mark < to);
+            (last * Run::STEP).min(self.length)
+        });
+        bytes.resize(last.saturating_sub(first) * Packed::BYTES, 0);
+        file.read_exact_at(bytes, self.at + (first * Packed::BYTES) as u64)?;
+        let (whole, _) = bytes.as_chunks();
+        let within = |ends: &Packed| from <= ends.place() && to.is_none_or(|to| ends.place() < to);
+        ends.extend(whole.iter().map(Packed::read_from).filter(within));
+        Ok(())
+    }
+}
 
 /// One list of read ends, the pairs or the fragments: in RAM, and in sorted runs on disk.
 #[derive(Default)]
-struct EndList {
-    ram: Vec<Packed>,
-    runs: Vec<File>,
-    /// How many ends have gone to disk, so that an end's place in the list is still a number.
-    spilled: usize,
-}
+struct EndList(Mutex<(Vec<Packed>, Vec<Run>)>);
 
 impl EndList {
-    fn len(&self) -> usize {
-        self.spilled + self.ram.len()
-    }
-
-    /// `add`: spill first when RAM is already full, as `SortingCollection` does.
-    fn push(&mut self, ends: Packed, spill: Option<&Spill>) -> io::Result<()> {
-        if let Some(spill) = spill {
-            if self.ram.len() >= spill.max_in_ram.max(1) {
-                self.spill(&spill.tmp_dir)?;
-            }
-        }
-        self.ram.push(ends);
-        Ok(())
-    }
-
-    fn spill(&mut self, dir: &Path) -> io::Result<()> {
-        // Stable, so ends that tie keep the order they came in, as they do in [`chunks`].
-        self.ram.sort_by_key(Packed::order);
-        self.spilled += self.ram.len();
-        let run = write_run(dir, self.ram.drain(..).map(Ok))?;
-        self.runs.push(run);
-        if self.runs.len() == MAX_OPEN_RUNS {
-            let merged = Merge::new(std::mem::take(&mut self.runs))?;
-            let run = write_run(dir, merged)?;
-            self.runs.push(run);
-        }
-        Ok(())
-    }
-
-    /// The chunks of this list, from RAM when nothing spilled and from a merge of the runs when
-    /// something did.
-    fn chunks<'a>(
-        &'a mut self,
-        strings: &'a Strings,
-        compare_read2: bool,
-        spill: Option<&Spill>,
-    ) -> io::Result<Box<dyn Iterator<Item = io::Result<Vec<ReadEnds>>> + 'a>> {
-        if self.runs.is_empty() {
-            return Ok(Box::new(chunks(&self.ram, strings, compare_read2).map(Ok)));
-        }
-        if !self.ram.is_empty() {
-            let dir = &spill.expect("a list with runs was given a spill").tmp_dir;
-            self.spill(dir)?;
-        }
-        let mut merge = Merge::new(std::mem::take(&mut self.runs))?.peekable();
-        Ok(Box::new(std::iter::from_fn(move || {
-            let first = match merge.next()? {
-                Ok(first) => first,
-                Err(e) => return Some(Err(e)),
-            };
-            let key = strings.key(&first, compare_read2);
-            let mut chunk = vec![strings.unpack(&first)];
-            while let Some(Ok(next)) = merge.peek() {
-                if strings.key(next, compare_read2) != key {
-                    break;
-                }
-                chunk.push(strings.unpack(next));
-                merge.next();
-            }
-            if let Some(Err(_)) = merge.peek() {
-                if let Some(Err(e)) = merge.next() {
-                    return Some(Err(e));
-                }
-            }
-            Some(Ok(chunk))
-        })))
-    }
-}
-
-/// Writes ends to a fresh file in `dir`, unlinked at once so nothing is left behind, and rewound
-/// for reading.
-fn write_run(dir: &Path, ends: impl Iterator<Item = io::Result<Packed>>) -> io::Result<File> {
-    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let path = dir.join(format!("readends.{}.{n}.tmp", std::process::id()));
-    let file = File::options()
-        .read(true)
-        .write(true)
-        .create_new(true)
-        .open(&path)?;
-    // shortcut: unlinking an open file keeps it readable on Unix only; Windows is not a target.
-    std::fs::remove_file(&path)?;
-    let mut out = BufWriter::new(file);
-    for ends in ends {
-        ends?.write_to(&mut out)?;
-    }
-    let mut file = out.into_inner().map_err(|e| e.into_error())?;
-    file.seek(SeekFrom::Start(0))?;
-    Ok(file)
-}
-
-/// A k-way merge of sorted runs. Of two ends that tie, the one from the earlier run comes first,
-/// which is the order they were added in.
-struct Merge {
-    runs: Vec<BufReader<File>>,
-    heads: Vec<Option<Packed>>,
-    heap: BinaryHeap<Reverse<(Order, usize)>>,
-}
-
-impl Merge {
-    fn new(files: Vec<File>) -> io::Result<Merge> {
-        let mut merge = Merge {
-            heads: vec![None; files.len()],
-            runs: files.into_iter().map(BufReader::new).collect(),
-            heap: BinaryHeap::new(),
+    /// Takes all of `ends`, and has the calling thread write a run once RAM holds enough.
+    fn add(&self, ends: &mut Vec<Packed>, disk: Option<&Disk>) -> io::Result<()> {
+        let mut held = lock(&self.0);
+        let (ram, runs) = &mut *held;
+        ram.append(ends);
+        let Some(disk) = disk.filter(|disk| ram.len() >= disk.spill.max_in_ram.max(1)) else {
+            return Ok(());
         };
-        for run in 0..merge.runs.len() {
-            merge.refill(run)?;
-        }
-        Ok(merge)
-    }
-
-    fn refill(&mut self, run: usize) -> io::Result<()> {
-        if let Some(ends) = Packed::read_from(&mut self.runs[run])? {
-            self.heap.push(Reverse((ends.order(), run)));
-            self.heads[run] = Some(ends);
-        }
+        let room = Vec::with_capacity(ram.len());
+        let full = std::mem::replace(ram, room);
+        let number = runs.len();
+        runs.push(Run::default());
+        drop(held);
+        let run = Run::write(disk, full)?;
+        lock(&self.0).1[number] = run;
         Ok(())
     }
-}
 
-impl Iterator for Merge {
-    type Item = io::Result<Packed>;
-
-    fn next(&mut self) -> Option<io::Result<Packed>> {
-        let Reverse((_, run)) = self.heap.pop()?;
-        let ends = self.heads[run]
-            .take()
-            .expect("a run on the heap has a head");
-        Some(self.refill(run).map(|()| ends))
+    /// What `decide` makes of the whole list in its order, cut between places into parts for as
+    /// many threads.
+    fn decide(
+        self,
+        disk: Option<&Disk>,
+        threads: usize,
+        decide: impl Fn(&[Packed]) -> Decisions + Sync,
+    ) -> io::Result<Decisions> {
+        let (mut ram, mut runs) = self.0.into_inner().unwrap_or_else(PoisonError::into_inner);
+        let Some(disk) = disk.filter(|_| !runs.is_empty()) else {
+            ram.sort_by_key(Packed::order);
+            return Ok(decide(&ram));
+        };
+        if !ram.is_empty() {
+            runs.push(Run::write(disk, ram)?);
+        }
+        let (file, _) = disk.room(0)?;
+        // Long enough that a run has more for a part than the two ends of a step cut off it.
+        let size = disk.spill.max_in_ram.min(1 << 16);
+        let size = size.max(runs.len() * Run::STEP).div_ceil(Run::STEP);
+        let mut marks: Vec<Place> = runs.iter().flat_map(|run| &run.marks).copied().collect();
+        marks.sort_unstable();
+        let mut cuts: Vec<Place> = marks.into_iter().step_by(size).collect();
+        cuts.dedup();
+        let next = AtomicUsize::new(0);
+        let work = || -> io::Result<Vec<(usize, Decisions)>> {
+            let (mut decided, mut ends, mut bytes) = (Vec::new(), Vec::new(), Vec::new());
+            loop {
+                let part = next.fetch_add(1, Ordering::Relaxed);
+                let Some(&from) = cuts.get(part) else {
+                    return Ok(decided);
+                };
+                ends.clear();
+                for run in &runs {
+                    let within = (from, cuts.get(part + 1).copied());
+                    run.read(&file, within, &mut bytes, &mut ends)?;
+                }
+                // The runs are in the order they were taken in, and each is sorted already.
+                ends.sort_by_key(Packed::order);
+                decided.push((part, decide(&ends)));
+            }
+        };
+        let decided: io::Result<Vec<_>> = std::thread::scope(|scope| {
+            let threads = threads.min(cuts.len());
+            let others: Vec<_> = (1..threads).map(|_| scope.spawn(work)).collect();
+            let own = work();
+            let others = others.into_iter().map(|other| {
+                let joined = other.join();
+                joined.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+            });
+            std::iter::once(own).chain(others).collect()
+        });
+        let mut parts: Vec<_> = decided?.into_iter().flatten().collect();
+        parts.sort_unstable_by_key(|(part, _)| *part);
+        let mut whole = Decisions::default();
+        for (_, part) in parts {
+            whole.add(part);
+        }
+        Ok(whole)
     }
 }
 
@@ -1300,42 +1352,21 @@ struct Strings {
 }
 
 impl Strings {
-    fn pack(&mut self, ends: ReadEnds) -> Packed {
-        let library = match self.libraries.iter().position(|l| *l == ends.library) {
-            Some(position) => position,
-            None => {
-                self.libraries.push(ends.library);
-                self.libraries.len() - 1
-            }
-        } as u32;
-        let barcode = match ends.barcode {
-            None => u32::MAX,
-            Some(barcode) => self.barcode_number(barcode),
-        };
-        Packed {
-            read1_index_in_file: ends.read1_index_in_file,
-            read2_index_in_file: ends.read2_index_in_file,
-            read1_reference_index: ends.read1_reference_index,
-            read1_coordinate: ends.read1_coordinate,
-            read2_reference_index: ends.read2_reference_index,
-            read2_coordinate: ends.read2_coordinate,
-            read_group: ends.read_group,
-            library,
-            barcode,
-            location: ends.location,
-            score: ends.score,
-            orientation: ends.orientation,
-            orientation_for_optical_duplicates: ends.orientation_for_optical_duplicates,
-        }
+    fn library_number(&mut self, library: &Arc<str>) -> u32 {
+        let known = self.libraries.iter().position(|known| known == library);
+        known.unwrap_or_else(|| {
+            self.libraries.push(library.clone());
+            self.libraries.len() - 1
+        }) as u32
     }
 
-    fn barcode_number(&mut self, barcode: String) -> u32 {
-        match self.barcode_numbers.get(&barcode) {
+    fn barcode_number(&mut self, barcode: &str) -> u32 {
+        match self.barcode_numbers.get(barcode) {
             Some(&number) => number,
             None => {
                 let number = self.barcodes.len() as u32;
-                self.barcodes.push(barcode.clone());
-                self.barcode_numbers.insert(barcode, number);
+                self.barcodes.push(barcode.to_string());
+                self.barcode_numbers.insert(barcode.to_string(), number);
                 number
             }
         }
@@ -1356,79 +1387,84 @@ impl Strings {
         let mut pair = parts(first);
         let slot = if second_first_of_pair { 1 } else { 2 };
         pair[slot] = std::mem::take(&mut parts(second)[slot]);
-        self.barcode_number(pair.join("\0"))
+        self.barcode_number(&pair.join("\0"))
     }
 
     fn unpack(&self, packed: &Packed) -> ReadEnds {
-        ReadEnds {
-            library: self.libraries[packed.library as usize].clone(),
-            read1_reference_index: packed.read1_reference_index,
-            read1_coordinate: packed.read1_coordinate,
-            read2_reference_index: packed.read2_reference_index,
-            read2_coordinate: packed.read2_coordinate,
-            orientation: packed.orientation,
-            orientation_for_optical_duplicates: packed.orientation_for_optical_duplicates,
-            read1_index_in_file: packed.read1_index_in_file,
-            read2_index_in_file: packed.read2_index_in_file,
-            score: packed.score,
-            location: packed.location,
-            read_group: packed.read_group,
-            barcode: self.barcodes.get(packed.barcode as usize).cloned(),
-            is_optical_duplicate: false,
-        }
-    }
-
-    fn key(&self, packed: &Packed, compare_read2: bool) -> Key<'_> {
-        Key {
-            library: &self.libraries[packed.library as usize],
-            barcode: self
-                .barcodes
-                .get(packed.barcode as usize)
-                .map(String::as_str),
-            read1_reference_index: packed.read1_reference_index,
-            read1_coordinate: packed.read1_coordinate,
-            orientation: packed.orientation,
-            read2: compare_read2.then_some((packed.read2_reference_index, packed.read2_coordinate)),
-        }
+        packed.unpacked(
+            self.libraries[packed.library as usize].clone(),
+            self.barcodes.get(packed.barcode as usize).cloned(),
+        )
     }
 }
 
-/// The first pass, one record at a time: the read ends of the fragments and of the pairs, which
-/// is all the pass keeps of a record.
-pub struct ReadEndsBuilder<'o> {
+/// What is kept of a read until its mate comes.
+struct First {
+    index: usize,
+    reference_index: i32,
+    coordinate: i32,
+    library: u32,
+    barcode: u32,
+    location: Location,
+    score: i16,
+    orientation: u8,
+}
+
+/// The reads whose mate has not come, by read group and name: one name in two groups is two
+/// templates. A read is in it at most once, as the second of a name takes the first out.
+#[derive(Default)]
+pub struct Waiting(hashbrown::HashTable<(i32, Box<str>, First)>);
+
+/// A read with a mapped mate: which of the [`Batch::fragments`] is its end, and which of
+/// [`Batch::names`] its name.
+struct Mate {
+    hash: u64,
+    end: usize,
+    name: std::ops::Range<usize>,
+    first_of_pair: bool,
+}
+
+/// Into how many the reads that wait for their mate are shared out, by their name.
+pub const SHARDS: usize = 16;
+
+/// What a thread has gathered since it last put it with the rest.
+#[derive(Default)]
+pub struct Batch {
+    pairs: Vec<Packed>,
+    fragments: Vec<Packed>,
+    mates: [Vec<Mate>; SHARDS],
+    names: String,
+    /// The numbers of the libraries met.
+    libraries: Vec<(Arc<str>, u32)>,
+}
+
+/// The first pass: the read ends of the fragments and of the pairs, which is all that it keeps of a
+/// record. Threads can gather them together, each with a [`Batch`] of its own: the reads in any
+/// order, but for the search of their mates.
+pub struct Gathering<'o> {
     options: &'o Options,
-    queryname: bool,
     pairs: EndList,
     fragments: EndList,
-    strings: Strings,
-    // `tmp`, the map from a read group and a name to the first end of a pair seen. A key is in it
-    // at most once: its second record takes it out. The end itself is the fragment already pushed,
-    // so the map holds its place in `fragments`: a whole end per slot was most of its memory.
-    pending: HashMap<(i32, Box<str>), usize>,
-    // The pending ends whose fragment went to disk, kept by their place in `fragments`.
-    spilled_pending: HashMap<usize, Packed>,
-    spill: Option<Spill>,
-    // The name of the current run, and `duplicateIndex`, the index of its first record.
-    run_name: String,
-    run_start: usize,
-    records: usize,
+    strings: Mutex<Strings>,
+    names: foldhash::fast::RandomState,
+    disk: Option<Disk>,
+    /// Whether [`Decisions::representatives`] is asked for.
+    set_members: bool,
+    threads: usize,
     flow: Option<&'o FlowArguments>,
 }
 
-impl<'o> ReadEndsBuilder<'o> {
-    pub fn new(options: &'o Options, queryname: bool) -> Self {
-        ReadEndsBuilder {
+impl<'o> Gathering<'o> {
+    pub fn new(options: &'o Options) -> Self {
+        Gathering {
             options,
-            queryname,
             pairs: EndList::default(),
             fragments: EndList::default(),
-            strings: Strings::default(),
-            pending: HashMap::new(),
-            spilled_pending: HashMap::new(),
-            spill: None,
-            run_name: String::new(),
-            run_start: 0,
-            records: 0,
+            strings: Mutex::default(),
+            names: Default::default(),
+            disk: None,
+            set_members: true,
+            threads: 1,
             flow: None,
         }
     }
@@ -1441,24 +1477,208 @@ impl<'o> ReadEndsBuilder<'o> {
 
     /// Spill each list to `spill.tmp_dir` once `spill.max_in_ram` of its ends are in RAM.
     pub fn spilling(mut self, spill: Spill) -> Self {
-        self.spill = Some(spill);
+        let file = Mutex::default();
+        self.disk = Some(Disk { spill, file });
         self
     }
 
-    /// A fragment end, the pending ends it would take to disk kept aside first.
-    fn push_fragment(&mut self, fragment: Packed) -> io::Result<()> {
-        if let Some(spill) = &self.spill {
-            if self.fragments.ram.len() >= spill.max_in_ram.max(1) {
-                let base = self.fragments.spilled;
-                for &at in self.pending.values() {
-                    if at >= base {
-                        self.spilled_pending
-                            .insert(at, self.fragments.ram[at - base]);
+    /// Leave [`Decisions::representatives`] empty, for a run that tags no `DI` nor `DS`.
+    pub fn without_set_members(mut self) -> Self {
+        self.set_members = false;
+        self
+    }
+
+    /// How many threads [`Self::decide`] may use for what was spilled.
+    pub fn on(mut self, threads: usize) -> Self {
+        self.threads = threads;
+        self
+    }
+
+    /// Takes a record into a batch, `index` being its `indexForRead`.
+    pub fn push(&self, batch: &mut Batch, record: &Record, index: usize) {
+        if record.unmapped() || record.secondary_or_supplementary() {
+            return;
+        }
+        let same = |held: &Arc<str>| Arc::ptr_eq(held, &record.library) || *held == record.library;
+        let library = match batch.libraries.iter().find(|(held, _)| same(held)) {
+            Some((_, number)) => *number,
+            None => {
+                let number = lock(&self.strings).library_number(&record.library);
+                batch.libraries.push((record.library.clone(), number));
+                number
+            }
+        };
+        let barcode = record.barcode.as_deref();
+        let barcode = barcode.filter(|_| self.options.uses_barcodes());
+        let barcode = barcode.map_or(u32::MAX, |barcode| {
+            lock(&self.strings).barcode_number(barcode)
+        });
+        if record.paired() && !record.mate_unmapped() {
+            let hash = self.hash(record.read_group, &record.name);
+            let from = batch.names.len();
+            batch.names.push_str(&record.name);
+            batch.mates[hash as usize % SHARDS].push(Mate {
+                hash,
+                end: batch.fragments.len(),
+                name: from..batch.names.len(),
+                first_of_pair: record.first_of_pair(),
+            });
+        }
+        let ends = Packed::of(record, index, self.options, library, barcode);
+        batch.fragments.push(ends);
+    }
+
+    fn hash(&self, read_group: i32, name: &str) -> u64 {
+        self.names.hash_one((read_group, name))
+    }
+
+    /// Finds the mates of the batch's reads in one shard, where every read before them in the file
+    /// must have been looked for already.
+    pub fn pair(&self, batch: &mut Batch, shard: usize, waiting: &mut Waiting) {
+        use hashbrown::hash_table::Entry;
+        for mate in batch.mates[shard].drain(..) {
+            let ends = &batch.fragments[mate.end];
+            let name = &batch.names[mate.name];
+            let entry = waiting.0.entry(
+                mate.hash,
+                |(read_group, held, _)| *read_group == ends.read_group && **held == *name,
+                |(read_group, held, _)| self.hash(*read_group, held),
+            );
+            match entry {
+                Entry::Vacant(entry) => {
+                    let first = First {
+                        index: ends.read1_index_in_file,
+                        reference_index: ends.read1_reference_index,
+                        coordinate: ends.read1_coordinate,
+                        library: ends.library,
+                        barcode: ends.barcode,
+                        location: ends.location,
+                        score: ends.score,
+                        orientation: ends.orientation,
+                    };
+                    entry.insert((ends.read_group, name.into(), first));
+                }
+                Entry::Occupied(entry) => {
+                    let ((_, _, first), _) = entry.remove();
+                    let mut pair = first.with(ends, mate.first_of_pair);
+                    if self.options.read_barcodes {
+                        pair.barcode = lock(&self.strings).pair_barcode(
+                            first.barcode,
+                            ends.barcode,
+                            mate.first_of_pair,
+                        );
                     }
+                    batch.pairs.push(pair);
                 }
             }
         }
-        self.fragments.push(fragment, self.spill.as_ref())
+    }
+
+    /// Puts a batch with the rest, once its reads' mates have been looked for. Only a spill to disk
+    /// can fail.
+    pub fn put(&self, batch: &mut Batch) -> io::Result<()> {
+        batch.names.clear();
+        self.pairs.add(&mut batch.pairs, self.disk.as_ref())?;
+        self.fragments.add(&mut batch.fragments, self.disk.as_ref())
+    }
+
+    /// `generateDuplicateIndexes`: the sets, cut from the ends the pass gathered. Only what is on
+    /// disk can fail.
+    pub fn decide(self) -> io::Result<Decisions> {
+        let strings = self.strings.into_inner();
+        let strings = strings.unwrap_or_else(PoisonError::into_inner);
+        let (disk, threads) = (self.disk.as_ref(), self.threads);
+        if let Some(flow) = self.flow {
+            // A set can reach from one place to the next, so one thread goes through them in order.
+            let sets = Mutex::new(flow.sets());
+            self.fragments.decide(disk, 1, |ends| {
+                let mut sets = lock(&sets);
+                ends.iter().for_each(|ends| sets.push(*ends));
+                Decisions::default()
+            })?;
+            return Ok(Decisions {
+                duplicate_indexes: sets.into_inner().expect("one thread").finish(),
+                ..Decisions::default()
+            });
+        }
+        let mut decisions = self.pairs.decide(disk, threads, |ends| {
+            decide_pairs(ends, &strings, self.options, self.set_members)
+        })?;
+        decisions.add(self.fragments.decide(disk, threads, decide_fragments)?);
+        Ok(decisions)
+    }
+}
+
+impl First {
+    /// The pair this read makes with its mate, which comes after it in the file.
+    fn with(&self, mate: &Packed, mate_is_first_of_pair: bool) -> Packed {
+        // The optical orientation goes by the FIRST end of the pair whatever order the file put
+        // them in.
+        let (own, others) = (self.orientation == R, mate.orientation == R);
+        let orientation_for_optical_duplicates = if mate_is_first_of_pair {
+            orientation_byte(others, own)
+        } else {
+            orientation_byte(own, others)
+        };
+        let mut pair = Packed {
+            read1_index_in_file: self.index,
+            read2_index_in_file: mate.read1_index_in_file,
+            read1_reference_index: self.reference_index,
+            read1_coordinate: self.coordinate,
+            read2_reference_index: mate.read1_reference_index,
+            read2_coordinate: mate.read1_coordinate,
+            read_group: mate.read_group,
+            library: self.library,
+            barcode: self.barcode,
+            location: self.location,
+            score: self.score.wrapping_add(mate.score),
+            orientation: orientation_byte(own, others),
+            orientation_for_optical_duplicates,
+        };
+        let read1 = (pair.read1_reference_index, pair.read1_coordinate);
+        let read2 = (pair.read2_reference_index, pair.read2_coordinate);
+        if read2 < read1 {
+            (pair.read1_reference_index, pair.read1_coordinate) = read2;
+            (pair.read2_reference_index, pair.read2_coordinate) = read1;
+            pair.read1_index_in_file = mate.read1_index_in_file;
+            pair.read2_index_in_file = self.index;
+            pair.orientation = orientation_byte(others, own);
+        } else if read1 == read2 && pair.orientation == RF {
+            // Two ends at one position pointing at each other have an orientation that would
+            // otherwise depend on the file's order, so it is fixed to FR.
+            pair.orientation = FR;
+        }
+        pair
+    }
+}
+
+/// The first pass, one record at a time.
+pub struct ReadEndsBuilder<'o> {
+    ends: Gathering<'o>,
+    batch: Batch,
+    waiting: Waiting,
+    /// How many ends to put with the rest at a time.
+    batched: usize,
+    queryname: bool,
+    // The name of the current run, and `duplicateIndex`, the index of its first record.
+    run_name: String,
+    run_start: usize,
+    records: usize,
+}
+
+impl<'o> ReadEndsBuilder<'o> {
+    pub fn new(ends: Gathering<'o>, queryname: bool) -> Self {
+        let in_ram = ends.disk.as_ref().map(|disk| disk.spill.max_in_ram);
+        ReadEndsBuilder {
+            ends,
+            batch: Batch::default(),
+            waiting: Waiting::default(),
+            batched: in_ram.unwrap_or(usize::MAX).min(1024),
+            queryname,
+            run_name: String::new(),
+            run_start: 0,
+            records: 0,
+        }
     }
 
     /// The next record of the file. Only a spill to disk can fail.
@@ -1472,7 +1692,6 @@ impl<'o> ReadEndsBuilder<'o> {
     }
 
     fn push_with(&mut self, record: &Record, flow: Option<FlowEnds>) -> io::Result<()> {
-        let options = self.options;
         let record_index = self.records;
         self.records += 1;
         if self.queryname && (record_index == 0 || record.name != self.run_name) {
@@ -1486,216 +1705,144 @@ impl<'o> ReadEndsBuilder<'o> {
         } else {
             record_index
         };
-        if record.unmapped() || record.secondary_or_supplementary() {
-            return Ok(());
-        }
-        let mut ends = build_read_ends(record, index, options);
-        if let Some(flow) = flow {
+        self.ends.push(&mut self.batch, record, index);
+        if let (Some(flow), Some(ends)) = (flow, self.batch.fragments.last_mut()) {
             ends.read1_coordinate = flow.read1_coordinate;
             ends.read2_coordinate = flow.read2_coordinate;
             ends.score = flow.score;
         }
-        let fragment = self.strings.pack(ends);
-        if !record.paired() || record.mate_unmapped() {
-            return self.push_fragment(fragment);
-        }
-        // The read group's id and the name: one name in two groups is two templates.
-        let name = (record.read_group, Box::from(record.name.as_str()));
-        match self.pending.remove(&name) {
-            None => {
-                let at = self.fragments.len();
-                self.push_fragment(fragment)?;
-                self.pending.insert(name, at);
-            }
-            Some(first) => {
-                let mut paired = match first.checked_sub(self.fragments.spilled) {
-                    Some(at) => self.fragments.ram[at],
-                    None => self
-                        .spilled_pending
-                        .remove(&first)
-                        .expect("a pending end that went to disk was kept aside"),
-                };
-                let mates_reference_index = fragment.read1_reference_index;
-                let mates_coordinate = fragment.read1_coordinate;
-                self.push_fragment(fragment)?;
-                // The optical orientation goes by the FIRST end of the pair whatever order the
-                // file put them in, and it is set before the orientation below is rewritten.
-                paired.orientation_for_optical_duplicates = if record.first_of_pair() {
-                    orientation_byte(record.reverse_strand(), paired.orientation == R)
-                } else {
-                    orientation_byte(paired.orientation == R, record.reverse_strand())
-                };
-                if mates_reference_index > paired.read1_reference_index
-                    || (mates_reference_index == paired.read1_reference_index
-                        && mates_coordinate >= paired.read1_coordinate)
-                {
-                    paired.read2_reference_index = mates_reference_index;
-                    paired.read2_coordinate = mates_coordinate;
-                    paired.read2_index_in_file = index;
-                    paired.orientation =
-                        orientation_byte(paired.orientation == R, record.reverse_strand());
-                    // Two ends at one position pointing at each other have an orientation that
-                    // would otherwise depend on the file's order, so it is fixed to FR.
-                    if paired.read2_reference_index == paired.read1_reference_index
-                        && paired.read2_coordinate == paired.read1_coordinate
-                        && paired.orientation == RF
-                    {
-                        paired.orientation = FR;
-                    }
-                } else {
-                    paired.read2_reference_index = paired.read1_reference_index;
-                    paired.read2_coordinate = paired.read1_coordinate;
-                    paired.read2_index_in_file = paired.read1_index_in_file;
-                    paired.read1_reference_index = mates_reference_index;
-                    paired.read1_coordinate = mates_coordinate;
-                    paired.read1_index_in_file = index;
-                    paired.orientation =
-                        orientation_byte(record.reverse_strand(), paired.orientation == R);
-                }
-                paired.score = paired
-                    .score
-                    .wrapping_add(duplicate_score(record, options.scoring));
-                if options.read_barcodes {
-                    paired.barcode = self.strings.pair_barcode(
-                        paired.barcode,
-                        fragment.barcode,
-                        record.first_of_pair(),
-                    );
-                }
-                self.pairs.push(paired, self.spill.as_ref())?;
-            }
+        if self.batch.fragments.len() >= self.batched {
+            self.put()?;
         }
         Ok(())
     }
 
-    /// `generateDuplicateIndexes`: the sets, cut from the ends the pass gathered. Only reading
-    /// back what spilled can fail.
-    pub fn decide(self) -> io::Result<Decisions> {
-        let ReadEndsBuilder {
-            flow,
-            options,
-            mut pairs,
-            mut fragments,
-            strings,
-            pending,
-            spilled_pending,
-            spill,
-            ..
-        } = self;
-        drop(pending);
-        drop(spilled_pending);
-        let mut decisions = Decisions::default();
-        if let Some(flow) = flow {
-            let fragments = fragments.chunks(&strings, false, spill.as_ref())?;
-            decisions.duplicate_indexes = flow.duplicates(fragments)?;
-            return Ok(decisions);
+    fn put(&mut self) -> io::Result<()> {
+        for shard in 0..SHARDS {
+            (self.ends).pair(&mut self.batch, shard, &mut self.waiting);
         }
-        let Decisions {
-            duplicate_indexes,
-            optical_indexes,
-            representatives,
-            optical_pairs,
-            all_sets,
-            optical_sets,
-            non_optical_sets,
-        } = &mut decisions;
+        self.ends.put(&mut self.batch)
+    }
 
-        // The pairs first. A set of one is a singleton and nothing is marked.
-        for chunk in pairs.chunks(&strings, true, spill.as_ref())? {
-            let chunk = chunk?;
-            if chunk.len() == 1 {
-                // `addSingletonToCount`: a pair nobody duplicated is a set of one in two of the
-                // three histograms and in neither counter.
-                increment(all_sets, 1.0, 1.0);
-                increment(non_optical_sets, 1.0, 1.0);
+    /// [`Gathering::decide`].
+    pub fn decide(mut self) -> io::Result<Decisions> {
+        self.put()?;
+        drop(self.waiting);
+        self.ends.decide()
+    }
+}
+
+/// The sets among pairs in their order.
+fn decide_pairs(
+    pairs: &[Packed],
+    strings: &Strings,
+    options: &Options,
+    set_members: bool,
+) -> Decisions {
+    let mut decisions = Decisions::default();
+    let Decisions {
+        duplicate_indexes,
+        optical_indexes,
+        representatives,
+        optical_pairs,
+        all_sets,
+        optical_sets,
+        non_optical_sets,
+    } = &mut decisions;
+    for set in pairs.chunk_by(|left, right| left.is_with(right, true)) {
+        if set.len() == 1 {
+            // `addSingletonToCount`: a pair nobody duplicated is a set of one in two of the
+            // three histograms and in neither counter.
+            increment(all_sets, 1.0, 1.0);
+            increment(non_optical_sets, 1.0, 1.0);
+            continue;
+        }
+        let keeper = best(set);
+        // `addRepresentativeReadIndex`, whose best is chosen by the same rule as the keeper.
+        let representative = set[keeper].read1_index_in_file;
+        for ends in set.iter().filter(|_| set_members) {
+            representatives.push((ends.read1_index_in_file, representative, set.len()));
+            if ends.read2_index_in_file != ends.read1_index_in_file {
+                representatives.push((ends.read2_index_in_file, representative, set.len()));
+            }
+        }
+        let flags = if options.parse_read_names {
+            let set: Vec<ReadEnds> = set.iter().map(|ends| strings.unpack(ends)).collect();
+            optical_flags(&set, Some(keeper), options)
+        } else {
+            vec![false; set.len()]
+        };
+        for (position, ends) in set.iter().enumerate() {
+            if position == keeper {
                 continue;
             }
-            if chunk.is_empty() {
-                continue;
+            duplicate_indexes.push(ends.read1_index_in_file);
+            if ends.read2_index_in_file != ends.read1_index_in_file {
+                duplicate_indexes.push(ends.read2_index_in_file);
             }
-            let keeper = best(&chunk);
-            // `addRepresentativeReadIndex`, whose best is chosen by the same rule as the keeper.
-            let representative = chunk[keeper].read1_index_in_file;
-            for ends in &chunk {
-                representatives.push((ends.read1_index_in_file, representative, chunk.len()));
+            if flags[position] {
+                optical_indexes.push(ends.read1_index_in_file);
                 if ends.read2_index_in_file != ends.read1_index_in_file {
-                    representatives.push((ends.read2_index_in_file, representative, chunk.len()));
+                    optical_indexes.push(ends.read2_index_in_file);
                 }
             }
-            let flags = if options.parse_read_names {
-                optical_flags(&chunk, Some(keeper), options)
-            } else {
-                vec![false; chunk.len()]
-            };
-            for (position, ends) in chunk.iter().enumerate() {
-                if position == keeper {
-                    continue;
-                }
+        }
+        let optical_ends = flags.iter().filter(|flag| **flag).count() as i64;
+        if optical_ends > 0 {
+            let library = &strings.libraries[set[0].library as usize];
+            add_pairs(optical_pairs, library, optical_ends);
+        }
+        // `trackDuplicateCounts`, which is reached THROUGH `trackOpticalDuplicates` and so does
+        // not run at all when the read name regex is off: the set-size histograms are empty on
+        // a run that found no locations, rather than counting sets nobody looked at.
+        if !options.parse_read_names {
+            continue;
+        }
+        // The set's size, and the two halves of it. The optical bin is the optical COUNT PLUS
+        // ONE, because the record they are duplicates of is in the set too.
+        let optical_count = optical_ends as f64;
+        increment(all_sets, set.len() as f64, 1.0);
+        if set.len() as f64 - optical_count > 0.0 {
+            increment(non_optical_sets, set.len() as f64 - optical_count, 1.0);
+        }
+        if optical_count > 0.0 {
+            increment(optical_sets, optical_count + 1.0, 1.0);
+        }
+    }
+    decisions
+}
+
+/// The duplicates among fragments in their order, whose chunk is cut on read1 alone. A chunk that
+/// holds a pair marks every fragment in it, and one that holds none keeps its best.
+fn decide_fragments(fragments: &[Packed]) -> Decisions {
+    let mut duplicate_indexes = Vec::new();
+    for set in fragments.chunk_by(|left, right| left.is_with(right, false)) {
+        // A singleton marks nothing.
+        if set.len() < 2 {
+            continue;
+        }
+        let is_paired = |ends: &&Packed| ends.read2_reference_index != -1;
+        let keeper = match set.iter().any(|ends| is_paired(&ends)) {
+            true => None,
+            false => Some(best(set)),
+        };
+        for (position, ends) in set.iter().enumerate() {
+            if !is_paired(&ends) && Some(position) != keeper {
                 duplicate_indexes.push(ends.read1_index_in_file);
-                if ends.read2_index_in_file != ends.read1_index_in_file {
-                    duplicate_indexes.push(ends.read2_index_in_file);
-                }
-                if flags[position] {
-                    optical_indexes.push(ends.read1_index_in_file);
-                    if ends.read2_index_in_file != ends.read1_index_in_file {
-                        optical_indexes.push(ends.read2_index_in_file);
-                    }
-                }
-            }
-            let optical_ends = flags.iter().filter(|flag| **flag).count() as i64;
-            if optical_ends > 0 {
-                match optical_pairs
-                    .iter_mut()
-                    .find(|(library, _)| library.as_str() == &*chunk[0].library)
-                {
-                    Some((_, count)) => *count += optical_ends,
-                    None => optical_pairs.push((chunk[0].library.to_string(), optical_ends)),
-                }
-            }
-            // `trackDuplicateCounts`, which is reached THROUGH `trackOpticalDuplicates` and so does
-            // not run at all when the read name regex is off: the set-size histograms are empty on
-            // a run that found no locations, rather than counting sets nobody looked at.
-            if !options.parse_read_names {
-                continue;
-            }
-            // The set's size, and the two halves of it. The optical bin is the optical COUNT PLUS
-            // ONE, because the record they are duplicates of is in the set too.
-            let optical_count = flags.iter().filter(|flag| **flag).count() as f64;
-            increment(all_sets, chunk.len() as f64, 1.0);
-            if chunk.len() as f64 - optical_count > 0.0 {
-                increment(non_optical_sets, chunk.len() as f64 - optical_count, 1.0);
-            }
-            if optical_count > 0.0 {
-                increment(optical_sets, optical_count + 1.0, 1.0);
             }
         }
-        drop(pairs);
+    }
+    Decisions {
+        duplicate_indexes,
+        ..Decisions::default()
+    }
+}
 
-        // Then the fragments, whose chunk is cut on read1 alone. A chunk that holds a pair marks
-        // every fragment in it, and one that holds none keeps its best.
-        for chunk in fragments.chunks(&strings, false, spill.as_ref())? {
-            let chunk = chunk?;
-            let contains_pairs = chunk.iter().any(ReadEnds::is_paired);
-            let contains_fragments = chunk.iter().any(|ends| !ends.is_paired());
-            if chunk.len() < 2 || !contains_fragments {
-                continue;
-            }
-            if contains_pairs {
-                for ends in &chunk {
-                    if !ends.is_paired() {
-                        duplicate_indexes.push(ends.read1_index_in_file);
-                    }
-                }
-            } else {
-                let keeper = best(&chunk);
-                for (position, ends) in chunk.iter().enumerate() {
-                    if position != keeper {
-                        duplicate_indexes.push(ends.read1_index_in_file);
-                    }
-                }
-            }
-        }
-        Ok(decisions)
+/// Adds to the count of a library.
+fn add_pairs(pairs: &mut Vec<(String, i64)>, library: &str, more: i64) {
+    match pairs.iter_mut().find(|(held, _)| held == library) {
+        Some((_, count)) => *count += more,
+        None => pairs.push((library.to_string(), more)),
     }
 }
 
@@ -1716,6 +1863,26 @@ pub struct Decisions {
     pub non_optical_sets: Vec<(f64, f64)>,
 }
 
+impl Decisions {
+    /// Adds those of the sets that follow.
+    fn add(&mut self, more: Decisions) {
+        self.duplicate_indexes.extend(more.duplicate_indexes);
+        self.optical_indexes.extend(more.optical_indexes);
+        self.representatives.extend(more.representatives);
+        for (library, count) in more.optical_pairs {
+            add_pairs(&mut self.optical_pairs, &library, count);
+        }
+        let sets = [
+            (&mut self.all_sets, more.all_sets),
+            (&mut self.optical_sets, more.optical_sets),
+            (&mut self.non_optical_sets, more.non_optical_sets),
+        ];
+        for (held, more) in sets {
+            more.iter().for_each(|&(bin, by)| increment(held, bin, by));
+        }
+    }
+}
+
 /// `NO_SUCH_INDEX`.
 const NONE: i64 = i64::MAX;
 
@@ -1727,12 +1894,13 @@ const NONE: i64 = i64::MAX;
 /// index with that same name is marked too. So the secondary, supplementary and unmapped records
 /// of a duplicate's run are flagged, and a run of one name that a merge put beside another run of
 /// it is flagged with it.
+#[derive(Clone)]
 pub struct Flags {
     queryname: bool,
     index: i64,
-    duplicates: std::vec::IntoIter<usize>,
-    opticals: std::vec::IntoIter<usize>,
-    sets: std::vec::IntoIter<(usize, usize, usize)>,
+    duplicates: Cursor<usize>,
+    opticals: Cursor<usize>,
+    sets: Cursor<(usize, usize, usize)>,
     next_duplicate: i64,
     next_optical: i64,
     next_in_set: i64,
@@ -1742,7 +1910,53 @@ pub struct Flags {
     representative_name: Option<String>,
 }
 
+/// A place in a list that several walks go through, each at its own pace.
+#[derive(Clone)]
+struct Cursor<T> {
+    list: std::sync::Arc<Vec<T>>,
+    at: usize,
+}
+
+impl<T: Copy> Cursor<T> {
+    fn new(list: Vec<T>) -> Cursor<T> {
+        Cursor {
+            list: std::sync::Arc::new(list),
+            at: 0,
+        }
+    }
+
+    fn next(&mut self) -> Option<T> {
+        let next = self.list.get(self.at).copied();
+        self.at += 1;
+        next
+    }
+
+    /// Moves to the first of a sorted list whose index is `index` or more.
+    fn go_to(&mut self, index: usize, of: impl Fn(T) -> usize) {
+        self.at = self.list.partition_point(|&item| of(item) < index);
+    }
+}
+
 impl Flags {
+    /// Moves to the record that is at `index` in the file. Not under queryname, where the records
+    /// before it count too.
+    pub fn go_to(&mut self, index: u64) {
+        if self.index == index as i64 {
+            return;
+        }
+        assert!(!self.queryname, "read from first to last");
+        self.index = index as i64;
+        self.duplicates.go_to(index as usize, |i| i);
+        self.opticals.go_to(index as usize, |i| i);
+        self.sets.go_to(index as usize, |(i, _, _)| i);
+        self.next_duplicate = self.duplicates.next().map_or(NONE, |i| i as i64);
+        self.next_optical = self.opticals.next().map_or(NONE, |i| i as i64);
+        (self.next_in_set, self.representative, self.size) = self
+            .sets
+            .next()
+            .map_or((NONE, 0, 0), |(i, r, s)| (i as i64, r, s));
+    }
+
     pub fn new(decisions: Decisions, queryname: bool) -> Flags {
         let Decisions {
             mut duplicate_indexes,
@@ -1754,9 +1968,9 @@ impl Flags {
         optical_indexes.sort_unstable();
         // A stable sort, as the in-memory `SortingCollection` is, on the read's index alone.
         representatives.sort_by_key(|&(index, _, _)| index);
-        let mut duplicates = duplicate_indexes.into_iter();
-        let mut opticals = optical_indexes.into_iter();
-        let mut sets = representatives.into_iter();
+        let mut duplicates = Cursor::new(duplicate_indexes);
+        let mut opticals = Cursor::new(optical_indexes);
+        let mut sets = Cursor::new(representatives);
         let next_duplicate = duplicates.next().map_or(NONE, |i| i as i64);
         let next_optical = opticals.next().map_or(NONE, |i| i as i64);
         // An empty collection leaves the set index at -1 under queryname, which no record equals.
@@ -1865,97 +2079,6 @@ pub fn sets_by_position(records: &[Record], options: &Options) -> Vec<Vec<usize>
         groups[position].push(index);
     }
     groups
-}
-
-/// The chunks `generateDuplicateIndexes` cuts, which are the runs of an equal key: in the order of
-/// their keys, as the reference's sorted list gives them, each in the order [`Packed::order`] puts
-/// one in. The order of the chunks shows where one index is in two of them: a queryname run of
-/// two pairs, whose `DI`/`DS` are the last set's.
-///
-/// The grouping is a group number per end, found in a table that holds each group's first end
-/// rather than its key, and a counting sort of the indexes by it, so only the chunk being looked
-/// at is ever copied out.
-fn chunks<'a>(
-    list: &'a [Packed],
-    strings: &'a Strings,
-    compare_read2: bool,
-) -> impl Iterator<Item = Vec<ReadEnds>> + 'a {
-    // A list past `u32` indexes is one a [`Spill`] would have put on disk.
-    assert!(
-        u32::try_from(list.len()).is_ok(),
-        "{} read ends in RAM",
-        list.len()
-    );
-    let state = foldhash::fast::RandomState::default();
-    let key_of = |index: u32| strings.key(&list[index as usize], compare_read2);
-    let mut group_of: Vec<u32> = Vec::with_capacity(list.len());
-    let mut sizes: Vec<u32> = Vec::new();
-    {
-        // (the group's first end, the group)
-        let mut table: hashbrown::HashTable<(u32, u32)> =
-            hashbrown::HashTable::with_capacity(list.len());
-        for (index, ends) in list.iter().enumerate() {
-            let key = strings.key(ends, compare_read2);
-            let next = sizes.len() as u32;
-            let group = match table.entry(
-                state.hash_one(&key),
-                |&(first, _)| key_of(first) == key,
-                |&(first, _)| state.hash_one(key_of(first)),
-            ) {
-                hashbrown::hash_table::Entry::Occupied(entry) => entry.get().1,
-                hashbrown::hash_table::Entry::Vacant(entry) => {
-                    entry.insert((index as u32, next));
-                    sizes.push(0);
-                    next
-                }
-            };
-            sizes[group as usize] += 1;
-            group_of.push(group);
-        }
-    }
-    // `bounds[g]..bounds[g + 1]` is group g's run in `order`.
-    let mut bounds: Vec<u32> = Vec::with_capacity(sizes.len() + 1);
-    let mut next = 0;
-    bounds.push(0);
-    for size in &sizes {
-        next += size;
-        bounds.push(next);
-    }
-    let mut fill = bounds[..sizes.len()].to_vec();
-    drop(sizes);
-    let mut order = vec![0u32; list.len()];
-    for (index, group) in group_of.into_iter().enumerate() {
-        order[fill[group as usize] as usize] = index as u32;
-        fill[group as usize] += 1;
-    }
-    // Each group's first end stands for its key, which no other group shares.
-    let mut groups: Vec<usize> = (0..bounds.len() - 1).collect();
-    groups.sort_unstable_by_key(|&group| list[order[bounds[group] as usize] as usize].order());
-    groups.into_iter().map(move |group| {
-        let mut chunk: Vec<ReadEnds> = order[bounds[group] as usize..bounds[group + 1] as usize]
-            .iter()
-            .map(|&index| strings.unpack(&list[index as usize]))
-            .collect();
-        // `ReadEndsMDComparator` past the key: the mate's position, then the physical location
-        // (-1 where none was parsed), then the indexes in the file. Within one file the location
-        // rarely ties apart from the index; two merged files with different name styles do.
-        chunk.sort_by_key(|ends| {
-            let l = ends.location;
-            let location = if l.known {
-                (i32::from(l.tile), l.x, l.y)
-            } else {
-                (-1, -1, -1)
-            };
-            (
-                ends.read2_reference_index,
-                ends.read2_coordinate,
-                location,
-                ends.read1_index_in_file,
-                ends.read2_index_in_file,
-            )
-        });
-        chunk
-    })
 }
 
 /// `trackOpticalDuplicates`, which splits a set that mixes FR and RF before it looks at anything.
@@ -2076,9 +2199,9 @@ fn write(
 
 /// The writing pass's per-record part: the library's counters, the `DT` tag and whether the
 /// record is written at all.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Tally {
-    /// One row per library, in the order the libraries were first seen.
+    /// One row per library.
     metrics: Vec<Metrics>,
     /// See [`simple_marking_from`].
     simple: bool,
@@ -2188,6 +2311,29 @@ impl Tally {
         let removed = (options.remove_duplicates && duplicate)
             || (options.remove_sequencing_duplicates && optical);
         (tag, !removed)
+    }
+
+    /// Adds what `other` counted of other records of the file.
+    pub fn merge(&mut self, other: Tally) {
+        for more in other.metrics {
+            let mut rows = self.metrics.iter_mut();
+            let Some(row) = rows.find(|row| row.library == more.library) else {
+                self.metrics.push(more);
+                continue;
+            };
+            row.unpaired_reads_examined += more.unpaired_reads_examined;
+            row.read_pairs_examined += more.read_pairs_examined;
+            row.secondary_or_supplementary += more.secondary_or_supplementary;
+            row.unmapped_reads += more.unmapped_reads;
+            row.unpaired_read_duplicates += more.unpaired_read_duplicates;
+            row.read_pair_duplicates += more.read_pair_duplicates;
+            row.read_pair_optical_duplicates += more.read_pair_optical_duplicates;
+            if let (Some(counts), Some(more)) = (&mut row.flow, more.flow) {
+                counts.unpaired_with_tlen += more.unpaired_with_tlen;
+                counts.unpaired_dups_without_tlen += more.unpaired_dups_without_tlen;
+                counts.unpaired_dups_with_tlen += more.unpaired_dups_with_tlen;
+            }
+        }
     }
 
     /// The rows, once every record is counted.
@@ -2373,8 +2519,8 @@ mod tests {
     #[test]
     fn a_pair_takes_each_read_barcode_from_its_own_read() {
         let mut strings = Strings::default();
-        let first = strings.barcode_number(barcode_key(Some("AC"), None, Some("R2")));
-        let second = strings.barcode_number(barcode_key(Some("GG"), Some("R1"), None));
+        let first = strings.barcode_number(&barcode_key(Some("AC"), None, Some("R2")));
+        let second = strings.barcode_number(&barcode_key(Some("GG"), Some("R1"), None));
         let pair = strings.pair_barcode(first, second, true);
         assert_eq!(
             strings.barcodes[pair as usize],
@@ -2439,7 +2585,7 @@ mod tests {
     }
 
     /// Pairs and fragments piled on a few positions, in two libraries, with parsed locations.
-    fn crowded(queryname: bool) -> Vec<Record> {
+    fn crowded(queryname: bool, templates: usize, positions: u64) -> Vec<Record> {
         let mut seed = 7u64;
         let mut next = |n: u64| {
             seed = seed
@@ -2449,7 +2595,7 @@ mod tests {
         };
         let mut records = Vec::new();
         let mut name = String::new();
-        for template in 0..150 {
+        for template in 0..templates {
             // Some names hold two pairs, so under queryname one index is in two sets.
             if template % 7 != 3 {
                 name = format!("A:1:FC:1:{}:{}:{}", 1101 + next(2), next(40), next(40));
@@ -2465,7 +2611,8 @@ mod tests {
                 read_group,
                 ..named(&name, flags)
             };
-            let (start, mate_start) = (1 + next(6) as i32, 1 + next(6) as i32);
+            let mut position = || 1 + next(positions) as i32;
+            let (start, mate_start) = (position(), position());
             if template % 5 == 0 {
                 let strand = if next(2) == 0 { 0 } else { 0x10 };
                 records.push(read(strand, start, 0, next(30)));
@@ -2490,10 +2637,11 @@ mod tests {
     /// What `decide` answers, in an order the spill cannot change.
     fn decided(records: &[Record], queryname: bool, spill: Option<Spill>) -> Decisions {
         let options = Options::default();
-        let mut ends = ReadEndsBuilder::new(&options, queryname);
+        let mut ends = Gathering::new(&options).on(3);
         if let Some(spill) = spill {
             ends = ends.spilling(spill);
         }
+        let mut ends = ReadEndsBuilder::new(ends, queryname);
         for record in records {
             ends.push(record).unwrap();
         }
@@ -2518,11 +2666,14 @@ mod tests {
 
     #[test]
     fn spilled_read_ends_decide_what_read_ends_in_ram_decide() {
-        for queryname in [false, true] {
-            let records = crowded(queryname);
-            let whole = decided(&records, queryname, None);
-            assert!(!whole.duplicate_indexes.is_empty() && !whole.optical_indexes.is_empty());
-            for max_in_ram in [1, 2, 7, 64] {
+        // The most of them make several parts, each of what several runs have in it.
+        let few = [1, 2, 7, 64].map(|max_in_ram| (150, 6, max_in_ram));
+        let cases = few.into_iter().chain([(4000, 500, 1000)]);
+        for (templates, positions, max_in_ram) in cases {
+            for queryname in [false, true] {
+                let records = crowded(queryname, templates, positions);
+                let whole = decided(&records, queryname, None);
+                assert!(!whole.duplicate_indexes.is_empty() && !whole.optical_indexes.is_empty());
                 let spill = Spill {
                     max_in_ram,
                     tmp_dir: std::env::temp_dir(),

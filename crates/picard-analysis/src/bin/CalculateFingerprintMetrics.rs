@@ -12,8 +12,8 @@ use htsjdk_metrics::file::{MetricBean, MetricsFile, Value};
 use picard_analysis::calculate_fingerprint_metrics::kl_divergence;
 use picard_analysis::crosscheck_run::{fingerprint_files_concurrent, merge_by, DataType};
 use picard_analysis::fingerprint::{
-    calculate_match_results, file_uri, normalized_log_likelihoods, Evidence, Fingerprint,
-    HaplotypeMap, Probs, SamOptions, SharedRandom,
+    file_uri, normalized_log_likelihoods, BlockTerms, Evidence, Fingerprint, HaplotypeMap, Probs,
+    SamOptions, SharedRandom,
 };
 use picard_analysis::math3::{chi_square_test, next_permutation, MersenneTwister};
 use picard_analysis::metrics_cli::{thrown, Args};
@@ -67,38 +67,45 @@ fn round(values: &[f64]) -> Vec<i64> {
     values.iter().map(|v| (v + 0.5).floor() as i64).collect()
 }
 
-/// `randomizeFingerprint`: each block's log-likelihoods permuted, as genotype likelihoods.
-fn randomized(fp: &Fingerprint, rng: &mut MersenneTwister) -> Fingerprint {
-    let mut out = Fingerprint::new(None, None, None);
-    // In key order, so the map is built in one pass rather than by insertion.
-    out.blocks = fp
-        .blocks
-        .iter()
-        .map(|(key, hp)| {
-            let ll = hp.log_likelihoods();
-            let permutation = next_permutation(rng, 3);
-            let mut permuted = [0.0; 3];
-            for (i, source) in permutation.iter().enumerate() {
-                permuted[i] = ll[*source];
-            }
-            let probs = Probs {
-                block: hp.block,
-                priors: hp.priors,
-                first: hp.first.clone(),
-                evidence: Evidence::GenotypeLikelihoods {
-                    ll: normalized_log_likelihoods(permuted),
-                },
-            };
-            (key.clone(), probs)
-        })
-        .collect();
-    out
+/// What `randomizeFingerprint` makes of a block: its log-likelihoods permuted, as genotype
+/// likelihoods.
+fn permuted(probs: &Probs, permutation: &[usize]) -> Probs {
+    let ll = probs.log_likelihoods();
+    Probs {
+        block: probs.block.clone(),
+        evidence: Evidence::GenotypeLikelihoods {
+            ll: normalized_log_likelihoods(std::array::from_fn(|i| ll[permutation[i]])),
+        },
+    }
+}
+
+/// `calculateMatchResults`' LOD, from what each block adds to the likelihood of one sample and to
+/// that of two. The locus results and the tumor terms, which Picard computes too, are pure and
+/// never read.
+fn lod(blocks: impl Iterator<Item = [f64; 2]>) -> f64 {
+    let (mut same, mut by_chance) = (0.0, 0.0);
+    for added in blocks {
+        same += added[0];
+        by_chance += added[1];
+    }
+    same - by_chance
+}
+
+/// What a block adds to [`lod`]: nothing unless both sides have evidence there.
+fn added(one: &Option<BlockTerms>, two: &Option<BlockTerms>) -> [f64; 2] {
+    match (one, two) {
+        (Some(one), Some(two)) => {
+            let [same, by_chance, ..] = one.against(two, false);
+            [same, by_chance]
+        }
+        _ => [0.0; 2],
+    }
 }
 
 /// `getFingerprintMetrics`.
-fn metrics(map: &HaplotypeMap, fp: &Fingerprint) -> Row {
+fn metrics(fp: &Fingerprint) -> Row {
     let mut rng = MersenneTwister::new(42);
-    let probs: Vec<&Probs> = fp.blocks.values().collect();
+    let probs: Vec<&Probs> = fp.values().collect();
     let sum3 = |f: &dyn Fn(&Probs) -> [f64; 3]| -> [f64; 3] {
         let mut total = [0.0; 3];
         for (i, p) in probs.iter().enumerate() {
@@ -114,7 +121,7 @@ fn metrics(map: &HaplotypeMap, fp: &Fingerprint) -> Row {
         total
     };
     let counts = sum3(&|p| p.posterior_probabilities());
-    let expected = sum3(&|p| p.priors);
+    let expected = sum3(&|p| p.block.frequencies);
     let hom_vs_het_expect = [expected[0] + expected[2], expected[1]];
     let hom_vs_het_counts = [counts[0] + counts[2], counts[1]];
     let hom_expect = [expected[0], expected[2]];
@@ -127,18 +134,26 @@ fn metrics(map: &HaplotypeMap, fp: &Fingerprint) -> Row {
     let hom_chi = chi_square_test(&hom_expect, &rounded_hom);
     // `MathUtils.RunningStat`: Knuth's running mean, not a sum divided.
     let mut mean = 0.0;
+    let own: Vec<Option<BlockTerms>> = probs.iter().map(|p| BlockTerms::of(p, 0.0)).collect();
+    // A permutation of three is one of six: what a block adds under each is worked out once, at
+    // the place its first two numbers make.
+    let mut under = vec![[None; 9]; probs.len()];
     for n in 1..=100 {
-        // Only the LOD is read, and it takes neither the locus results nor the tumor terms, which
-        // are pure; Picard computes them (`true, true`) and drops them.
-        let lod =
-            calculate_match_results(map, fp, &randomized(fp, &mut rng), 0.0, false, false).lod;
+        let lod = lod(
+            (probs.iter().zip(&own).zip(&mut under)).map(|((probs, own), under)| {
+                let permutation = next_permutation(&mut rng, 3);
+                *under[3 * permutation[0] + permutation[1]].get_or_insert_with(|| {
+                    added(own, &BlockTerms::of(&permuted(probs, &permutation), 0.0))
+                })
+            }),
+        );
         mean = if n == 1 {
             lod
         } else {
             mean + (lod - mean) / f64::from(n)
         };
     }
-    let self_check = calculate_match_results(map, fp, fp, 0.0, false, false).lod;
+    let self_check = lod(own.iter().map(|own| added(own, own)));
     let text = |v: &Option<String>| v.clone().map_or(Value::Null, Value::Str);
     Row(vec![
         text(&fp.sample),
@@ -202,7 +217,7 @@ fn main() {
         file.add_header(&header);
     }
     for (_, fp) in &merged {
-        file.add_metric(&metrics(&map, fp));
+        file.add_metric(&metrics(fp));
     }
     if let Err(e) = std::fs::write(&output, file.write()) {
         thrown(&format!("htsjdk.samtools.SAMException: {e}"));

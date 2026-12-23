@@ -13,12 +13,15 @@
 use std::io::Write;
 
 use htsjdk_bam::header::SamHeader;
+use htsjdk_bam::query_name;
 use htsjdk_bam::record::BamRecord;
-use htsjdk_bam::{coordinate, query_name};
 use picard_analysis::args::arg;
+use picard_analysis::bam_stream::{AsRead, Kept};
 use picard_analysis::filter_sam_reads::{
     aligned_pairwise_step, read_name_set, AlignedFilter, Step,
 };
+use picard_analysis::rewrite::Put;
+use picard_analysis::sort_sam::{sorting_args, SortOrder, Sorting};
 use picard_analysis::stream_output::Output;
 
 /// `writeReadsFile`'s file: `<OUTPUT's directory>/<basename of the file>.reads`.
@@ -302,30 +305,118 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // The extension decides the format, and everything that is not `.sam` is a BAM (a `.cram` is
     // written as CRAM, as Picard writes it). Any failure removes it, as `doWork` deletes it.
     let mut out = Output::create(&output, &header, false)?;
-    let mut reads = if write_reads_files && presorted {
+    // Whether the records are written as they come.
+    let straight = presorted || order == "unsorted";
+    let mut reads = if write_reads_files && straight {
         Some(ReadsFile::create(reads_temporary.clone()).unwrap_or_else(|e| fail(&e.to_string())))
     } else {
         None
     };
-    let mut to_sort: Vec<BamRecord> = Vec::new();
+    let sort = match order.as_str() {
+        "coordinate" => Some(SortOrder::Coordinate),
+        "queryname" => Some(SortOrder::Queryname),
+        _ => None,
+    };
+    let mut sorting = match sort.filter(|_| !straight) {
+        Some(sort) => Some(Sorting::new(sort, &output, &header, sorting_args(&args)?)),
+        None => None,
+    };
+    // A line of the reads file takes the whole record.
+    let to_bam = out.takes_encoded() && !write_reads_files;
+    // What the filters and the sort read of a record's tags.
+    let records = match filter.as_str() {
+        // A script may ask for any of it.
+        "includeJavascript" => records,
+        "includeTagValues" | "excludeTagValues" => {
+            match tag
+                .as_deref()
+                .and_then(|tag| tag.as_bytes().try_into().ok())
+            {
+                Some(tag) => {
+                    let tag: &[u8; 2] = Box::leak(Box::new(tag));
+                    records.keeping_tags(Box::leak(Box::new([b"HI", tag])))
+                }
+                None => records.keeping_tags(&[b"HI"]),
+            }
+        }
+        "includePairedIntervals" => records.keeping_tags(&[b"HI", b"MC"]),
+        _ => records.keeping_tags(&[b"HI"]),
+    };
+    let records = match filter.as_str() {
+        "includeJavascript" => records,
+        _ => records.without_sequences(),
+    };
+    // What a filter that looks at each record on its own says of one.
+    let keeps = |record: &BamRecord| match filter.as_str() {
+        "includeReadList" | "excludeReadList" => {
+            let listed = names
+                .as_ref()
+                .is_some_and(|names| names.contains(record.read_name.as_str()));
+            Ok(listed == (filter == "includeReadList"))
+        }
+        // `TagFilter`: a read is kept when whether its tag's value is one of TAG_VALUE agrees with
+        // the filter's direction. The values are strings, so only a string tag can equal one.
+        "includeTagValues" | "excludeTagValues" => {
+            let tag = tag.as_deref().unwrap_or_default();
+            let listed = <&[u8; 2]>::try_from(tag.as_bytes())
+                .ok()
+                .is_some_and(|name| {
+                    matches!(record.tags.find(htsjdk_bam::tag::Tag::new(name)).as_deref(),
+                    Some(htsjdk_bam::tag::TagValue::Str(value)) if tag_values.contains(value))
+                });
+            Ok(listed == (filter == "includeTagValues"))
+        }
+        _ => paired_intervals
+            .as_ref()
+            .expect("parsed above")
+            .keeps(&input_header, record),
+    };
+    let alone = !matches!(
+        filter.as_str(),
+        "includeAligned" | "excludeAligned" | "includeJavascript"
+    );
+    // Such a filter goes over the records on every core, if there is nothing to throw at any.
+    let records = if alone && to_bam && !unsupported {
+        let pass = |_: &mut (), read: &mut AsRead, out: &mut dyn Put| match keeps(read.record)? {
+            true => out.put_as_read(read),
+            false => Ok(()),
+        };
+        let shared = match &sorting {
+            Some(sorting) => match sorting.pour_shared(records, (), pass) {
+                Ok(sorted) => {
+                    sorted?.0.write_to(&mut out)?;
+                    Ok(())
+                }
+                Err(records) => Err(records),
+            },
+            None if straight => out.pour_shared(records, (), pass)?.map(drop),
+            None => Err(records),
+        };
+        match shared {
+            Ok(()) => return out.finish_create_index(),
+            Err(records) => records,
+        }
+    } else {
+        records
+    };
+    let mut records = records.lend_encoded(to_bam);
     let mut last_written: Option<BamRecord> = None;
-    let mut write = |record: BamRecord| -> Result<(), Box<dyn std::error::Error>> {
-        if !presorted {
-            to_sort.push(record);
-            return Ok(());
+    let mut write = |kept: &mut Kept| -> Result<(), Box<dyn std::error::Error>> {
+        if let Some(sorting) = &mut sorting {
+            return Ok(sorting.add_edited(&mut kept.as_read(), &[])?);
         }
         if checked {
             if let Some(before) = &last_written {
-                check_order(before, &record);
+                check_order(before, &kept.record);
             }
         }
-        out.write(&record)?;
+        out.write_as_read(&mut kept.as_read())?;
         if let Some(reads) = &mut reads {
             reads
-                .write(&header, &record)
+                .write(&header, &kept.record)
                 .unwrap_or_else(|e| fail(&e.to_string()));
         }
-        last_written = Some(record);
+        std::mem::swap(&mut kept.record, last_written.get_or_insert_default());
         Ok(())
     };
 
@@ -335,63 +426,64 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // before the last kept record is written. `FilteringSamIterator` finds its first record when
     // it is built, so an error before the first kept record is thrown before `filterReads` has
     // looked at anything, and the paired interval filter's order check comes after that.
-    let mut pending: Option<BamRecord> = None;
+    let (mut pending, mut held) = (None::<Kept>, Kept::default());
     let mut error: Option<String> = None;
-    let mut records = records.peekable();
-    while let Some(record) = records.next() {
+    // Whether there is a record after the one held, once it is looked for.
+    let mut next = None;
+    while next.take().unwrap_or_else(|| records.advance()) {
+        records.current().keep(&mut held);
+        if javascript_filter.is_some() {
+            held.read_sequence();
+        }
+        let record = &held.record;
         let keep = match filter.as_str() {
-            "includeReadList" | "excludeReadList" => {
-                let listed = names
-                    .as_ref()
-                    .is_some_and(|names| names.contains(record.read_name.as_str()));
-                Ok(listed == (filter == "includeReadList"))
-            }
             "includeAligned" | "excludeAligned" => {
                 let which = if filter == "includeAligned" {
                     AlignedFilter::IncludeAligned
                 } else {
                     AlignedFilter::ExcludeAligned
                 };
-                match aligned_pairwise_step(&input_header, &record, records.peek(), which) {
+                let ahead = records.advance();
+                next = Some(ahead);
+                let after = ahead.then(|| records.head());
+                let step = aligned_pairwise_step(&input_header, record, after, which);
+                match step {
                     Ok(Step::Keep) => Ok(true),
                     Ok(Step::Drop) => Ok(false),
                     Ok(Step::DropWithMate) => {
-                        records.next();
+                        next = None;
                         Ok(false)
                     }
-                    Err(message) => Err(message),
+                    Err(message) => Err(match ahead.then(|| records.current().take_whole()) {
+                        // It names the record after, all of it.
+                        Some(after) => {
+                            aligned_pairwise_step(&input_header, record, Some(&after), which)
+                                .err()
+                                .unwrap_or(message)
+                        }
+                        None => message,
+                    }),
                 }
-            }
-            // `TagFilter`, record by record: a read is kept when whether its tag's value is one
-            // of TAG_VALUE agrees with the filter's direction. The values are strings, so only a
-            // string tag can equal one.
-            "includeTagValues" | "excludeTagValues" => {
-                let tag = tag.as_deref().unwrap_or_default();
-                let listed = <&[u8; 2]>::try_from(tag.as_bytes())
-                    .ok()
-                    .is_some_and(|name| {
-                        matches!(record.tags.find(htsjdk_bam::tag::Tag::new(name)).as_deref(),
-                        Some(htsjdk_bam::tag::TagValue::Str(value)) if tag_values.contains(value))
-                    });
-                Ok(listed == (filter == "includeTagValues"))
             }
             "includeJavascript" => javascript_filter
                 .as_mut()
                 .expect("built above")
-                .accept_read(&record, &input_header)
+                .accept_read(record, &input_header)
                 .map_err(|_| String::new()),
-            _ => paired_intervals
-                .as_ref()
-                .expect("parsed above")
-                .keeps(&input_header, &record),
+            // What it refuses it shows, all of it.
+            _ => keeps(record).or_else(|_| keeps(&held.whole())),
         };
         match keep {
             Ok(true) => {
                 if pending.is_none() && unsupported {
                     break;
                 }
-                if let Some(previous) = pending.replace(record) {
-                    write(previous)?;
+                match &mut pending {
+                    Some(previous) => {
+                        write(previous)?;
+                        std::mem::swap(previous, &mut held);
+                    }
+                    None => pending = Some(std::mem::take(&mut held)),
                 }
             }
             Ok(false) => {}
@@ -410,29 +502,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
              includePairedIntervals",
         );
     }
-    if let Some(last) = pending {
-        write(last)?;
+    if let Some(mut last) = pending {
+        write(&mut last)?;
     }
 
-    if !presorted {
-        match order.as_str() {
-            "coordinate" => to_sort.sort_by(coordinate::compare),
-            "queryname" => to_sort.sort_by(query_name::compare),
-            "unsorted" => {}
-            other => return Err(format!("unknown SORT_ORDER: {other}").into()),
-        }
+    if !straight {
+        let Some(sorting) = sorting else {
+            return Err(format!("unknown SORT_ORDER: {order}").into());
+        };
         if write_reads_files {
             reads = Some(
                 ReadsFile::create(reads_temporary.clone()).unwrap_or_else(|e| fail(&e.to_string())),
             );
         }
-        for record in &to_sort {
-            out.write(record)?;
-            if let Some(reads) = &mut reads {
+        let sorted = sorting.into_sorted()?;
+        if let Some(reads) = &mut reads {
+            for record in sorted {
+                let record = record?;
+                out.write(&record)?;
                 reads
-                    .write(&header, record)
+                    .write(&header, &record)
                     .unwrap_or_else(|e| fail(&e.to_string()));
             }
+        } else {
+            sorted.write_to(&mut out)?;
         }
     }
     // `cram_output::write`: a CRAM takes `CREATE_INDEX` from the command line, a BAM no index.

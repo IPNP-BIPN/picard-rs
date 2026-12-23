@@ -7,6 +7,8 @@
 //! Ported from `picard.vcf.GenotypeConcordance`, `picard.vcf.GenotypeConcordanceStates`,
 //! `picard.vcf.GA4GHScheme` and `picard.vcf.GA4GHSchemeWithMissingAsHomRef` in Picard 3.4.0.
 
+use std::borrow::Cow;
+
 /// The three files `--OUTPUT` stands for.
 pub const SUMMARY_METRICS_FILE_EXTENSION: &str = ".genotype_concordance_summary_metrics";
 pub const DETAILED_METRICS_FILE_EXTENSION: &str = ".genotype_concordance_detail_metrics";
@@ -1337,56 +1339,39 @@ fn splice_or_append(destination: &str, to_insert: &str, insert_at: usize) -> Str
 /// What `normalizeAlleles` produced: the ordered set the states are indices into, and the four
 /// alleles as they read after the reference lengths were reconciled.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Alleles {
-    pub all: Vec<String>,
-    pub truth1: Option<String>,
-    pub truth2: Option<String>,
-    pub call1: Option<String>,
-    pub call2: Option<String>,
+pub struct Alleles<'a> {
+    pub all: Vec<Cow<'a, str>>,
+    pub truth1: Option<Cow<'a, str>>,
+    pub truth2: Option<Cow<'a, str>>,
+    pub call1: Option<Cow<'a, str>>,
+    pub call2: Option<Cow<'a, str>>,
 }
 
-impl Alleles {
-    /// `Allele.create(allele, index == 0)`: an allele is the reference by its POSITION in the
-    /// list, so a spliced reference that only one side carried is still the reference here.
-    fn with_reference_flag(&self, allele: &str) -> (String, bool) {
-        let first = self.all.first().is_some_and(|zeroth| zeroth == allele);
-        (allele.to_string(), first)
-    }
-
-    /// `asList()`: every allele, the zeroth marked as the reference.
-    pub fn as_list(&self) -> Vec<(String, bool)> {
+impl Alleles<'_> {
+    /// `asList()`: every allele, the zeroth marked as the reference. An allele is the reference by
+    /// its POSITION in the list, so a spliced reference that only one side carried is still the
+    /// reference here.
+    pub fn as_list(&self) -> Vec<(&str, bool)> {
         self.all
             .iter()
             .enumerate()
-            .map(|(index, allele)| (allele.clone(), index == 0))
+            .map(|(index, allele)| (&**allele, index == 0))
             .collect()
     }
 
-    /// The site's alleles in the output VCF: `asList()` through a `LinkedHashSet` with the
-    /// no-call removed, so a no-call genotype adds nothing to the record's alleles.
-    pub fn site_alleles(&self) -> Vec<(String, bool)> {
-        self.as_list()
-            .into_iter()
-            .filter(|(allele, _)| allele != NO_CALL_STRING)
-            .collect()
-    }
-
-    /// `truthAlleles()`: empty when the truth genotype was not read (mixed, filtered or absent).
-    pub fn truth_alleles(&self) -> Vec<(String, bool)> {
+    /// `truthAlleles()`, each one of `all`: empty when the truth genotype was not read (mixed, filtered or absent).
+    pub fn truth_alleles(&self) -> Vec<&str> {
         self.pair(&self.truth1, &self.truth2)
     }
 
     /// `callAlleles()`, the same for the call.
-    pub fn call_alleles(&self) -> Vec<(String, bool)> {
+    pub fn call_alleles(&self) -> Vec<&str> {
         self.pair(&self.call1, &self.call2)
     }
 
-    fn pair(&self, first: &Option<String>, second: &Option<String>) -> Vec<(String, bool)> {
+    fn pair<'b>(&self, first: &'b Option<Cow<str>>, second: &'b Option<Cow<str>>) -> Vec<&'b str> {
         match (first, second) {
-            (Some(first), Some(second)) if !self.all.is_empty() => vec![
-                self.with_reference_flag(first),
-                self.with_reference_flag(second),
-            ],
+            (Some(first), Some(second)) if !self.all.is_empty() => vec![&**first, &**second],
             _ => Vec::new(),
         }
     }
@@ -1406,76 +1391,63 @@ impl Alleles {
 /// refilled with the truth's alleles REVERSED, so that the allele the call shares becomes var1.
 /// That is why `A -> C/G` against `C/A` is HET_VAR1_VAR2 against HET_REF_VAR1 whichever way the
 /// truth wrote its two alleles.
-pub fn normalize_alleles(
-    truth: Option<&SiteView>,
-    call: Option<&SiteView>,
+pub fn normalize_alleles<'a>(
+    truth: Option<&'a SiteView>,
+    call: Option<&'a SiteView>,
     ignore_filtered: bool,
-) -> Result<Alleles, String> {
+) -> Result<Alleles<'a>, String> {
     let truth_genotype = truth.filter(|site| !site.is_mixed && !site.is_filtered);
     let call_genotype =
         call.filter(|site| !site.is_mixed && (ignore_filtered || !site.is_filtered));
 
-    let mut truth_ref = truth_genotype.map(|site| site.reference.clone());
-    let mut call_ref = call_genotype.map(|site| site.reference.clone());
+    let mut truth_ref = truth_genotype.map(|site| Cow::from(&site.reference));
+    let mut call_ref = call_genotype.map(|site| Cow::from(&site.reference));
 
-    let alleles_of = |site: Option<&SiteView>| -> Result<Option<(String, String)>, String> {
-        match site {
-            None => Ok(None),
-            Some(site) => {
-                if site.genotype.alleles.len() != 2 {
-                    return Err("does not have exactly 2 alleles".to_string());
-                }
-                Ok(Some((
-                    site.genotype.alleles[0].clone(),
-                    site.genotype.alleles[1].clone(),
-                )))
-            }
+    let alleles_of = |site: Option<&'a SiteView>| -> Result<[Option<Cow<'a, str>>; 2], String> {
+        match site.map(|site| &site.genotype.alleles[..]) {
+            None => Ok([None, None]),
+            Some([first, second]) => Ok([Some(first.into()), Some(second.into())]),
+            Some(_) => Err("does not have exactly 2 alleles".to_string()),
         }
     };
-    let (mut truth1, mut truth2) = match alleles_of(truth_genotype)? {
-        Some((a, b)) => (Some(a), Some(b)),
-        None => (None, None),
-    };
-    let (mut call1, mut call2) = match alleles_of(call_genotype)? {
-        Some((a, b)) => (Some(a), Some(b)),
-        None => (None, None),
-    };
+    let [mut truth1, mut truth2] = alleles_of(truth_genotype)?;
+    let [mut call1, mut call2] = alleles_of(call_genotype)?;
 
     if let (Some(t), Some(c)) = (truth_ref.clone(), call_ref.clone()) {
         if t != c {
-            let splice = |allele: &mut Option<String>, suffix: &str, at: usize| {
+            let splice = |allele: &mut Option<Cow<str>>, suffix: &str, at: usize| {
                 if let Some(value) = allele {
                     if value != NO_CALL_STRING {
-                        *value = splice_or_append(value, suffix, at);
+                        *value = splice_or_append(value, suffix, at).into();
                     }
                 }
             };
             if t.len() < c.len() {
                 let suffix = c
-                    .strip_prefix(t.as_str())
+                    .strip_prefix(&*t)
                     .ok_or_else(|| "Ref alleles mismatch".to_string())?
                     .to_string();
                 let at = t.len();
                 splice(&mut truth1, &suffix, at);
                 splice(&mut truth2, &suffix, at);
-                truth_ref = Some(format!("{t}{suffix}"));
+                truth_ref = Some(format!("{t}{suffix}").into());
             } else if t.len() > c.len() {
                 let suffix = t
-                    .strip_prefix(c.as_str())
+                    .strip_prefix(&*c)
                     .ok_or_else(|| "Ref alleles mismatch".to_string())?
                     .to_string();
                 let at = c.len();
                 splice(&mut call1, &suffix, at);
                 splice(&mut call2, &suffix, at);
-                call_ref = Some(format!("{c}{suffix}"));
+                call_ref = Some(format!("{c}{suffix}").into());
             } else {
                 return Err("Ref alleles mismatch".to_string());
             }
         }
     }
 
-    let mut all: Vec<String> = Vec::new();
-    let smart_add = |all: &mut Vec<String>, allele: &Option<String>| {
+    let mut all: Vec<Cow<'a, str>> = Vec::with_capacity(5);
+    let smart_add = |all: &mut Vec<Cow<'a, str>>, allele: &Option<Cow<'a, str>>| {
         if let Some(value) = allele {
             if !all.contains(value) {
                 all.push(value.clone());
@@ -1495,7 +1467,7 @@ pub fn normalize_alleles(
         smart_add(&mut all, &truth2);
     }
     if call_genotype.is_some() {
-        let index_of = |all: &[String], allele: &Option<String>| -> i32 {
+        let index_of = |all: &[Cow<str>], allele: &Option<Cow<str>>| -> i32 {
             allele
                 .as_ref()
                 .and_then(|value| all.iter().position(|other| other == value))
@@ -1591,7 +1563,7 @@ pub fn determine_state(
         if call_state.is_none() { call } else { None },
         ignore_filtered,
     )?;
-    let index_of = |allele: &Option<String>| -> i32 {
+    let index_of = |allele: &Option<Cow<str>>| -> i32 {
         allele
             .as_ref()
             .and_then(|value| alleles.all.iter().position(|other| other == value))

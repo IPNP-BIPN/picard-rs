@@ -16,10 +16,13 @@
 //! What it shares with the real thing is the work: the same reader, the same collector, the same
 //! `MetricsFile` writer. A benchmark that measured a different code path would be worthless.
 
-use htsjdk_bam::fasta::read_fasta_file;
+use htsjdk_bam::header::SamHeader;
 use picard_analysis::alignment_summary::{LevelCollectors, Options};
 use picard_analysis::args::{arg, every};
+use picard_analysis::bam_stream::AsRead;
+use picard_analysis::fasta_records::{Reference, Spots, Stretch, Walk};
 use picard_analysis::insert_size::PairOrientation;
+use picard_analysis::single_pass_driver::{tally, Tally};
 
 /// Coarse phase timing, printed to stderr when `PICARD_RS_TIMING=1`.
 ///
@@ -30,6 +33,40 @@ fn phase(label: &str, start: std::time::Instant) -> std::time::Instant {
         eprintln!("{label}\t{:.3}", start.elapsed().as_secs_f64());
     }
     std::time::Instant::now()
+}
+
+/// What is collected of some of the records, and the reference they are compared with.
+#[derive(Clone)]
+struct Part<'r> {
+    collectors: LevelCollectors,
+    /// Whole contigs, for the bisulfite test alone: it looks where the read's own indices are in the
+    /// contig, at its start.
+    whole: Option<Walk<'r>>,
+    spots: Option<Spots<'r>>,
+}
+
+impl Tally for Part<'_> {
+    fn accept(&mut self, _: &SamHeader, read: &AsRead) -> Result<(), String> {
+        let record = &*read.record;
+        // The record's own contig. The benchmark corpus has one and the covering array's fixture
+        // has two, and handing every record the first contig's bases makes every mismatch on the
+        // second one imaginary.
+        let bases = match &mut self.whole {
+            Some(whole) => whole.bases(record.reference_index).map(Stretch::from),
+            None => (self.spots.as_mut()).and_then(|contigs| contigs.under(record, 0)),
+        };
+        self.collectors.accept(record, bases);
+        Ok(())
+    }
+
+    fn merge(&mut self, other: Self) {
+        self.collectors.merge(other.collectors);
+    }
+
+    /// Not where each part would hold a contig.
+    fn in_any_order(&self, _: &AsRead) -> bool {
+        self.whole.is_none()
+    }
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -111,38 +148,34 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Picard streams, and so does this: the input is checked whole first, so that a damaged
     // file is refused as reading it whole refused it, and its records are then decoded as the
     // collectors take them.
-    let (header, records) = picard_analysis::bam_stream::Input::open(&input)?.into_parts();
+    // A run that is not split by read group has no use for a read's own.
+    let split = levels.iter().any(|level| level != "ALL_READS");
+    let (header, records) = picard_analysis::bam_stream::Input::open_to_fold(&input)?
+        .keeping_tags(if split {
+            &[b"RG", b"XN", b"MC", b"MQ", b"SA"]
+        } else {
+            &[b"XN", b"MC", b"MQ", b"SA"]
+        })
+        .into_parts();
     picard_analysis::metrics_cli::check_reference_dictionary(&input, &header, reference.as_deref());
     t = phase("check_input", t);
 
     let contigs = match &reference {
-        Some(path) => read_fasta_file(path).map_err(|e| format!("{e:?}"))?,
-        None => Vec::new(),
+        Some(path) => Some(Reference::open(path).map_err(|e| format!("{e:?}"))?),
+        None => None,
     };
     t = phase("read_reference", t);
 
-    let mut collectors = LevelCollectors::new(&options, &levels, &header);
-
-    // `makeItSo` stops once `STOP_AFTER` records have been handed over; zero or less reads all.
-    let limit = match usize::try_from(stop_after) {
-        Ok(n) if n > 0 => n,
-        _ => usize::MAX,
+    let new = Part {
+        collectors: LevelCollectors::new(&options, &levels, &header),
+        whole: (contigs.as_ref())
+            .filter(|_| options.is_bisulfite_sequenced)
+            .map(Reference::walk),
+        spots: contigs.as_ref().map(Reference::spots),
     };
-    for rec in records.take(limit) {
-        let rec = &rec;
-        // The record's own contig. The benchmark corpus has one and the covering array's fixture
-        // has two, and handing every record the first contig's bases makes every mismatch on the
-        // second one imaginary.
-        let bases = if rec.reference_index >= 0 {
-            contigs
-                .get(rec.reference_index as usize)
-                .map(|c| c.bases.as_slice())
-        } else {
-            None
-        };
-        collectors.accept(rec, bases);
-    }
-    let file = collectors
+    let part = tally(&header, records, false, stop_after, new);
+    let file = part
+        .collectors
         .metrics_file(&picard_analysis::command_line::default_headers(
             "CollectAlignmentSummaryMetrics",
         ))

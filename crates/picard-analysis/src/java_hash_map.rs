@@ -47,9 +47,20 @@ use crate::java_hash_table::{spread, Link, Table};
 ///
 /// `encode_utf16` yields the same 16-bit `char` values a Java `String` holds, so a name outside
 /// ASCII hashes as it does in Java. Hashing the UTF-8 bytes of the `&str` would agree only on
-/// ASCII. Also called on its own by `fingerprint.rs` and `crosscheck_run.rs`.
+/// ASCII, which is why the function asks first and has a loop for each case. Also called on its own
+/// by `fingerprint.rs` and `crosscheck_run.rs`.
 pub fn string_hash_code(s: &str) -> i32 {
     let mut h: i32 = 0;
+    if s.is_ascii() {
+        // One `char` a byte, of the same value, so the bytes are summed as they are. This changes
+        // no answer: the loop below gives the same for such a string, but it has to find out for
+        // each character how many bytes and how many `char`s it is, and read names, which are all
+        // ASCII, are hashed by the million.
+        for &unit in s.as_bytes() {
+            h = h.wrapping_mul(31).wrapping_add(unit as i32);
+        }
+        return h;
+    }
     for unit in s.encode_utf16() {
         h = h.wrapping_mul(31).wrapping_add(unit as i32);
     }
@@ -76,6 +87,31 @@ impl<V> JavaHashMap<V> {
     pub fn new() -> Self {
         JavaHashMap {
             table: Table::new(0),
+        }
+    }
+
+    /// An empty map whose table is as wide as that of one that has held `entries` at a time.
+    ///
+    /// `ValidateSamFile` writes a line for each read whose mate never came, in the order of the map
+    /// they waited in. Most mates are near each other in the file, and the port pairs those off
+    /// without this map; what it knows in the end is which reads are left and the most that ever
+    /// waited at once. That is enough. The table never shrinks, so its width is the one it reached
+    /// at the most, and within a bucket the entries that stay keep the order they came in, whatever
+    /// came and went between them. So a map of this width, given what is left in the order it came,
+    /// iterates as the one Java has after all its puts and removes.
+    ///
+    /// shortcut: a bucket that was ever crowded had its own way with the width or the order; keep
+    /// the map through the run if nine waiting names ever share one.
+    pub fn grown_for(entries: usize) -> Self {
+        // The first table has 16 buckets and a full one, three quarters of its width, is doubled.
+        // `put` tests each count on the way up; only the largest matters, since the limit it is
+        // held against goes up with the width and is never passed again on the way down.
+        let mut width = 16;
+        while entries > width * 3 / 4 {
+            width *= 2;
+        }
+        JavaHashMap {
+            table: Table::new(width),
         }
     }
 
@@ -177,7 +213,8 @@ mod tests {
     use super::*;
 
     /// The hashes are Java's `String.hashCode`, each of which can be checked by hand from
-    /// `h = 31 * h + c`.
+    /// `h = 31 * h + c`. The last two are not ASCII and go through the other loop: `\u{e9}` is one
+    /// `char`, 233, and `\u{1f600}` is two, 55357 and 56832.
     #[test]
     fn string_hash_code_matches_java() {
         assert_eq!(string_hash_code(""), 0);
@@ -185,6 +222,8 @@ mod tests {
         assert_eq!(string_hash_code("Aa"), 2112);
         assert_eq!(string_hash_code("BB"), 2112); // the classic collision
         assert_eq!(string_hash_code("hello"), 99162322);
+        assert_eq!(string_hash_code("a\u{e9}"), 97 * 31 + 233);
+        assert_eq!(string_hash_code("\u{1f600}"), 55357 * 31 + 56832);
     }
 
     /// Eight keys in a table of sixteen, iterated in bucket order rather than insertion order.
@@ -202,6 +241,29 @@ mod tests {
             inserted.iter().map(String::as_str).collect::<Vec<_>>(),
             "these keys do not land in insertion order, which is the point"
         );
+    }
+
+    /// A map that held `entries` keys and lost two of every three, against one that was made as
+    /// wide and given only those that are left. 12 and 13 are the two sides of the first doubling,
+    /// 24 and 25 those of the second; none at all leaves a table that Java has not made yet, and no
+    /// line.
+    #[test]
+    fn what_is_left_is_in_the_order_of_a_table_grown_for_the_most() {
+        for entries in [0, 1, 12, 13, 24, 25, 1000] {
+            let mut map = JavaHashMap::new();
+            (0..entries).for_each(|i| map.put(&format!("k{i}"), i));
+            let mut left = JavaHashMap::grown_for(entries);
+            for i in 0..entries {
+                // One of every three stays, and goes into `left` in the order it came into `map`;
+                // the names that go are taken out one by one, as mates are when they are met.
+                if i % 3 == 0 {
+                    left.put(&format!("k{i}"), i);
+                } else {
+                    map.remove(&format!("k{i}"));
+                }
+            }
+            assert!(map.iter().eq(left.iter()), "{entries}");
+        }
     }
 
     #[test]

@@ -115,7 +115,8 @@ pub enum Stop {
 }
 
 /// Reads the process's command line the way Picard would: refuses it, or prints the help it asked
-/// for, and exits, or returns when the tool should run. Every binary calls this first.
+/// for, and exits, or returns when the tool should run, its `TMP_DIR` made. Every binary calls this
+/// first.
 pub fn check(tool: &str) {
     if let Some(line) = crate::remote::handed_over() {
         crate::args::set(line);
@@ -130,6 +131,10 @@ pub fn check(tool: &str) {
         std::process::exit(answer.exit);
     });
     eprint!("{log}");
+    // `CommandLineProgram.parseArgs` makes each TMP_DIR that is not there, and goes on if it cannot.
+    for dir in crate::args::collection(&parsed.words(), &["TMP_DIR="]) {
+        let _ = std::fs::create_dir_all(dir);
+    }
     // `CommandLineProgram.instanceMain` keeps the line it parsed as a metrics header, and
     // `StringHeader` takes no newline.
     if words.iter().any(|word| word.contains('\n')) {

@@ -19,13 +19,16 @@ use htsjdk_bam::header::SamHeader;
 use htsjdk_bam::record::BamRecord;
 use htsjdk_bam::tag::{Tag, TagValue};
 use picard_analysis::args::arg;
-use picard_analysis::bam_stream::{Input, Records};
+use picard_analysis::bam_edit::TagEdit;
+use picard_analysis::bam_stream::{cores, AsRead, Input, Records};
+use picard_analysis::gather_ends::gather;
 use picard_analysis::mark_duplicates::flow::{is_known_fragment, FlowArguments};
 use picard_analysis::mark_duplicates::{
-    barcode_key, base_quality_score, Flags, Options, ReadEndsBuilder, Record, ScoringStrategy,
-    Span, Spill, TaggingPolicy, Tally,
+    barcode_key, base_quality_score, Flags, Gathering, Options, ReadEndsBuilder, Record,
+    ScoringStrategy, Span, Spill, TaggingPolicy, Tally,
 };
 use picard_analysis::metrics_cli::{string_tag, thrown};
+use picard_analysis::rewrite::Thrown;
 use picard_analysis::stream_output::Output;
 use std::sync::Arc;
 
@@ -156,6 +159,18 @@ fn top_strand_normalized_umi(
     }))
 }
 
+/// What the writing pass has of the records before the one at hand.
+#[derive(Clone)]
+struct SecondPass {
+    flags: Flags,
+    tally: Tally,
+    /// Reused.
+    marked: Record,
+    edits: Vec<TagEdit>,
+    /// Where the last record is.
+    previous: Option<(i32, i32)>,
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     picard_analysis::argument_check::check("MarkDuplicates");
     picard_analysis::output::install();
@@ -260,6 +275,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         |streamed: Option<bool>| -> Result<(SamHeader, Records, bool), Box<dyn std::error::Error>> {
             if let [input] = inputs.as_slice() {
                 let opened = match streamed {
+                    // The marking looks at no other tag, unless it is told of a barcode's.
+                    None if !options.uses_barcodes() && flow.is_none() => {
+                        Input::open(input)?.keeping_tags(&[b"PG"])
+                    }
                     None => Input::open(input)?,
                     Some(streamed) => Input::reopen(input, streamed)?,
                 };
@@ -305,11 +324,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // the header, which is what `closeEnough` compares. One shared string per read group, so the
     // records of a library hold a pointer each rather than a copy.
     let unknown_library: Arc<str> = Arc::from("Unknown Library");
-    let group_ids: Vec<Arc<str>> = header
-        .read_groups
-        .iter()
-        .map(|group| Arc::from(group.id.as_str()))
-        .collect();
     let libraries: Vec<Arc<str>> = header
         .read_groups
         .iter()
@@ -318,15 +332,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             None => unknown_library.clone(),
         })
         .collect();
-    let library_of = |record: &BamRecord| -> (Arc<str>, i32) {
-        let position = record.tags.with_str(Tag::new(b"RG"), |id| {
-            id.and_then(|id| header.read_groups.iter().position(|group| group.id == id))
-        });
-        match position {
-            Some(position) => (libraries[position].clone(), position as i32),
-            None => (unknown_library.clone(), -1),
-        }
-    };
 
     // `getChainedPgIds`'s program ids are gathered on the same walk: one new `@PG` for every
     // program id the first pass saw on a record (no `PG` at all counting as one).
@@ -334,9 +339,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // `buildSortedReadEndLists` keys every primary mapped read whose mate is mapped on
     // `rec.getReadGroup().getReadGroupId()`, which is null with no RG tag or one the header does
     // not declare. The pass stops at the first unplaced unmapped read when coordinate-sorted.
-    // What either pass reads of a record, built again on the second rather than kept.
-    let summary = |record: &BamRecord| -> Record {
-        let (library, read_group) = library_of(record);
+    // What either pass reads of a record, built again on the second rather than kept, over the
+    // record before it. The bases, the qualities and the cigar are the first pass's to read.
+    let summarize = |read: &AsRead, scored: bool, marked: &mut Record| {
+        let record = &*read.record;
         let tag_value = |tag: &Option<String>| {
             tag.as_ref().and_then(|tag| {
                 match record
@@ -348,31 +354,35 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             })
         };
-        let barcode = tag_value(&options.barcode_tag);
-        let mut marked = Record {
-            name: record.read_name.clone(),
-            flags: record.flags,
-            reference_index: record.reference_index,
-            alignment_start: record.alignment_start,
-            span: Span::of(&record.cigar),
-            read_length: record.read_bases.len() as u32,
-            base_quality_score: base_quality_score(&record.base_qualities),
-            mate_reference_index: record.mate_reference_index,
-            library,
-            read_group,
-            barcode,
-            existing_dt: string_tag(record, b"DT"),
-            read_group_id: picard_analysis::mark_duplicates::read_group_id(record, &group_ids),
-            mate_span: None,
-            mate_alignment_start: record.mate_alignment_start,
-        };
+        marked.name.clear();
+        marked.name.push_str(&record.read_name);
+        let group = read.group_place(&header.read_groups);
+        let library = group.map_or(&unknown_library, |group| &libraries[group]);
+        if !Arc::ptr_eq(&marked.library, library) {
+            marked.library = library.clone();
+        }
+        marked.read_group = group.map_or(-1, |group| group as i32);
+        marked.flags = record.flags;
+        marked.reference_index = record.reference_index;
+        marked.alignment_start = record.alignment_start;
+        marked.mate_reference_index = record.mate_reference_index;
+        marked.mate_alignment_start = record.mate_alignment_start;
+        marked.barcode = tag_value(&options.barcode_tag);
+        if scored {
+            marked.base_quality_score = base_quality_score(&record.base_qualities);
+        } else if !options.clear_dt {
+            marked.existing_dt = string_tag(record, b"DT");
+        }
+        if scored || options.uses_barcodes() {
+            marked.span = Span::of(&record.cigar);
+        }
         // `buildReadEnds` keys a mapped primary read on its top-strand normalized UMI and, with a
         // read barcode tag, on read one's barcode or read two's.
         if options.uses_barcodes() && !marked.unmapped() && !marked.secondary_or_supplementary() {
             let umi = top_strand_normalized_umi(
                 &header,
                 record,
-                &marked,
+                marked,
                 marked.barcode.as_deref(),
                 duplex,
             )
@@ -388,65 +398,98 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 umi
             };
         }
-        marked
     };
     // `buildSortedReadEndLists`' `maxInMemory`: the ratio of the heap, in read ends. The heap is
-    // the one a JVM would get here; an end is the 64 bytes the pass keeps of it.
+    // the one a JVM would get here; an end is the 64 bytes the pass keeps of it. Past `ENOUGH` of
+    // them, more in RAM is no faster than the runs on disk, and what is decided is the same.
+    const ENOUGH: usize = 1 << 18;
     let ratio = arg(&args, "SORTING_COLLECTION_SIZE_RATIO=")
         .map(|v| v.parse::<f64>())
         .transpose()?
         .unwrap_or(0.25);
     let max_memory = picard_analysis::command_line::container_max_memory().unwrap_or(i64::MAX);
-    let max_in_ram = ((max_memory as f64 * ratio) / 64.0).min(f64::from(i32::MAX - 32)) as usize;
+    let max_in_ram = (((max_memory as f64 * ratio) / 64.0) as usize).min(ENOUGH);
     // shortcut: the first TMP_DIR only, as SortSam's collection takes it.
     let tmp_dir = arg(&args, "TMP_DIR=")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
-    // `CommandLineProgram` makes each missing TMP_DIR, and goes on if it can't.
-    let _ = std::fs::create_dir_all(&tmp_dir);
-    let mut ends = ReadEndsBuilder::new(&options, header_order == "queryname").spilling(Spill {
-        max_in_ram,
-        tmp_dir,
-    });
-    if let Some(flow) = &flow {
-        ends = ends.flowing(flow);
-    }
-    for record in records {
-        let id = string_tag(&record, b"PG");
-        if !seen.contains(&id) {
-            seen.push(id);
+    let tag_duplicate_set_members = flag("TAG_DUPLICATE_SET_MEMBERS=", false);
+    let gathering = || {
+        let mut ends = Gathering::new(&options).on(cores()).spilling(Spill {
+            max_in_ram,
+            tmp_dir: tmp_dir.clone(),
+        });
+        if let Some(flow) = &flow {
+            ends = ends.flowing(flow);
         }
-        // The first unplaced unmapped read ends the pass, after its `PG` id is collected: no
-        // record after it adds an id or a read end.
-        if record.flags & 0x4 != 0 && record.reference_index == -1 && header_order == "coordinate" {
-            break;
+        match tag_duplicate_set_members {
+            true => ends,
+            false => ends.without_set_members(),
         }
-        let read_group = library_of(&record).1;
-        if record.flags & (0x1 | 0x4 | 0x8 | 0x100 | 0x800) == 0x1 && read_group == -1 {
-            eprintln!(
-                    "Exception in thread \"main\" java.lang.NullPointerException: Cannot invoke \
-                     \"htsjdk.samtools.SAMReadGroupRecord.getReadGroupId()\" because the return value of \
-                     \"htsjdk.samtools.SAMRecord.getReadGroup()\" is null"
-                );
-            std::process::exit(1);
+    };
+    let ends = gathering();
+    // Under queryname the index of a read is that of another, and a molecular identifier can be one
+    // that ends the run, at the first such read, as a read that `FLOW_MODE` refuses does.
+    let gathered = if header_order == "queryname" || options.uses_barcodes() || flow.is_some() {
+        Err(records)
+    } else {
+        gather(records, &ends, true, |read, marked| {
+            summarize(read, true, marked)
+        })
+    };
+    let mut decisions = match gathered {
+        Ok(programs) => {
+            seen = programs;
+            ends.decide()?
         }
-        let marked = summary(&record);
-        match &flow {
-            Some(flow) if !marked.unmapped() && !marked.secondary_or_supplementary() => {
-                if marked.paired() && !marked.mate_unmapped() {
-                    thrown(&format!(
-                        "java.lang.IllegalArgumentException: FLOW_MODE does not support paired \
-                         reads. offending read: {}",
-                        picard_analysis::view_sam::sam_string(&header, &record)
-                    ));
+        Err(records) => {
+            let mut ends = ReadEndsBuilder::new(gathering(), header_order == "queryname");
+            let mut marked = Record::default();
+            let mut records = records.lend();
+            while let Some(read) = records.next_encoded() {
+                let record = &*read.record;
+                record.tags.with_str(Tag::new(b"PG"), |id| {
+                    if !seen.iter().any(|seen| seen.as_deref() == id) {
+                        seen.push(id.map(str::to_string));
+                    }
+                });
+                // The first unplaced unmapped read ends the pass, after its `PG` id is collected: no
+                // record after it adds an id or a read end.
+                if record.flags & 0x4 != 0
+                    && record.reference_index == -1
+                    && header_order == "coordinate"
+                {
+                    break;
                 }
-                let read = flow.ends(&header, &record);
-                ends.push_flow(&marked, read.unwrap_or_else(|e| thrown(&e)))?;
+                summarize(&read, true, &mut marked);
+                if record.flags & (0x1 | 0x4 | 0x8 | 0x100 | 0x800) == 0x1
+                    && marked.read_group == -1
+                {
+                    eprintln!(
+                        "Exception in thread \"main\" java.lang.NullPointerException: Cannot invoke \
+                         \"htsjdk.samtools.SAMReadGroupRecord.getReadGroupId()\" because the return value of \
+                         \"htsjdk.samtools.SAMRecord.getReadGroup()\" is null"
+                    );
+                    std::process::exit(1);
+                }
+                match &flow {
+                    Some(flow) if !marked.unmapped() && !marked.secondary_or_supplementary() => {
+                        if marked.paired() && !marked.mate_unmapped() {
+                            thrown(&format!(
+                                "java.lang.IllegalArgumentException: FLOW_MODE does not support \
+                                 paired reads. offending read: {}",
+                                picard_analysis::view_sam::sam_string(&header, record)
+                            ));
+                        }
+                        let read = flow.ends(&header, record);
+                        ends.push_flow(&marked, read.unwrap_or_else(|e| thrown(&e)))?;
+                    }
+                    _ => ends.push(&marked)?,
+                }
             }
-            _ => ends.push(&marked)?,
+            ends.decide()?
         }
-    }
-    let mut decisions = ends.decide()?;
+    };
 
     // `createOutHeader`: assuming queryname says the file is queryname GROUPED, which is not a
     // sort order, so the output says so.
@@ -462,7 +505,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     {
         out_header.comments.push(format!("@CO\t{comment}"));
     }
-    let tag_duplicate_set_members = flag("TAG_DUPLICATE_SET_MEMBERS=", false);
     let molecular_identifier_tag = arg(&args, "MOLECULAR_IDENTIFIER_TAG=")
         .filter(|tag| tag != "null" && options.barcode_tag.is_some());
     let add_pg_tag = flag("ADD_PG_TAG_TO_READS=", true);
@@ -480,7 +522,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // coordinate-sorted and not is caught. The writer is presorted, so nothing re-sorts and the
     // record that goes backwards is the one that throws.
     let coordinate_out = out_header.attributes.get("SO") == Some("coordinate");
-    let mut previous: Option<(i32, i32)> = None;
 
     // Picard's writer is opened before the second pass, and a failure in it leaves no file.
     let mut writer = Output::create(&output, &out_header, false)?;
@@ -488,51 +529,68 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let all_sets = std::mem::take(&mut decisions.all_sets);
     let optical_sets = std::mem::take(&mut decisions.optical_sets);
     let non_optical_sets = std::mem::take(&mut decisions.non_optical_sets);
-    let mut flags = Flags::new(decisions, header_order == "queryname");
-    let libraries: Vec<String> = header
-        .read_groups
+    let libraries: Vec<String> = libraries
         .iter()
-        .map(|group| {
-            group
-                .attributes
-                .get("LB")
-                .unwrap_or("Unknown Library")
-                .into()
-        })
+        .map(|library| library.to_string())
         .collect();
-    let mut tally = match flow {
-        Some(_) => Tally::flow(&libraries),
-        None => Tally::default(),
+    let new = SecondPass {
+        flags: Flags::new(decisions, header_order == "queryname"),
+        tally: match flow {
+            Some(_) => Tally::flow(&libraries),
+            None => Tally::default(),
+        },
+        marked: Record::default(),
+        edits: Vec::new(),
+        previous: None,
     };
     let (_, records, _) = open(Some(streamed))?;
-    for record in records {
-        let marked = summary(&record);
+    // What the pass reads of a record, but for a barcode's tags: `DT` where it is left as it is.
+    let records = match options.uses_barcodes() || flow.is_some() {
+        true => records,
+        false => records.keeping_tags(&[b"PG", b"DT"]),
+    };
+    // Under queryname the records before one count too, and one that cannot be given a molecular
+    // identifier, or whose reasons to be clipped cannot be read, ends the run.
+    let in_any_order =
+        header_order != "queryname" && molecular_identifier_tag.is_none() && flow.is_none();
+    let records = records.without_sequences();
+    let poured = writer.pour(records, in_any_order, new, |pass, read, writer| {
+        let SecondPass {
+            flags,
+            tally,
+            marked,
+            edits,
+            previous,
+        } = pass;
+        summarize(read, false, marked);
+        let record = &mut *read.record;
+        flags.go_to(read.number);
         let (duplicate, optical, duplicate_set) = flags.next(
             &marked.name,
             marked.secondary_or_supplementary() || marked.unmapped(),
         );
-        let (duplicate_type, kept) = tally.add(&marked, &options, duplicate, optical);
+        let (duplicate_type, kept) = tally.add(marked, &options, duplicate, optical);
         if flow.is_some() {
-            let known = is_known_fragment(&record).unwrap_or_else(|e| thrown(&e));
-            tally.add_flow(&marked, known, duplicate);
+            let known = is_known_fragment(record).unwrap_or_else(|e| thrown(&e));
+            tally.add_flow(marked, known, duplicate);
         }
         // `UmiUtil.setMolecularIdentifier`, reached for every record before the ones that are
         // removed are skipped, so a record that cannot be given one stops the run wherever it is.
         let molecular_identifier = match &molecular_identifier_tag {
-            Some(_) => match molecular_identifier(&header, &record, &marked, duplex) {
+            Some(_) => match molecular_identifier(&header, record, marked, duplex) {
                 Ok(value) => Some(value),
                 Err(thrown) => picard_analysis::metrics_cli::thrown(&thrown),
             },
             None => None,
         };
         if !kept {
-            continue;
+            return Ok(());
         }
         if coordinate_out {
             // `SAMSortOrderChecker.isSorted` under `coordinate`, whose key is the contig NAME and
             // the start, and whose message prints that key for both records.
             let here = (record.reference_index, record.alignment_start);
-            if let Some(before) = previous {
+            if let Some(before) = *previous {
                 // `SAMRecordCoordinateComparator.fileOrderCompare`, in which an UNMAPPED record
                 // (reference index -1) sorts LAST rather than first: comparing the pair as plain
                 // tuples finds a violation one record early, and the message names the record it
@@ -561,59 +619,56 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     // Both keys are the OFFENDING record, and that is htsjdk's, not a slip here:
                     // `isSorted` sets `prev = rec` before returning false, so the message's
                     // `getPreviousRecord()` returns the record that has just been rejected.
-                    picard_analysis::metrics_cli::thrown(&format!(
+                    let thrown = format!(
                         "java.lang.IllegalArgumentException: Alignments added out of order in \
                          SAMFileWriterImpl.addAlignment for file://{output}. Sort order is \
                          coordinate. Offending records are at [{}] and [{}]",
                         key(here.0, here.1),
                         key(here.0, here.1)
-                    ));
+                    );
+                    return Err(Thrown(thrown).into());
                 }
             }
-            previous = Some(here);
+            *previous = Some(here);
         }
 
         let flags = record.flags;
-        let mut written = record;
-        written.flags &= !DUPLICATE_READ;
+        record.flags &= !DUPLICATE_READ;
         if duplicate {
-            written.flags |= DUPLICATE_READ;
+            record.flags |= DUPLICATE_READ;
         }
-        written.tags.remove(Tag::new(b"DT"));
-        if let Some(code) = duplicate_type {
-            written.tags.insert(Tag::new(b"DT"), TagValue::Str(code));
-        }
+        edits.clear();
+        edits.push((Tag::new(b"DT"), duplicate_type.map(TagValue::Str)));
         if tag_duplicate_set_members && flags & (0x4 | 0x100 | 0x800) == 0 {
             if let Some((representative, size)) = duplicate_set {
-                written
-                    .tags
-                    .insert(Tag::new(b"DI"), TagValue::Int(representative as i64));
-                written
-                    .tags
-                    .insert(Tag::new(b"DS"), TagValue::Int(size as i64));
+                let representative = TagValue::Int(representative as i64);
+                edits.push((Tag::new(b"DI"), Some(representative)));
+                edits.push((Tag::new(b"DS"), Some(TagValue::Int(size as i64))));
             }
         }
         if let (Some(tag), Some(value)) = (&molecular_identifier_tag, molecular_identifier) {
             if let Ok(key) = <[u8; 2]>::try_from(tag.as_bytes()) {
-                written.tags.insert(Tag::new(&key), TagValue::Str(value));
+                edits.push((Tag::new(&key), Some(TagValue::Str(value))));
             }
         }
         // `rec.setAttribute(PG, chainedPgIds.get(rec.getStringAttribute(PG)))`.
         if let (true, Some(chained)) = (add_pg_tag, &chained) {
-            let old = string_tag(&written, b"PG");
-            match picard_analysis::command_line::chained_id(chained, old.as_deref()) {
-                Some(id) => {
-                    written
-                        .tags
-                        .insert(Tag::new(b"PG"), TagValue::Str(id.to_string()));
-                }
-                None => {
-                    written.tags.remove(Tag::new(b"PG"));
-                }
-            }
+            let pg = Tag::new(b"PG");
+            let id = |old: Option<&str>| {
+                picard_analysis::command_line::chained_id(chained, old).map(str::to_string)
+            };
+            let id = match edits.last() {
+                // `MOLECULAR_IDENTIFIER_TAG=PG`.
+                Some((tag, Some(TagValue::Str(set)))) if *tag == pg => id(Some(set)),
+                _ => record.tags.with_str(pg, id),
+            };
+            edits.push((pg, id.map(TagValue::Str)));
         }
-        writer.write(&written)?;
-    }
+        writer.put_edited(read, edits)
+    });
+    let mut parts = Thrown::uncaught(poured)?.into_iter().map(|pass| pass.tally);
+    let mut tally = parts.next().expect("one part at least");
+    parts.for_each(|part| tally.merge(part));
     writer.finish_create_index()?;
 
     // The metrics file is written because the tool requires the argument, and its content is not

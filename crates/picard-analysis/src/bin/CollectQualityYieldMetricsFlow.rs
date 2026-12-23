@@ -12,7 +12,7 @@
 
 use htsjdk_metrics::file::MetricsFile;
 use picard_analysis::flow_based::FlowArguments;
-use picard_analysis::metrics_cli::{open_input, Args};
+use picard_analysis::metrics_cli::{open_input_to_fold, Args};
 use picard_analysis::quality_yield_flow::FlowCollector;
 use picard_analysis::single_pass_driver;
 
@@ -22,9 +22,11 @@ fn main() {
     let args = Args::from_env(&[("I", "INPUT"), ("O", "OUTPUT"), ("R", "REFERENCE_SEQUENCE")]);
     let input = args.required("INPUT");
     let output = args.required("OUTPUT");
-    let (header, records) = open_input(&input).into_parts();
+    let (header, records) = open_input_to_fold(&input)
+        .keeping_tags(&[b"RG", b"tp", b"t0"])
+        .into_parts();
 
-    let mut collector = FlowCollector::new(
+    let collector = FlowCollector::new(
         args.bool("INCLUDE_SECONDARY_ALIGNMENTS", false),
         args.bool("INCLUDE_SUPPLEMENTAL_ALIGNMENTS", false),
         args.bool("INCLUDE_BQ_HISTOGRAM", false),
@@ -33,9 +35,7 @@ fn main() {
             filling_value: args.double("FILLINGVALUE", 0.0),
         },
     );
-    single_pass_driver::run(&args, &input, &header, records, |header, record| {
-        collector.accept(header, record)
-    });
+    let collector = single_pass_driver::run(&args, &input, &header, records, collector);
     let (metrics, histograms) = collector.finish();
 
     let mut file = MetricsFile::new();

@@ -231,32 +231,46 @@ pub struct Call {
     pub allele_depths: Option<Vec<i32>>,
 }
 
-impl Call {
-    fn called(&self) -> Vec<usize> {
-        self.alleles.iter().flatten().copied().collect()
+/// `Genotype.determineType` of a call with an allele called and none missing: neither a no-call nor
+/// a MIXED one has any of the three.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Zygosity {
+    HomRef,
+    HomVar,
+    Het,
+}
+
+/// See [`Zygosity`]; the alleles by their place in the record, `None` for a no-call.
+pub fn zygosity(alleles: impl IntoIterator<Item = Option<usize>>) -> Option<Zygosity> {
+    let mut alleles = alleles.into_iter();
+    let first = alleles.next()??;
+    let mut same = true;
+    for allele in alleles {
+        same &= allele? == first;
     }
+    Some(match (same, first) {
+        (false, _) => Zygosity::Het,
+        (true, 0) => Zygosity::HomRef,
+        (true, _) => Zygosity::HomVar,
+    })
+}
+
+impl Call {
     /// `Genotype.isNoCall`: only a call whose every allele is `.`; `.|1` is MIXED, not a no-call.
     pub fn is_called(&self) -> bool {
         self.alleles.iter().any(Option::is_some)
     }
-    /// The three zygosities `Genotype.getType` gives a call with no `.` allele; a MIXED call has
-    /// none of them.
-    fn fully_called(&self) -> Option<Vec<usize>> {
-        let called = self.called();
-        (!called.is_empty() && called.len() == self.alleles.len()).then_some(called)
+    fn zygosity(&self) -> Option<Zygosity> {
+        zygosity(self.alleles.iter().copied())
     }
     pub fn is_hom_ref(&self) -> bool {
-        self.fully_called()
-            .is_some_and(|called| called.iter().all(|allele| *allele == 0))
+        self.zygosity() == Some(Zygosity::HomRef)
     }
     pub fn is_hom_var(&self) -> bool {
-        self.fully_called().is_some_and(|called| {
-            called[0] != 0 && called.iter().all(|allele| *allele == called[0])
-        })
+        self.zygosity() == Some(Zygosity::HomVar)
     }
     pub fn is_het(&self) -> bool {
-        self.fully_called()
-            .is_some_and(|called| called.iter().any(|allele| *allele != called[0]))
+        self.zygosity() == Some(Zygosity::Het)
     }
 }
 
@@ -365,21 +379,12 @@ impl Site {
     /// hom-var two, and asks whether that sum is one. Two hets therefore answer no as soon as the
     /// second is seen, and a lone hom-var answers no as well.
     pub fn singleton_sample(&self) -> Option<usize> {
-        let mut seen = Vec::new();
-        for (index, call) in self.calls.iter().enumerate() {
-            if call.is_het() || call.is_hom_var() {
-                seen.push((index, if call.is_het() { 1 } else { 2 }));
-                if seen.len() == 2 {
-                    break;
-                }
-            }
-        }
-        let total: i32 = seen.iter().map(|(_, weight)| *weight).sum();
-        if total == 1 {
-            seen.last().map(|(index, _)| *index)
-        } else {
-            None
-        }
+        let mut variants = (self.calls.iter().enumerate()).filter_map(|(index, call)| {
+            let zygosity = call.zygosity()?;
+            (zygosity != Zygosity::HomRef).then_some((index, zygosity))
+        });
+        let (index, zygosity) = variants.next()?;
+        (zygosity == Zygosity::Het && variants.next().is_none()).then_some(index)
     }
 }
 

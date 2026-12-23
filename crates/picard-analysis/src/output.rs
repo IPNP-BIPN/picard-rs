@@ -61,8 +61,18 @@ use htsjdk_bgzf::{BgzfWriter, Deflater, DEFAULT_COMPRESSION_LEVEL};
 /// `Defaults.COMPRESSION_LEVEL`.
 ///
 /// `public int COMPRESSION_LEVEL = Defaults.COMPRESSION_LEVEL;` (`CommandLineProgram.java:116`)
-/// and `COMPRESSION_LEVEL = getIntProperty("compression_level", 5);` (`Defaults.java:125`).
-const PICARD_COMPRESSION_LEVEL: u32 = 5;
+/// and `COMPRESSION_LEVEL = getIntProperty("compression_level", 5);` (`Defaults.java:125`), which
+/// reads the JVM's property `samjdk.compression_level`. The `gatk` launcher starts its JVM with
+/// that property at 2, so a Picard tool that GATK runs writes at level 2 and records it as its
+/// default.
+///
+/// A process that is no JVM has no properties. A variable of the same name in its environment
+/// stands for this one, and one that is no level from 0 to 9 counts as none.
+pub fn default_level() -> u32 {
+    let property = std::env::var("samjdk.compression_level").ok();
+    let level = property.and_then(|level| level.parse::<u32>().ok());
+    level.filter(|&level| level <= 9).unwrap_or(5)
+}
 
 /// The level and deflater [`install`] chose, unset in a process that never calls it.
 static SETTING: OnceLock<(u32, Deflater)> = OnceLock::new();
@@ -87,7 +97,7 @@ pub fn install() {
 /// skipped. A level of `null` is the default; any other level that is not an integer from 0 to 9
 /// ends the tool with the message below.
 pub fn setting(args: &[String]) -> (u32, Deflater) {
-    let mut level = PICARD_COMPRESSION_LEVEL;
+    let mut level = default_level();
     let mut jdk = false;
     let mut words = args.iter();
     // `while let Some(word) = words.next()` loops until the iterator is exhausted.
@@ -115,7 +125,7 @@ pub fn setting(args: &[String]) -> (u32, Deflater) {
             "COMPRESSION_LEVEL" => {
                 level = match value.parse::<u32>() {
                     Ok(v) if v <= 9 => v,
-                    _ if value == "null" => PICARD_COMPRESSION_LEVEL,
+                    _ if value == "null" => default_level(),
                     _ => crate::metrics_cli::fail(&format!(
                         "Argument 'COMPRESSION_LEVEL' cannot be set to '{value}'"
                     )),

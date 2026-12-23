@@ -272,6 +272,22 @@ pub fn skips(record: &Record, options: &MateCigarOptions) -> Result<bool, Refusa
     Ok(true)
 }
 
+/// What [`simple_mark_with_mate_cigar`] refuses the `index`th record with, if it does.
+pub fn mate_cigar_or_refusal(
+    index: usize,
+    record: &Record,
+    contigs: &[String],
+) -> Result<(), Refusal> {
+    if !needs_mate_cigar(record) || mate_cigar(record).is_some() {
+        return Ok(());
+    }
+    let contig = contigs.get(record.reference_index.max(0) as usize);
+    Err(Refusal::MateCigarNotFound {
+        index,
+        read: describe_with_contig(record, contig.map(String::as_str)),
+    })
+}
+
 /// `SimpleMarkDuplicatesWithMateCigar.doWork`, over records already in memory.
 ///
 /// It is a `MarkDuplicates` subclass driven by htsjdk's duplicate-set iterator, and that iterator
@@ -297,18 +313,7 @@ pub fn simple_mark_with_mate_cigar(
         .chain(2..records.len())
         .filter(|index| *index < records.len());
     for index in examination {
-        let record = &records[index];
-        if needs_mate_cigar(record) && mate_cigar(record).is_none() {
-            return Err(Refusal::MateCigarNotFound {
-                index,
-                read: describe_with_contig(
-                    record,
-                    contigs
-                        .get(record.reference_index.max(0) as usize)
-                        .map(String::as_str),
-                ),
-            });
-        }
+        mate_cigar_or_refusal(index, &records[index], contigs)?;
     }
     // The marking is htsjdk's duplicate-set iterator, not `MarkDuplicates`'s sorted whole: this
     // tool is a `MarkDuplicates` subclass whose iterator does the grouping for it.

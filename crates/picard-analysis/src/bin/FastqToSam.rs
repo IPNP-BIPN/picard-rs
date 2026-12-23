@@ -11,16 +11,16 @@
 //!   `_001` and one of five extensions so that the next files in the series can be found. The
 //!   corpus's `reads_1.fastq` does not, and the refusal quotes the whole list it expected.
 
-use htsjdk_bam::query_name;
-use htsjdk_bam::record::BamRecord;
 use picard_analysis::add_or_replace_read_groups::iso8601;
 use picard_analysis::args::arg;
+use picard_analysis::fastq_pieces::{Piece, Shared};
 use picard_analysis::fastq_to_sam::{
     determine_quality_format, fastq_records, full_header, read_fastq, FastqSource, FullOptions,
     ReadAhead, MAX_RECORDS_TO_ITERATE,
 };
 use picard_analysis::metrics_cli::refuse_validation;
-use picard_analysis::sort_sam::SortingCollection;
+use picard_analysis::rewrite::Put;
+use picard_analysis::sort_sam::{sorting_args, SortOrder, Sorting};
 use picard_analysis::stream_output::{check_file_is_readable, Output};
 
 /// `getSequentialFileList`, less the file itself: the readable ones numbered on from it.
@@ -193,6 +193,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         quality_format: format,
         allow_and_ignore_empty_lines: skip_blank_lines,
     };
+    // A queryname output is sorted through a SortingCollection, and any other is written in the
+    // FASTQ's order; either way a refused record leaves no output. The files are read on every core
+    // if there is nothing in them to refuse.
+    let header = full_header(&options);
     // Every file is opened before the first record is made.
     let records = sources
         .iter()
@@ -201,20 +205,38 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .unwrap_or_else(|thrown| refuse(thrown))
         .into_iter()
         .flatten();
-    // A queryname output is sorted through a SortingCollection, and any other is written in the
-    // FASTQ's order; either way a refused record leaves no output.
-    let sorted: Box<dyn Iterator<Item = Result<BamRecord, String>>> =
-        if options.sort_order == "queryname" {
-            let mut sorting = SortingCollection::from_args(query_name::compare, &args)?;
-            for record in records {
-                sorting.add(record.unwrap_or_else(|thrown| refuse(thrown)))?;
+    let shared = match &sources[..] {
+        [(first, second)] => Shared::open(first, second.as_ref(), &options),
+        _ => None,
+    };
+    if options.sort_order == "queryname" {
+        let mut sorting =
+            Sorting::new(SortOrder::Queryname, &output, &header, sorting_args(&args)?);
+        let sorted = shared.and_then(|files| {
+            let put = |piece: &mut Piece, _: u64, out: &mut dyn Put| files.put(piece, out);
+            sorting.fill(|piece| files.take(piece), put)
+        });
+        let sorted = match sorted {
+            Some(sorted) => sorted?,
+            None => {
+                for record in records {
+                    sorting.add(record.unwrap_or_else(|thrown| refuse(thrown)))?;
+                }
+                sorting.into_sorted()?
             }
-            Box::new(sorting.into_sorted()?.map(|r| r.map_err(|e| e.to_string())))
-        } else {
-            Box::new(records)
         };
-    let mut out = Output::create(&output, &full_header(&options), false)?;
-    for record in sorted {
+        let mut out = Output::create(&output, &header, false)?;
+        sorted.write_to(&mut out)?;
+        return out.finish_create_index();
+    }
+    let mut out = Output::create(&output, &header, false)?;
+    if let Some(files) = shared {
+        let put = |piece: &mut Piece, _: u64, out: &mut dyn Put| files.put(piece, out);
+        if out.fill(|piece| files.take(piece), put)? {
+            return out.finish_create_index();
+        }
+    }
+    for record in records {
         match record {
             Ok(record) => out.write(&record)?,
             Err(thrown) => {

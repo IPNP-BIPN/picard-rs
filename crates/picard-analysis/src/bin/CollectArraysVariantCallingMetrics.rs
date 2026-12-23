@@ -15,10 +15,12 @@
 use htsjdk_metrics::file::{MetricBean, MetricsFile, Value};
 use htsjdk_vcf::header::HeaderLine;
 use htsjdk_vcf::variant::VariantContext;
+use picard_analysis::collect_variant_calling_metrics::{zygosity, Zygosity};
 use picard_analysis::command_line::days_from_civil;
 use picard_analysis::fingerprint::file_uri;
 use picard_analysis::metrics_cli::{refuse_validation, Args};
-use picard_analysis::vcf_io::VcfReader;
+use picard_analysis::overlap::PositionSet;
+use picard_analysis::vcf_io::{allele_indices, RawCall, VcfReader};
 
 const TOOL: &str = "CollectArraysVariantCallingMetrics";
 
@@ -179,6 +181,48 @@ impl Counts {
             rate(self.autocall_calls, self.non_filtered),
             Value::Long(self.singletons),
         ]
+    }
+}
+
+/// What the counters ask of a genotype.
+struct Call {
+    called: bool,
+    het: bool,
+    hom_var: bool,
+    /// `GTA`, the call itself where there is none, is `./.`.
+    autocall_missing: bool,
+}
+
+impl Call {
+    fn of(genotype: &htsjdk_vcf::variant::Genotype) -> Self {
+        Call {
+            called: genotype.is_called(),
+            het: genotype.is_het(),
+            hom_var: genotype.is_hom_var(),
+            autocall_missing: matches!(
+                genotype.get("GTA"),
+                Some(htsjdk_vcf::variant::Value::Str(gta)) if gta == "./."
+            ),
+        }
+    }
+
+    /// The same off the call's line.
+    fn of_raw(raw: RawCall) -> Self {
+        let (mut gt, mut autocall_missing) = ("", false);
+        for (key, value) in raw.fields() {
+            match key {
+                "GT" => gt = value,
+                "GTA" => autocall_missing = value == "./.",
+                _ => {}
+            }
+        }
+        let zygosity = zygosity(allele_indices(gt));
+        Call {
+            called: zygosity.is_some() || allele_indices(gt).any(|allele| allele.is_some()),
+            het: zygosity == Some(Zygosity::Het),
+            hom_var: zygosity == Some(Zygosity::HomVar),
+            autocall_missing,
+        }
     }
 }
 
@@ -348,11 +392,14 @@ fn main() {
         }
     }
     // `DbSnpBitSetUtil`: a set of positions, not a list to scan per site.
-    let known: foldhash::HashSet<(String, i64)> = std::iter::from_fn(|| dbsnp.try_next())
-        .map(|r| r.unwrap_or_else(|e| thrown(&e)).variant)
-        .filter(|v| v.alleles.iter().all(|a| a.len() == 1))
-        .map(|v| (v.contig, v.start))
-        .collect();
+    dbsnp.raw_positions(None);
+    let mut known = PositionSet::default();
+    while let Some(record) = dbsnp.try_next() {
+        let site = record.unwrap_or_else(|e| thrown(&e)).variant;
+        if site.alleles.iter().all(|a| a.len() == 1) {
+            known.set_range(&site.contig, site.start, site.start);
+        }
+    }
 
     // The control codes, each `control|category|red|green`.
     let mut controls = MetricsFile::new();
@@ -404,21 +451,19 @@ fn main() {
     // `accumulate`, per sample.
     let samples = header.samples.clone();
     let mut per_sample: Vec<Counts> = vec![Counts::default(); samples.len()];
+    vcf.raw_calls();
     for record in vcf.by_ref() {
         let vc: &VariantContext = &record.variant;
-        let variants: Vec<&htsjdk_vcf::variant::Genotype> = vc
-            .genotypes
-            .iter()
-            .filter(|g| g.is_het() || g.is_hom_var())
-            .take(2)
-            .collect();
-        let chromosomes: i32 = variants
-            .iter()
-            .map(|g| if g.is_het() { 1 } else { 2 })
-            .sum();
-        let singleton = (chromosomes == 1)
-            .then(|| variants.last().map(|g| g.sample_name.clone()))
-            .flatten();
+        let calls: Vec<Option<Call>> = match record.calls() {
+            Some(raw) => raw.samples().map(|raw| Some(Call::of_raw(raw))).collect(),
+            None => (samples.iter())
+                .map(|name| vc.genotypes.iter().find(|g| &g.sample_name == name))
+                .map(|genotype| genotype.map(Call::of))
+                .collect(),
+        };
+        // The one sample with a variant, when it is het.
+        let mut variants = calls.iter().flatten().filter(|g| g.het || g.hom_var);
+        let singleton = variants.next().is_some_and(|g| g.het) && variants.next().is_none();
         let filters = vc.filters.clone().unwrap_or_default();
         let is_filtered = !filters.is_empty();
         let is_snp =
@@ -429,22 +474,16 @@ fn main() {
             && vc.alleles[1..]
                 .iter()
                 .any(|a| a.len() != vc.alleles[0].len());
-        for (n, sample) in samples.iter().enumerate() {
-            let Some(g) = vc.genotypes.iter().find(|g| &g.sample_name == sample) else {
+        for (m, g) in per_sample.iter_mut().zip(&calls) {
+            let Some(g) = g else {
                 continue;
             };
-            let m = &mut per_sample[n];
             m.assays += 1;
             if !is_filtered || filters.iter().any(|f| f == "DUPE") {
                 m.non_filtered += 1;
-                if g.is_called() {
+                if g.called {
                     m.calls += 1;
-                    // `getExtendedAttribute("GTA", genotypeString)`: absent, the call itself.
-                    let gta = match g.get("GTA") {
-                        Some(htsjdk_vcf::variant::Value::Str(s)) => Some(s.clone()),
-                        _ => None,
-                    };
-                    if gta.as_deref() != Some("./.") {
+                    if !g.autocall_missing {
                         m.autocall_calls += 1;
                     }
                 } else {
@@ -452,18 +491,18 @@ fn main() {
                 }
                 if is_snp {
                     m.snps += 1;
-                    if known.contains(&(vc.contig.clone(), vc.start)) {
+                    if known.contains(&vc.contig, vc.start) {
                         m.in_dbsnp += 1;
                     }
                 } else if is_indel {
                     m.indels += 1;
                 }
-                if singleton.as_deref() == Some(sample.as_str()) {
+                if singleton && g.het {
                     m.singletons += 1;
                 }
-                if g.is_het() {
+                if g.het {
                     m.hets += 1;
-                } else if g.is_hom_var() {
+                } else if g.hom_var {
                     m.hom_vars += 1;
                 }
             } else {

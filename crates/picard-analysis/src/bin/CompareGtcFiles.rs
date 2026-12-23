@@ -121,21 +121,21 @@ const IGNORED: &[&str] = &[
     "getSampleWell",
 ];
 
-/// `BigDecimal.valueOf(float).setScale(3, ROUND_DOWN)`, as its digits.
-fn three_places(value: f32) -> String {
-    let text = java_double_to_string(f64::from(value));
-    if text.contains('E') {
-        // A tiny or huge value: the rounding is on the plain expansion.
-        let plain = format!("{:.20}", f64::from(value));
-        let (whole, frac) = plain.split_once('.').unwrap_or((&plain, ""));
-        return format!("{whole}.{:0<3}", &frac[..frac.len().min(3)]);
-    }
-    let (whole, frac) = text.split_once('.').unwrap_or((&text, ""));
-    format!("{whole}.{:0<3}", &frac[..frac.len().min(3)])
+/// Whether two floats are one after `BigDecimal.valueOf(float).setScale(3, ROUND_DOWN)`, or both
+/// NaN. A thousand times a float is exact in a double, and no float is so near a thousandth that
+/// its digits would say it is one.
+fn same_to_three_places(a: f32, b: f32) -> bool {
+    let thousandths = |value: f32| (f64::from(value) * 1000.0).trunc();
+    thousandths(a) == thousandths(b) || a.is_nan() && b.is_nan()
 }
 
-/// `arrayDifferences` over two lists of comparable keys.
-fn differences<T: PartialEq>(name: &str, a: &[T], b: &[T], errors: &mut Vec<String>) -> usize {
+/// `arrayDifferences` over two lists.
+fn differences<T: Copy>(
+    name: &str,
+    (a, b): (&[T], &[T]),
+    same: impl Fn(T, T) -> bool,
+    errors: &mut Vec<String>,
+) -> usize {
     if a.len() != b.len() {
         errors.push(format!(
             "{name} do not match. Arrays of different lengths. ( {} vs {} )",
@@ -144,20 +144,7 @@ fn differences<T: PartialEq>(name: &str, a: &[T], b: &[T], errors: &mut Vec<Stri
         ));
         return 0;
     }
-    a.iter().zip(b).filter(|(x, y)| x != y).count()
-}
-
-fn float_keys(values: &[f32]) -> Vec<String> {
-    values
-        .iter()
-        .map(|v| {
-            if v.is_nan() {
-                "NaN".to_string()
-            } else {
-                three_places(*v)
-            }
-        })
-        .collect()
+    a.iter().zip(b).filter(|(x, y)| !same(**x, **y)).count()
 }
 
 fn compare(one: &Gtc, two: &Gtc) -> Result<Vec<String>, String> {
@@ -209,7 +196,7 @@ fn compare(one: &Gtc, two: &Gtc) -> Result<Vec<String>, String> {
                 }
             }
             (Got::Ints(Some(a)), Got::Ints(Some(b))) => {
-                let n = differences(name, a, b, &mut found);
+                let n = differences(name, (a, b), |x, y| x == y, &mut found);
                 if n > 0 {
                     found.push(format!(
                         "{name} do not match. {n} elements of the array differ."
@@ -217,7 +204,7 @@ fn compare(one: &Gtc, two: &Gtc) -> Result<Vec<String>, String> {
                 }
             }
             (Got::Bytes(Some(a)), Got::Bytes(Some(b))) => {
-                let n = differences(name, a, b, &mut found);
+                let n = differences(name, (a, b), |x, y| x == y, &mut found);
                 if n > 0 {
                     found.push(format!(
                         "{name} do not match. {n} elements of the array differ."
@@ -225,7 +212,7 @@ fn compare(one: &Gtc, two: &Gtc) -> Result<Vec<String>, String> {
                 }
             }
             (Got::Floats(Some(a)), Got::Floats(Some(b))) => {
-                let n = differences(name, &float_keys(a), &float_keys(b), &mut found);
+                let n = differences(name, (a, b), same_to_three_places, &mut found);
                 if n > 0 {
                     found.push(format!(
                         "{name} do not match. {n} elements of the array differ."
@@ -242,7 +229,7 @@ fn compare(one: &Gtc, two: &Gtc) -> Result<Vec<String>, String> {
                 } else {
                     let mut n = 0;
                     for (x, y) in a.iter().zip(b) {
-                        n += differences(name, x, y, &mut found);
+                        n += differences(name, (&x[..], &y[..]), |x, y| x == y, &mut found);
                     }
                     if n > 0 {
                         found.push(format!(
@@ -284,5 +271,30 @@ fn main() {
             log_error("CompareGtcFiles", e);
         }
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::same_to_three_places as same;
+
+    #[test]
+    fn floats_are_compared_to_three_places() {
+        // As a double, the float 0.124 is under 0.124.
+        assert!(same(0.1239, 0.124) && !same(0.1239, 0.1241));
+        assert!(same(0.0004, -0.0004) && same(f32::NAN, f32::NAN));
+        assert!(!same(f32::NAN, 0.0) && !same(1.0, 2.0) && same(1.5e30, 1.5e30));
+        // Against the digits themselves, on both sides of every thousandth.
+        for thousandth in -3000i32..3000 {
+            let near = thousandth as f32 / 1000.0;
+            for value in [near, near.next_up(), near.next_down()] {
+                let digits = format!("{:.60}", f64::from(value));
+                let cut = digits[..digits.len() - 57].replace('.', "");
+                let cut: i32 = cut.parse().unwrap();
+                assert!(
+                    same(value, value) && same(value, (cut as f32 + 0.5 * value.signum()) / 1000.0)
+                );
+            }
+        }
     }
 }

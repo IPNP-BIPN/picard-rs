@@ -115,6 +115,8 @@
 //!   additions as the Java's `for` loops (`sum(int[])` and the totals in
 //!   `calculateDropoutMetrics`), not a compensated stream sum.
 
+use crate::base_class::{any, count};
+use crate::fasta_records::Stretch;
 use htsjdk_bam::sequence::bases_equal;
 use htsjdk_metrics::file::{MetricBean, Value};
 
@@ -123,6 +125,15 @@ const GC: u8 = 1;
 const N: u8 = 2;
 
 /// [`GC`] or [`N`] for every byte, from `bases_equal` itself, once: it is asked of every window.
+///
+/// The Java calls `SequenceUtil.basesEqual` up to five times for each step of the window. The
+/// answer depends on nothing but the byte, so it is looked up in a table of 256, which is filled by
+/// asking `bases_equal` and not by listing letters: a no-call written as `.` is an `N` to htsjdk,
+/// and a list made by hand is where that would be forgotten.
+///
+/// `OnceLock` holds a value that the first caller makes and all later ones share, on any thread,
+/// like a `static final` field of a class that Java loads on first use. `from_fn` makes the array
+/// by calling the closure with each index in turn.
 fn classes() -> &'static [u8; 256] {
     static CLASSES: std::sync::OnceLock<[u8; 256]> = std::sync::OnceLock::new();
     CLASSES.get_or_init(|| {
@@ -236,11 +247,10 @@ pub fn calculate_gc(bases: &[u8], start: usize, end: usize, state: &mut Calculat
 /// `GcBiasUtils.java:97-111`. The `while` loop is the Java's
 /// `for (int i = 1; i < lastWindowStart; ++i)`, and `as i8` is its `(byte) windowGc`: the value
 /// is -1 or 0 to 100, so the narrowing never changes it.
-pub fn calculate_all_gcs(
-    ref_bases: &[u8],
-    last_window_start: usize,
-    window_size: usize,
-) -> Vec<i8> {
+///
+/// The collector asks [`WindowGcs`] for one entry at a time instead; this is what it is held to.
+#[cfg(test)]
+fn calculate_all_gcs(ref_bases: &[u8], last_window_start: usize, window_size: usize) -> Vec<i8> {
     let mut state = CalculateGcState::default();
     let mut gc = vec![0i8; ref_bases.len() + 1];
     let mut i = 1;
@@ -252,48 +262,169 @@ pub fn calculate_all_gcs(
     gc
 }
 
-/// `GcBiasUtils.calculateRefWindowsByGc(windows, referenceSequence, windowSize)`, taking the
-/// contigs already read rather than a path.
+/// The array `GcBiasUtils.calculateAllGcs` fills for a contig, one entry at a time and none of it
+/// held: a read asks for one window, and counting its bases then costs less than an array as long
+/// as the contig.
+///
+/// The collector fills the array at the first read of a contig and takes one entry of it for each
+/// read, `GcBiasMetricsCollector.java:151` and `:384`:
+///
+/// ```java
+/// gc = GcBiasUtils.calculateAllGcs(refBases, lastWindowStart, scanWindowSize);
+/// final int windowGc = gc[pos];
+/// ```
+///
+/// An entry follows from the bases of its own window and from one thing more: what the window did
+/// not count on its way there. That is all this has to know of the rest of the contig.
+#[derive(Clone)]
+pub struct WindowGcs {
+    window_size: usize,
+    last_window_start: usize,
+    /// Where a no-call other than an `N` is, in order: the ones a sliding window counts out but
+    /// not in (the asymmetry above).
+    uncounted: Vec<usize>,
+}
+
+impl WindowGcs {
+    /// The entry at `start`, of the contig this was made for, whose case is ignored.
+    pub fn at(&self, reference: Stretch, start: usize) -> i32 {
+        // The array has one entry more than the contig has bases; past those Java throws.
+        assert!(start <= reference.length, "a window past the contig's end");
+        // The entries `calculateAllGcs` does not reach keep the zero of a new Java array, and a
+        // read there is counted as one in a window without a G or a C.
+        if start == 0 || start >= self.last_window_start {
+            return 0;
+        }
+        // [`GC`] and [`N`] by hand, which a vector instruction asks of many bases at once: a table
+        // cannot be. `| 0x20` sets the one bit in which a capital differs from its small letter, so
+        // each letter is asked for once, and it leaves `.` as it is.
+        let window = reference.slice(start..start + self.window_size);
+        let gc_count = count(window, |b| b | 0x20 == b'g' || b | 0x20 == b'c') as i32;
+        let mut n_count = count(window, |b| b | 0x20 == b'n' || b == b'.') as i32;
+        // The first window, at 1, counts every no-call; the ones that came in after it do not.
+        // Such a base is missing from `nCount` while it is in the window, and when it leaves it is
+        // taken off though it was never added: one too few either way, for the rest of the contig.
+        // That is why the range below begins after the first window and not where this one does.
+        let slid_in = |at: &&usize| (1 + self.window_size..start + self.window_size).contains(*at);
+        n_count -= self.uncounted.iter().filter(slid_in).count() as i32;
+        if n_count > 4 {
+            -1
+        } else {
+            (gc_count * 100) / self.window_size as i32
+        }
+    }
+}
+
+/// One contig of `GcBiasUtils.calculateRefWindowsByGc(windows, referenceSequence, windowSize)`: its
+/// windows added to `windows_by_gc`, and what a read's window is counted by. `read` gives a range
+/// of the contig's `length` bases, which are never held whole.
 ///
 /// **This one uppercases and `calculate_all_gcs` does not**, which is the whole of the
 /// difference between them. htsjdk's FASTA reader returns bases with their case intact, so a
 /// soft-masked reference arrives lowercase; this function folds it and the other does not.
-/// (`calculate_all_gcs`'s one caller, the collector below, uppercases before calling it, as
-/// `GcBiasMetricsCollector.java:148` does.)
+/// (The collector uppercases before calling it, `GcBiasMetricsCollector.java:148`.)
 ///
-/// `GcBiasUtils.java:70-92`; `to_ascii_uppercase` is `StringUtil.toUpperCase(refBases)` made on
-/// a copy rather than in place.
-pub fn calculate_ref_windows_by_gc<B: AsRef<[u8]>>(
-    windows: usize,
-    contigs: &[B],
+/// `GcBiasUtils.java:70-92`; `make_ascii_uppercase` is `StringUtil.toUpperCase(refBases)`.
+///
+/// The Java has the contig in memory and slides one window along it. Here the contig comes in
+/// pieces, each with the `window_size` bases after it so that a window that starts on its last base
+/// is whole, and `state` is carried from one piece to the next: it is the same one slide.
+///
+/// `impl FnMut(Range, &mut Vec)` is a parameter that takes any lambda of that shape, as a Java
+/// functional interface would; it fills the vector it is given, so one buffer serves every piece.
+pub fn calculate_ref_windows_by_gc(
+    windows_by_gc: &mut [i32],
+    length: usize,
+    mut read: impl FnMut(std::ops::Range<usize>, &mut Vec<u8>),
     window_size: usize,
-) -> Vec<i32> {
-    let mut windows_by_gc = vec![0i32; windows];
-    for contig in contigs {
-        let ref_bases: Vec<u8> = contig.as_ref().to_ascii_uppercase();
-        // Java's `refLength - windowSize` goes negative for a short contig and the loop runs
-        // zero times. `usize` cannot go negative (the subtraction would underflow), so the short
-        // contig is skipped before subtracting; the windows counted are the same, none.
-        if ref_bases.len() < window_size {
-            continue;
+) -> WindowGcs {
+    const PIECE: usize = 1 << 18;
+    let class = classes();
+    // The bytes that are a no-call and not an `N`: a sliding window counts them out but not in.
+    let odd: Vec<u8> = (0..=u8::MAX)
+        .filter(|b| class[usize::from(*b)] == N && !b.eq_ignore_ascii_case(&b'N'))
+        .collect();
+    // Java's `refLength - windowSize` goes negative for a short contig and the loop runs zero
+    // times; here it stops at zero, which is no window either.
+    let last_window_start = length.saturating_sub(window_size);
+    let mut state = CalculateGcState::default();
+    let mut uncounted = Vec::new();
+    let (mut bases, mut is_gc) = (Vec::new(), Vec::new());
+    // The windows by how many of their bases are a G or a C.
+    let mut by_count = vec![0; window_size + 1];
+    for from in (0..length).step_by(PIECE) {
+        let to = length.min(from + PIECE);
+        read(from..length.min(to + window_size), &mut bases);
+        bases.make_ascii_uppercase();
+        // Without the bases after it, which are the next piece's own and noted there. Few pieces
+        // have an odd one, so a quick look says whether the places are worth a walk.
+        let own = &bases[..to - from];
+        if odd.iter().any(|b| own.contains(b)) {
+            let places = (from..).zip(own).filter(|(_, b)| odd.contains(b));
+            uncounted.extend(places.map(|(at, _)| at));
         }
-        let last_window_start = ref_bases.len() - window_size;
-        let mut state = CalculateGcState::default();
-        let mut i = 1;
-        while i < last_window_start {
-            let gc_bin = calculate_gc(&ref_bases, i, i + window_size, &mut state);
+        let no_calls = any(&bases, |b| b == b'N' || odd.contains(&b));
+        // The Java's `for (int i = 1; i < lastWindowStart; ++i)`, as far as it lies in this piece.
+        // In a piece with a no-call every window is counted this way, by the function above.
+        for i in from.max(1)..to.min(last_window_start) {
+            let at = i - from;
+            let gc_bin = calculate_gc(&bases, at, at + window_size, &mut state);
             if gc_bin != -1 {
                 windows_by_gc[gc_bin as usize] += 1;
             }
-            i += 1;
+            if no_calls {
+                continue;
+            }
+            // The rest of the piece only slides over the letters of bases, whose no-calls stay as
+            // many as they are. So either all of these windows are counted or none is, and only
+            // the number of G and C is to be followed: plus one or zero for the base that comes
+            // in, minus one or zero for the one that leaves, with no question asked about either.
+            let left = to.min(last_window_start) - i - 1;
+            is_gc.clear();
+            is_gc.extend(
+                bases[at..]
+                    .iter()
+                    .map(|&b| u8::from(b == b'G' || b == b'C')),
+            );
+            let mut count = state.gc_count as usize;
+            for (&new, &prior) in is_gc[window_size..][..left].iter().zip(&is_gc) {
+                count = count + usize::from(new) - usize::from(prior);
+                by_count[count] += i32::from(gc_bin != -1);
+            }
+            // What `calculate_gc` would have left behind after the last of these windows, for the
+            // first of the next piece.
+            state.gc_count = count as i32;
+            state.prior_base = bases[at + left];
+            break;
         }
     }
-    windows_by_gc
+    // Windows with as many G and C have the same percentage, so the truncating division of
+    // `calculate_gc` is done once for each number instead of once for each window.
+    for (count, windows) in by_count.into_iter().enumerate() {
+        if windows > 0 {
+            windows_by_gc[count * 100 / window_size] += windows;
+        }
+    }
+    WindowGcs {
+        window_size,
+        last_window_start,
+        uncounted,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The windows by GC of one contig, and its [`WindowGcs`].
+    fn by_gc(contig: &[u8], window: usize) -> (Vec<i32>, WindowGcs) {
+        let mut windows = vec![0; 101];
+        let read = |range: std::ops::Range<usize>, bases: &mut Vec<u8>| {
+            *bases = contig[range].to_vec();
+        };
+        let one = calculate_ref_windows_by_gc(&mut windows, contig.len(), read, window);
+        (windows, one)
+    }
 
     fn gcs(seq: &str, window: usize) -> Vec<i8> {
         let bases = seq.as_bytes();
@@ -367,7 +498,7 @@ mod tests {
     #[test]
     fn only_the_windows_by_gc_entry_point_folds_case() {
         let seq = b"GCGCGCGCGCGnnnnnnnGCGCGCGCGCGCATATATATAT".to_vec();
-        let folded = calculate_ref_windows_by_gc(101, std::slice::from_ref(&seq), 10);
+        let (folded, _) = by_gc(&seq, 10);
         let unfolded = calculate_all_gcs(&seq, seq.len() - 10, 10);
         // Folded: the no-call windows are rejected, so they contribute to no bin.
         let total: i32 = folded.iter().sum();
@@ -379,16 +510,66 @@ mod tests {
         assert!(!unfolded[1..30].contains(&-1));
     }
 
+    #[test]
+    fn the_classes_are_the_letters_a_window_is_counted_by() {
+        for b in 0..=u8::MAX {
+            let class = classes()[usize::from(b)];
+            assert_eq!(class == GC, b"GCgc".contains(&b), "{b}");
+            assert_eq!(class == N, b"Nn.".contains(&b), "{b}");
+        }
+    }
+
+    /// Each entry is the array's, no-calls the sliding window forgets to count in included.
+    ///
+    /// `calculate_all_gcs` above is the Java's loop as it is written, so it is what both short ways
+    /// are held to: [`WindowGcs::at`] for every place of a contig, and the bins of
+    /// `calculate_ref_windows_by_gc` counted again from the array. The contigs are made of random
+    /// letters, longer than a piece so that a window lies across two of them, and one is shorter
+    /// than its window.
+    #[test]
+    fn a_window_counted_alone_is_the_array_s() {
+        // The usual linear congruential generator: the same letters at each run, of both cases,
+        // with both ways to write a no-call and two letters that are neither a base nor a no-call.
+        let mut state = 7u32;
+        let bases: Vec<u8> = (0..(1 << 18) + 5_000)
+            .map(|_| {
+                state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                b"ACGTacgtNNnRY.GC"[(state >> 16) as usize % 16]
+            })
+            .collect();
+        // Pieces of letters alone, after one with a few no-calls of either kind and before one.
+        let mut letters = bases.repeat(6);
+        letters.retain(|b| b"ACGTacgtRYn".contains(b));
+        let no_call = |b: &mut u8| *b = if *b == b'n' { b'A' } else { *b };
+        letters.iter_mut().for_each(no_call);
+        for at in [50, 60, 70, 80, 90, 95, 40_000, 850_000] {
+            letters[at..at + 2].copy_from_slice(b".N");
+        }
+        assert!(letters.len() > 4 << 18);
+        for (bases, window) in [
+            (&bases[..], 10),
+            (&bases[..], 100),
+            (&bases[..50], 100),
+            (&letters[..], 100),
+            (&letters[..], 7),
+        ] {
+            let last = bases.len().saturating_sub(window);
+            let all = calculate_all_gcs(&bases.to_ascii_uppercase(), last, window);
+            let (windows, one) = by_gc(bases, window);
+            assert!((0..=bases.len()).all(|i| one.at(bases.into(), i) == i32::from(all[i])));
+            let mut counted = vec![0; 101];
+            for &gc in all.iter().take(last).skip(1).filter(|&&gc| gc >= 0) {
+                counted[gc as usize] += 1;
+            }
+            assert_eq!(windows, counted);
+        }
+    }
+
     /// A contig shorter than the window produces no windows rather than panicking on the
     /// underflow that `refLength - windowSize` would give.
     #[test]
     fn a_contig_shorter_than_the_window_is_skipped() {
-        assert_eq!(
-            calculate_ref_windows_by_gc(101, &[b"GCGC".to_vec()], 10)
-                .iter()
-                .sum::<i32>(),
-            0
-        );
+        assert_eq!(by_gc(b"GCGC", 10).0.iter().sum::<i32>(), 0);
     }
 }
 
@@ -426,6 +607,31 @@ pub struct GcObject {
     pub reads_by_gc: Vec<i32>,
     pub bases_by_gc: Vec<i64>,
     pub errors_by_gc: Vec<i64>,
+}
+
+impl GcObject {
+    /// Adds the counters of other reads.
+    ///
+    /// Java has one `GcObject` that sees every read. Here each thread counts the reads it was given
+    /// in one of its own, and they are added together at the end. All five are whole numbers, so
+    /// the sums do not depend on which thread had which read; a sum of `double`s would.
+    ///
+    /// `zip` walks two arrays side by side, here bin by bin, and `*sum += more` adds in place.
+    pub fn merge(&mut self, other: &GcObject) {
+        self.total_clusters += other.total_clusters;
+        self.total_aligned_reads += other.total_aligned_reads;
+        // The two `long[]` go by the same few lines; the `int[]` needs its own, for its type.
+        let add = |sums: &mut [i64], more: &[i64]| {
+            sums.iter_mut()
+                .zip(more)
+                .for_each(|(sum, more)| *sum += more);
+        };
+        add(&mut self.bases_by_gc, &other.bases_by_gc);
+        add(&mut self.errors_by_gc, &other.errors_by_gc);
+        for (sum, more) in self.reads_by_gc.iter_mut().zip(&other.reads_by_gc) {
+            *sum += more;
+        }
+    }
 }
 
 impl Default for GcObject {

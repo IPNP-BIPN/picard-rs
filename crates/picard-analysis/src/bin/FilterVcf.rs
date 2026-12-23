@@ -9,7 +9,7 @@
 //! not accept is filtered under the script's base name.
 
 use picard_analysis::args::arg;
-use picard_analysis::filter_vcf::{add_header_lines, filter_record, Thresholds};
+use picard_analysis::filter_vcf::{add_header_lines, filter_line, filter_record, Thresholds};
 use picard_analysis::vcf_io::{die, header_dictionary, is_compressed_vcf, VcfReader};
 
 fn number<T: std::str::FromStr>(args: &[String], key: &str, default: T) -> T {
@@ -89,7 +89,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         dictionary.as_deref()
     };
+    // Into a text output, what the filters read is read off the line; a script sees the record.
+    if javascript.is_none() && !picard_analysis::vcf_io::is_bcf(&output) {
+        vcf.raw_lines(&header);
+    }
     vcf.copy_to(&output, &header, index_dictionary, |mut record| {
+        if let Some(line) = &mut record.raw {
+            *line = filter_line(line, &thresholds)
+                .map_err(|message| format!("java.lang.NumberFormatException: {message}"))?;
+            return Ok(record);
+        }
         record.decode();
         // The script sees the variant as it was read, before any filter of this run.
         let rejected = match &mut javascript {

@@ -74,7 +74,8 @@
 
 use std::collections::BTreeMap;
 
-use crate::base_class::{bases_equal, BaseClasses};
+use crate::base_class::{all_match, bases_equal, count, BaseClasses};
+use crate::fasta_records::Stretch;
 use htsjdk_bam::alignment_block::alignment_blocks;
 use htsjdk_bam::cigar::Op;
 use htsjdk_bam::record::BamRecord;
@@ -429,14 +430,14 @@ fn get_cycle(is_negative_strand: bool, read_length: usize, read_base_index: usiz
 /// Counts for a [`Histogram`] of small whole ids, added to it once at the end: a bin's value is the
 /// same sum of ones, and these go up for every read and every bad base, where the tree's lookup is
 /// the most expensive thing the collector does.
-#[derive(Default)]
-struct Tally(Vec<u64>);
+#[derive(Clone, Default)]
+pub(crate) struct Tally(Vec<u64>);
 
 impl Tally {
     /// Past this, an id goes to the histogram straight away rather than growing the table.
     const LARGEST: usize = 1 << 16;
 
-    fn increment(&mut self, histogram: &mut Histogram, id: i64) {
+    pub(crate) fn increment(&mut self, histogram: &mut Histogram, id: i64) {
         match usize::try_from(id) {
             Ok(id) if id < Self::LARGEST => {
                 if id >= self.0.len() {
@@ -448,7 +449,17 @@ impl Tally {
         }
     }
 
-    fn add_to(&mut self, histogram: &mut Histogram) {
+    pub(crate) fn merge(&mut self, other: &Tally) {
+        if self.0.len() < other.0.len() {
+            self.0.resize(other.0.len(), 0);
+        }
+        self.0
+            .iter_mut()
+            .zip(&other.0)
+            .for_each(|(sum, more)| *sum += more);
+    }
+
+    pub(crate) fn add_to(&mut self, histogram: &mut Histogram) {
         for (id, &count) in self.0.iter().enumerate() {
             if count > 0 {
                 histogram.increment_by(id as f64, count as f64);
@@ -459,6 +470,7 @@ impl Tally {
 }
 
 /// `IndividualAlignmentSummaryMetricsCollector`.
+#[derive(Clone)]
 pub struct IndividualCollector {
     metrics: AlignmentSummaryMetrics,
     num_positive_strand: i64,
@@ -530,19 +542,7 @@ impl IndividualCollector {
     pub fn accept(
         &mut self,
         rec: &BamRecord,
-        reference: Option<&[u8]>,
-        opts: &Options,
-        adapters: &AdapterUtility,
-    ) {
-        self.accept_read(rec, ReadTags::of(rec), reference, opts, adapters);
-    }
-
-    /// [`Self::accept`], for a caller handing one record to two collectors.
-    fn accept_read(
-        &mut self,
-        rec: &BamRecord,
-        tags: ReadTags,
-        reference: Option<&[u8]>,
+        reference: Option<Stretch>,
         opts: &Options,
         adapters: &AdapterUtility,
     ) {
@@ -551,7 +551,7 @@ impl IndividualCollector {
         if rec.flags & SECONDARY != 0 {
             return;
         }
-        self.collect_read_data(rec, tags, opts, adapters);
+        self.collect_read_data(rec, opts, adapters);
         self.collect_quality_data(rec, reference, opts);
     }
 
@@ -560,13 +560,7 @@ impl IndividualCollector {
     /// The supplementary guard is unreachable through `GroupCollector`, which drops those
     /// records first. See the module note: Picard's comment here claims an asymmetry between
     /// read counts and base counts that the class hierarchy prevents.
-    fn collect_read_data(
-        &mut self,
-        rec: &BamRecord,
-        tags: ReadTags,
-        opts: &Options,
-        adapters: &AdapterUtility,
-    ) {
+    fn collect_read_data(&mut self, rec: &BamRecord, opts: &Options, adapters: &AdapterUtility) {
         if rec.flags & SUPPLEMENTARY != 0 {
             return;
         }
@@ -576,7 +570,8 @@ impl IndividualCollector {
         }
 
         self.metrics.pf_reads += 1;
-        if tags.noise {
+        // `isNoiseRead`: the reserved `XN` tag equal to 1.
+        if integer(rec, b"XN") == Some(1) {
             self.metrics.pf_noise_reads += 1;
         }
 
@@ -622,7 +617,7 @@ impl IndividualCollector {
             // condition is `mateMq == null || mateMq >= T && mapq >= T`, and Java binds && more
             // tightly than ||. So a record with no MQ tag passes regardless of its own mapping
             // quality, and only a record that *has* the tag is tested on both ends.
-            let passes = match tags.mate_mq {
+            let passes = match integer(rec, b"MQ") {
                 None => true,
                 Some(mq) => {
                     mq >= MAPPING_QUALITY_THRESHOLD as i64
@@ -633,7 +628,7 @@ impl IndividualCollector {
                 self.chimeras_denominator += 1;
                 if is_chimeric(
                     rec,
-                    tags.has_sa,
+                    rec.tags.contains(Tag::new(b"SA")),
                     opts.max_insert_size,
                     &opts.expected_orientations,
                 ) {
@@ -643,14 +638,19 @@ impl IndividualCollector {
         } else if rec.mapping_quality >= MAPPING_QUALITY_THRESHOLD {
             // Fragments and half-mapped pairs: chimerism is read off the SA tag alone.
             self.chimeras_denominator += 1;
-            if tags.has_sa {
+            if rec.tags.contains(Tag::new(b"SA")) {
                 self.chimeras += 1;
             }
         }
     }
 
     /// `collectQualityData`.
-    fn collect_quality_data(&mut self, rec: &BamRecord, reference: Option<&[u8]>, opts: &Options) {
+    fn collect_quality_data(
+        &mut self,
+        rec: &BamRecord,
+        reference: Option<Stretch>,
+        opts: &Options,
+    ) {
         let unmapped = rec.flags & READ_UNMAPPED != 0;
         let vendor_failed = rec.flags & VENDOR_FAILED != 0;
         let negative_strand = rec.flags & READ_REVERSE != 0;
@@ -675,7 +675,7 @@ impl IndividualCollector {
         }
 
         let qualities = &rec.base_qualities;
-        let ref_length = reference.map_or(i32::MAX as usize, |r| r.len());
+        let ref_length = reference.map_or(i32::MAX as usize, |r| r.length);
         let mut mismatch_count = 0i64;
         let mut hq_mismatch_count = 0i64;
         let classes = BaseClasses::get();
@@ -687,15 +687,23 @@ impl IndividualCollector {
             // The usual block: no bisulfite question, and every index below in range. This is the
             // hottest loop of the tool, and the counters need not be touched once per base.
             let in_reference = (block.length as usize).min(ref_length.saturating_sub(ref_index));
+            // A block beyond the end of the contig, which a CIGAR may have where it is not refused.
+            if in_reference == 0 {
+                continue;
+            }
             let read_end = read_index + in_reference;
             if !opts.is_bisulfite_sequenced
                 && read_end <= read_bases.len()
                 && (!high_quality_mapping || read_end <= qualities.len())
             {
                 let bases = &read_bases[read_index..read_end];
+                let under = reference.map(|r| r.slice(ref_index..ref_index + in_reference));
                 let mut block_mismatches = 0i64;
+                // Nothing to look for in most blocks.
+                let clean = under.is_some_and(|under| all_match(bases, under));
+                let bases = if clean { &[] } else { bases };
                 for (i, &base) in bases.iter().enumerate() {
-                    let mismatch = reference.is_some_and(|r| !bases_equal(base, r[ref_index + i]));
+                    let mismatch = under.is_some_and(|under| !bases_equal(base, under[i]));
                     if mismatch {
                         block_mismatches += 1;
                     }
@@ -713,10 +721,10 @@ impl IndividualCollector {
                 if high_quality_mapping {
                     self.metrics.pf_hq_aligned_bases += in_reference as i64;
                     self.hq_non_bisulfite_aligned_bases += in_reference as i64;
-                    self.metrics.pf_hq_aligned_q20_bases += qualities[read_index..read_end]
-                        .iter()
-                        .filter(|&&q| q >= BASE_QUALITY_THRESHOLD)
-                        .count() as i64;
+                    self.metrics.pf_hq_aligned_q20_bases +=
+                        count(&qualities[read_index..read_end], |q| {
+                            q >= BASE_QUALITY_THRESHOLD
+                        });
                     hq_mismatch_count += block_mismatches;
                 }
                 continue;
@@ -727,8 +735,9 @@ impl IndividualCollector {
                     break;
                 }
                 let read_base_index = read_index + i;
-                let mut mismatch = reference
-                    .is_some_and(|r| !classes.equal(read_bases[read_base_index], r[ref_index + i]));
+                let mut mismatch = reference.is_some_and(|r| {
+                    !classes.equal(read_bases[read_base_index], r.at(ref_index + i))
+                });
 
                 // Picard indexes the *reference* with the **read** index here. With a deletion
                 // in the CIGAR the two differ, so the bisulfite test compares a read base
@@ -736,11 +745,11 @@ impl IndividualCollector {
                 // IS_BISULFITE_SEQUENCED, which is not the default.
                 let bisulfite_match = reference.is_some_and(|r| {
                     opts.is_bisulfite_sequenced
-                        && read_base_index < r.len()
+                        && read_base_index < r.length
                         && bisulfite_bases_equal(
                             negative_strand,
                             read_bases[read_base_index],
-                            r[read_base_index],
+                            r.at(read_base_index),
                         )
                 });
 
@@ -792,18 +801,69 @@ impl IndividualCollector {
         }
     }
 
+    /// Counts the reads `other` was handed too. Neither may be finished yet.
+    fn add(&mut self, other: &IndividualCollector) {
+        let (into, from) = (&mut self.metrics, &other.metrics);
+        into.total_reads += from.total_reads;
+        into.pf_reads += from.pf_reads;
+        into.pf_noise_reads += from.pf_noise_reads;
+        into.pf_reads_aligned += from.pf_reads_aligned;
+        into.pf_reads_improper_pairs += from.pf_reads_improper_pairs;
+        into.reads_aligned_in_pairs += from.reads_aligned_in_pairs;
+        into.pf_aligned_bases += from.pf_aligned_bases;
+        into.pf_hq_aligned_reads += from.pf_hq_aligned_reads;
+        into.pf_hq_aligned_bases += from.pf_hq_aligned_bases;
+        into.pf_hq_aligned_q20_bases += from.pf_hq_aligned_q20_bases;
+        self.num_positive_strand += other.num_positive_strand;
+        self.chimeras += other.chimeras;
+        self.chimeras_denominator += other.chimeras_denominator;
+        self.adapter_reads += other.adapter_reads;
+        self.indels += other.indels;
+        self.num_soft_clipped += other.num_soft_clipped;
+        self.num_3prime_soft_clipped_bases += other.num_3prime_soft_clipped_bases;
+        self.num_reads_with_3prime_soft_clips += other.num_reads_with_3prime_soft_clips;
+        self.num_hard_clipped += other.num_hard_clipped;
+        self.non_bisulfite_aligned_bases += other.non_bisulfite_aligned_bases;
+        self.hq_non_bisulfite_aligned_bases += other.hq_non_bisulfite_aligned_bases;
+        let (into, from) = (self.histograms(), other);
+        for ((histogram, tally), (from, tallied)) in into.into_iter().zip([
+            (&from.read_length_histogram, &from.read_length_tally),
+            (
+                &from.aligned_read_length_histogram,
+                &from.aligned_read_length_tally,
+            ),
+            (&from.mismatch_histogram, &from.mismatch_tally),
+            (&from.hq_mismatch_histogram, &from.hq_mismatch_tally),
+            (&from.bad_cycle_histogram, &from.bad_cycle_tally),
+        ]) {
+            for (id, count) in from.bins() {
+                histogram.increment_by(id, count);
+            }
+            tally.merge(tallied);
+        }
+    }
+
+    /// The histograms, each with the counts not yet added to it.
+    fn histograms(&mut self) -> [(&mut Histogram, &mut Tally); 5] {
+        [
+            (&mut self.read_length_histogram, &mut self.read_length_tally),
+            (
+                &mut self.aligned_read_length_histogram,
+                &mut self.aligned_read_length_tally,
+            ),
+            (&mut self.mismatch_histogram, &mut self.mismatch_tally),
+            (&mut self.hq_mismatch_histogram, &mut self.hq_mismatch_tally),
+            (&mut self.bad_cycle_histogram, &mut self.bad_cycle_tally),
+        ]
+    }
+
     /// `finish`.
     ///
     /// Returns an error in the one case Picard throws: reads present but none of them PF.
     pub fn finish(&mut self, opts: &Options) -> Result<(), &'static str> {
-        self.read_length_tally
-            .add_to(&mut self.read_length_histogram);
-        self.aligned_read_length_tally
-            .add_to(&mut self.aligned_read_length_histogram);
-        self.mismatch_tally.add_to(&mut self.mismatch_histogram);
-        self.hq_mismatch_tally
-            .add_to(&mut self.hq_mismatch_histogram);
-        self.bad_cycle_tally.add_to(&mut self.bad_cycle_histogram);
+        for (histogram, tally) in self.histograms() {
+            tally.add_to(histogram);
+        }
         if self.metrics.pf_reads == 0 {
             return if self.metrics.total_reads > 0 {
                 Err("picard.PicardException: Input file contains no PF_READS.")
@@ -893,34 +953,16 @@ fn bisulfite_bases_equal(negative_strand: bool, read: u8, reference: u8) -> bool
     bases_equal(read, reference)
 }
 
-/// `SAMRecord.getIntegerAttribute`, narrowed to what these two call sites need.
-fn as_int(v: &TagValue) -> Option<i64> {
-    match v {
-        TagValue::Int(i) => Some(*i),
+/// `SAMRecord.getIntegerAttribute`, `None` for a tag of another type.
+fn integer(rec: &BamRecord, tag: &[u8; 2]) -> Option<i64> {
+    match rec.tags.find(Tag::new(tag)).as_deref() {
+        Some(TagValue::Int(value)) => Some(*value),
         _ => None,
     }
 }
 
-/// The tags the read counts look at, read once: a paired record goes to two collectors.
-#[derive(Clone, Copy)]
-struct ReadTags {
-    /// `isNoiseRead`: the reserved `XN` tag equal to 1.
-    noise: bool,
-    mate_mq: Option<i64>,
-    has_sa: bool,
-}
-
-impl ReadTags {
-    fn of(rec: &BamRecord) -> Self {
-        Self {
-            noise: rec.tags.find(Tag::new(b"XN")).as_deref().and_then(as_int) == Some(1),
-            mate_mq: rec.tags.find(Tag::new(b"MQ")).as_deref().and_then(as_int),
-            has_sa: rec.tags.contains(Tag::new(b"SA")),
-        }
-    }
-}
-
 /// `GroupAlignmentSummaryMetricsPerUnitMetricCollector`: the four pairing categories.
+#[derive(Clone)]
 pub struct GroupCollector {
     pub unpaired: IndividualCollector,
     pub first_of_pair: IndividualCollector,
@@ -953,29 +995,37 @@ impl GroupCollector {
     /// `GroupAlignmentSummaryMetricsPerUnitMetricCollector.acceptRecord`, which routes by pairing.
     ///
     /// A paired record goes to **two** collectors: its own end and the PAIR aggregate. So
-    /// `TOTAL_READS` summed over the categories double-counts every paired read, by design.
-    pub fn accept(&mut self, rec: &BamRecord, reference: Option<&[u8]>) {
+    /// `TOTAL_READS` summed over the categories double-counts every paired read, by design. The
+    /// PAIR one counts the same things of the same reads as the ends do, and gets their sums in
+    /// [`Self::finish`].
+    pub fn accept(&mut self, rec: &BamRecord, reference: Option<Stretch>) {
         if rec.flags & SECONDARY != 0 || rec.flags & SUPPLEMENTARY != 0 {
             return;
         }
-        let tags = ReadTags::of(rec);
         if rec.flags & READ_PAIRED != 0 {
             if rec.flags & FIRST_OF_PAIR != 0 {
                 self.first_of_pair
-                    .accept_read(rec, tags, reference, &self.opts, &self.adapters);
+                    .accept(rec, reference, &self.opts, &self.adapters);
             } else {
                 self.second_of_pair
-                    .accept_read(rec, tags, reference, &self.opts, &self.adapters);
+                    .accept(rec, reference, &self.opts, &self.adapters);
             }
-            self.pair
-                .accept_read(rec, tags, reference, &self.opts, &self.adapters);
         } else {
             self.unpaired
-                .accept_read(rec, tags, reference, &self.opts, &self.adapters);
+                .accept(rec, reference, &self.opts, &self.adapters);
         }
     }
 
+    fn merge(&mut self, other: GroupCollector) {
+        self.unpaired.add(&other.unpaired);
+        self.first_of_pair.add(&other.first_of_pair);
+        self.second_of_pair.add(&other.second_of_pair);
+    }
+
+    /// To be called once.
     pub fn finish(&mut self) -> Result<(), &'static str> {
+        self.pair.add(&self.first_of_pair);
+        self.pair.add(&self.second_of_pair);
         self.unpaired.finish(&self.opts)?;
         self.first_of_pair.finish(&self.opts)?;
         self.second_of_pair.finish(&self.opts)?;
@@ -1051,6 +1101,7 @@ fn read_group_of(record: &BamRecord) -> Option<String> {
 
 /// The tool's accumulation levels: one [`GroupCollector`] per unit of each level asked for, all
 /// reads first, keyed off the header's read groups.
+#[derive(Clone)]
 pub struct LevelCollectors {
     all_reads: bool,
     units: Vec<Unit>,
@@ -1143,10 +1194,7 @@ impl LevelCollectors {
                 );
             }
         }
-        let collectors = units
-            .iter()
-            .map(|_| GroupCollector::new(options.clone()))
-            .collect();
+        let collectors = vec![GroupCollector::new(options.clone()); units.len()];
         LevelCollectors {
             all_reads,
             units,
@@ -1159,7 +1207,11 @@ impl LevelCollectors {
 
     /// Hands the record, and its own contig's bases when the reference was read, to every unit
     /// it belongs to.
-    pub fn accept(&mut self, rec: &BamRecord, bases: Option<&[u8]>) {
+    pub fn accept(&mut self, rec: &BamRecord, bases: Option<Stretch>) {
+        if let [all_reads] = &mut self.collectors[..] {
+            all_reads.accept(rec, bases);
+            return;
+        }
         let group = read_group_of(rec);
         let sample = group.as_ref().and_then(|id| self.sample_of.get(id));
         let library = group.as_ref().and_then(|id| self.library_of.get(id));
@@ -1185,6 +1237,13 @@ impl LevelCollectors {
             if mine {
                 collector.accept(rec, bases);
             }
+        }
+    }
+
+    /// Adds what others, made with the same arguments, collected of other records.
+    pub fn merge(&mut self, other: LevelCollectors) {
+        for (collector, more) in self.collectors.iter_mut().zip(other.collectors) {
+            collector.merge(more);
         }
     }
 
@@ -1285,24 +1344,40 @@ mod tests {
 
         // Reference position 4 aligns to read index 3 (block offset 3); reference position 19
         // aligns to read index 13 (also block offset 3).
-        let mut reference = vec![b'A'; 100];
+        let mut reference = [b'A'; 100];
         reference[3] = b'C';
         reference[18] = b'C';
         let mut c = IndividualCollector::new(Category::Unpaired);
-        c.accept(&read, Some(&reference), &opts, &adapters);
+        c.accept(&read, Some((&reference[..]).into()), &opts, &adapters);
         c.finish(&opts).unwrap();
         assert_eq!(c.metrics.bad_cycles, 1, "two mismatches, one bad cycle");
         assert_eq!(c.metrics.pf_hq_median_mismatches, 2.0, "both were counted");
 
         // Reference position 21 aligns to read index 15, block offset 5: no collision.
-        let mut reference = vec![b'A'; 100];
+        let mut reference = [b'A'; 100];
         reference[3] = b'C';
         reference[20] = b'C';
         let mut c = IndividualCollector::new(Category::Unpaired);
-        c.accept(&read, Some(&reference), &opts, &adapters);
+        c.accept(&read, Some((&reference[..]).into()), &opts, &adapters);
         c.finish(&opts).unwrap();
         assert_eq!(c.metrics.bad_cycles, 2);
         assert_eq!(c.metrics.pf_hq_median_mismatches, 2.0);
+    }
+
+    /// Bases are counted as far as the contig goes, also where a whole block is beyond its end.
+    #[test]
+    fn a_block_beyond_the_contig_counts_nothing() {
+        let read = rec(&[(10, Op::M), (5, Op::D), (10, Op::M)], &[b'A'; 20], 0);
+        for (length, counted) in [(25, 20), (18, 13), (15, 10), (12, 10), (0, 0)] {
+            let mut c = IndividualCollector::new(Category::Unpaired);
+            c.accept(
+                &read,
+                Some((&[b'A'; 25][..length]).into()),
+                &Options::default(),
+                &AdapterUtility::with_defaults(),
+            );
+            assert_eq!(c.metrics.pf_aligned_bases, counted, "a contig of {length}");
+        }
     }
 
     /// The 3' soft clip latch: a leading clip never counts, a trailing one does, and on the
@@ -1404,11 +1479,14 @@ mod tests {
     #[test]
     fn a_supplementary_record_reaches_neither_counter_through_the_group_collector() {
         let mut g = GroupCollector::new(Options::default());
-        let reference = vec![b'A'; 100];
-        g.accept(&rec(&[(10, Op::M)], &[b'A'; 10], 0), Some(&reference));
+        let reference = [b'A'; 100];
+        g.accept(
+            &rec(&[(10, Op::M)], &[b'A'; 10], 0),
+            Some((&reference[..]).into()),
+        );
         g.accept(
             &rec(&[(10, Op::M)], &[b'A'; 10], SUPPLEMENTARY),
-            Some(&reference),
+            Some((&reference[..]).into()),
         );
         assert_eq!(g.unpaired.metrics.total_reads, 1);
         assert_eq!(g.unpaired.metrics.pf_aligned_bases, 10, "not 20");
@@ -1421,10 +1499,10 @@ mod tests {
         let opts = Options::default();
         let adapters = AdapterUtility::with_defaults();
         let mut c = IndividualCollector::new(Category::Unpaired);
-        let reference = vec![b'A'; 100];
+        let reference = [b'A'; 100];
         c.accept(
             &rec(&[(10, Op::M)], &[b'A'; 10], SUPPLEMENTARY),
-            Some(&reference),
+            Some((&reference[..]).into()),
             &opts,
             &adapters,
         );

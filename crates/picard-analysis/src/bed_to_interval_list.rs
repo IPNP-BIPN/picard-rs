@@ -23,6 +23,7 @@
 use std::io::{self, BufRead, Write};
 
 use crate::compact_interval::{self as ci, Contigs, Iv};
+use crate::fasta_records::places;
 
 /// `BedToIntervalList`'s options.
 #[derive(Debug, Clone, Copy)]
@@ -207,6 +208,7 @@ pub fn read(
     let (dict_entries, sq_lines) = parse_dictionary(sequence_dictionary);
 
     let dictionary: Vec<String> = dict_entries.iter().map(|e| e.name.clone()).collect();
+    let named = places(&dictionary);
     let mut contigs = Contigs::with_dictionary(&dictionary);
     let mut intervals = Vec::new();
 
@@ -256,8 +258,7 @@ pub fn read(
             && java_parses_float(tokens[4])
             && tokens[5].trim_start().starts_with('-');
 
-        let record = dict_entries.iter().find(|e| e.name == contig);
-        let record = match record {
+        let record = match named.get(contig).map(|&place| &dict_entries[place]) {
             Some(r) => r,
             None => {
                 if opts.drop_missing_contigs {

@@ -13,7 +13,7 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
-use htsjdk_bam::cigar::{Cigar, Op};
+use htsjdk_bam::cigar::{Cigar, CigarElement, Op};
 use htsjdk_bam::header::SamHeader;
 use htsjdk_bam::reader::{BamReader, ReadError};
 use htsjdk_bam::record::BamRecord;
@@ -116,7 +116,8 @@ impl std::fmt::Display for ValidationError {
 /// text's, or the binary one when the text has none) and the read group IDs.
 pub struct Validator {
     sequences: Vec<(String, i32)>,
-    read_groups: Vec<String>,
+    /// The place in the header of the last of each ID, which is the one the header maps it to.
+    read_groups: foldhash::HashMap<String, u32>,
     record_number: i64,
     stringency: Stringency,
 }
@@ -132,9 +133,13 @@ impl Validator {
                 .map(|s| (s.name.clone(), s.length))
                 .collect()
         };
+        let mut read_groups = foldhash::HashMap::default();
+        for (group, place) in header.read_groups.iter().zip(0..) {
+            read_groups.insert(group.id.clone(), place);
+        }
         Validator {
             sequences,
-            read_groups: header.read_groups.iter().map(|rg| rg.id.clone()).collect(),
+            read_groups,
             record_number: 0,
             stringency: stringency(),
         }
@@ -155,7 +160,7 @@ impl Validator {
         if self.stringency == Stringency::Silent {
             return Ok(());
         }
-        let errors = self.is_valid(rec, self.stringency == Stringency::Strict)?;
+        let errors = self.is_valid(rec, self.stringency == Stringency::Strict, false)?;
         self.process(errors, self.record_number)?;
         // A read whose sequence is empty never reaches the CIGAR in `isValid`; it is decoded when
         // the tool first asks for it. shortcut: checked right after `isValid`, as a tool that asks
@@ -171,6 +176,12 @@ impl Validator {
         self.record_number += 1;
     }
 
+    /// The place in the header of the read group `id`, if it has it, which is all an `RG` is
+    /// checked for.
+    pub(crate) fn read_group(&self, id: &[u8]) -> Option<u32> {
+        self.read_groups.get(std::str::from_utf8(id).ok()?).copied()
+    }
+
     /// Whether [`Self::check`] passes `rec` in silence: nothing thrown and nothing printed.
     pub fn passes(&self, rec: &BamRecord) -> bool {
         if [rec.reference_index, rec.mate_reference_index]
@@ -182,10 +193,30 @@ impl Validator {
         if self.stringency == Stringency::Silent {
             return true;
         }
-        matches!(self.is_valid(rec, self.stringency == Stringency::Strict), Ok(errors) if errors.is_empty())
+        matches!(self.is_valid(rec, true, true), Ok(errors) if errors.is_empty())
             && !(rec.read_bases.is_empty()
                 && !CIGAR_NEVER_DECODED.load(Ordering::Relaxed)
                 && !self.validate_cigar(rec).is_empty())
+    }
+
+    /// [`Self::passes`] of a mapped read of a pair in one run of matches, as most are, found at
+    /// less cost: `false` says nothing. The read is of `read_len` bases, which `rec` need not hold,
+    /// and has a read group of the header, or none.
+    pub(crate) fn plainly_passes(&self, rec: &BamRecord, read_len: usize) -> bool {
+        let [CigarElement { length, op: Op::M }] = rec.cigar.elements[..] else {
+            return false;
+        };
+        let on = |index: i32, start: i32, length: u32| {
+            let end = i64::from(start) + i64::from(length) - 1;
+            (self.sequence(index)).is_some_and(|(_, last)| start > 0 && end <= i64::from(*last))
+        };
+        length > 0
+            && length as usize == read_len
+            && rec.flags & (0x1 | 0x4) == 0x1
+            && rec.flags & 0xC0 != 0
+            && rec.inferred_insert_size != i32::MIN
+            && on(rec.reference_index, rec.alignment_start, length)
+            && on(rec.mate_reference_index, rec.mate_alignment_start, 1)
     }
 
     /// `SAMUtils.processValidationErrors`.
@@ -217,8 +248,14 @@ impl Validator {
             .and_then(|i| self.sequences.get(i))
     }
 
-    /// `SAMRecord.isValid(firstOnly)`. `Err` is the CIGAR check thrown from inside it.
-    fn is_valid(&self, rec: &BamRecord, first_only: bool) -> Result<Vec<ValidationError>, String> {
+    /// `SAMRecord.isValid(firstOnly)`. `Err` is the CIGAR check thrown from inside it, or `silently`
+    /// what it would print.
+    fn is_valid(
+        &self,
+        rec: &BamRecord,
+        first_only: bool,
+        silently: bool,
+    ) -> Result<Vec<ValidationError>, String> {
         let mut ret = Vec::new();
         let flags = rec.flags;
         let add = |ret: &mut Vec<ValidationError>, kind: &'static str, message: String| {
@@ -361,7 +398,7 @@ impl Validator {
         }
         // `with_str` reads the block as it is: `get` would decode every tag of every record.
         let missing = rec.tags.with_str(Tag::new(b"RG"), |id| {
-            id.filter(|id| !self.read_groups.iter().any(|rg| rg == id))
+            id.filter(|id| !self.read_groups.contains_key(*id))
                 .map(str::to_string)
         });
         if let Some(id) = missing {
@@ -404,7 +441,11 @@ impl Validator {
             return Ok(ret);
         }
         if !rec.read_bases.is_empty() {
-            self.process(self.validate_cigar(rec), -1)?;
+            let errors = self.validate_cigar(rec);
+            if silently && !errors.is_empty() {
+                return Err(String::new());
+            }
+            self.process(errors, -1)?;
             let cigar_length = rec.cigar.read_length() as usize;
             if cigar_length != 0
                 && cigar_length != rec.read_bases.len()
@@ -631,7 +672,6 @@ pub fn reader(data: &[u8]) -> Result<Validated<'_>, ReadError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use htsjdk_bam::cigar::CigarElement;
     use htsjdk_bam::header::SequenceRecord;
 
     fn args(list: &[&str]) -> Vec<String> {
@@ -677,6 +717,47 @@ mod tests {
         assert_eq!(validator.check(&rec), Err(
             "htsjdk.samtools.SAMFormatException: SAM validation error: ERROR::INVALID_FLAG_MATE_UNMAPPED:Record 1, Read name read3, Mapped mate should have mate reference name".into()
         ));
+    }
+
+    #[test]
+    fn what_passes_plainly_passes_whether_faults_are_thrown_or_printed() {
+        let mut header = SamHeader::new();
+        header.sequences.push(SequenceRecord::new("chr1", 100));
+        let mut validator = Validator::new(&header, &[]);
+        let mut plain = 0;
+        for i in 0..20_000usize {
+            let pick = |by: usize, of: usize| i / by % of;
+            let lengths = [4, 4, 0, 5];
+            let mut rec = BamRecord {
+                read_name: "read".into(),
+                flags: [0x41, 0x81, 0x45, 0x49, 0x1, 0x0, 0x40][pick(1, 7)],
+                reference_index: [0, 0, -1][pick(7, 3)],
+                alignment_start: [1, 97, 98, 0, 101][pick(3, 5)],
+                mate_reference_index: [0, 0, -1][pick(5, 3)],
+                mate_alignment_start: [100, 1, 101, 0][pick(11, 4)],
+                inferred_insert_size: [0, 0, 0, i32::MIN][pick(13, 4)],
+                read_bases: b"ACGT".to_vec(),
+                ..Default::default()
+            };
+            let length = lengths[pick(17, 4)];
+            rec.cigar = Cigar::new(vec![CigarElement { length, op: Op::M }]);
+            if pick(19, 5) == 0 {
+                rec.cigar.elements.push(CigarElement {
+                    length: 0,
+                    op: Op::S,
+                });
+            }
+            validator.stringency = Stringency::Strict;
+            let passes = validator.passes(&rec);
+            if validator.plainly_passes(&rec, 4) {
+                assert!(passes, "{rec:?}");
+                plain += 1;
+            }
+            // What is thrown at the one is printed at the other.
+            validator.stringency = Stringency::Lenient;
+            assert_eq!(validator.passes(&rec), passes, "{rec:?}");
+        }
+        assert!(plain > 100, "{plain}");
     }
 
     #[test]

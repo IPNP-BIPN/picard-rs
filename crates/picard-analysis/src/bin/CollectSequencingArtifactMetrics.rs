@@ -12,16 +12,18 @@
 //! * `finish`: four files from the counters, then the error summary folded from the pre-adapter
 //!   details that were printed.
 
+use picard_analysis::bam_stream::AsRead;
 use picard_analysis::collect_sequencing_artifact_metrics::{
-    error_summaries, file_names, ArtifactCounter, CounterMetrics,
+    error_summaries, file_names, ArtifactCounter, Contexts, CounterMetrics,
 };
+use picard_analysis::fasta_records::{Reference, Spots};
 use picard_analysis::java_hash_map::JavaHashMap;
 use picard_analysis::metrics_cli::{
-    check_coordinate_sorted, open_input, original_qualities, read_group, read_interval_list,
-    refuse_validation, thrown, Args, DbSnpMask, IntervalMask, ReferenceWalker,
+    check_coordinate_sorted, open_input_to_fold, original_qualities, read_interval_list,
+    refuse_validation, thrown, Args, DbSnpMask, IntervalMask,
 };
+use picard_analysis::single_pass_driver::{share_out, Walk};
 
-use htsjdk_bam::fasta::read_fasta_file;
 use htsjdk_metrics::file::MetricsFile;
 
 const TOOL: &str = "CollectSequencingArtifactMetrics";
@@ -50,6 +52,16 @@ fn write(path: &str, file: &MetricsFile) {
             "htsjdk.samtools.SAMException: Could not write to file {path}: {e}"
         ));
     }
+}
+
+/// What is counted of some of the reads, and what they are looked at with.
+#[derive(Clone)]
+struct Part<'r> {
+    counters: Vec<(String, ArtifactCounter)>,
+    bases: Spots<'r>,
+    contexts: Contexts,
+    /// Which bases of a block count, reused.
+    taken: Vec<u8>,
 }
 
 fn main() {
@@ -127,9 +139,11 @@ fn main() {
     let context_size = context_size as usize;
 
     // makeItSo.
-    let (header, records) = open_input(&input).into_parts();
+    let (header, records) = open_input_to_fold(&input)
+        .keeping_tags(&[b"OQ"])
+        .into_parts();
     picard_analysis::metrics_cli::check_reference_dictionary(&input, &header, Some(&reference));
-    let contigs = read_fasta_file(&reference)
+    let contigs = Reference::open(&reference)
         .unwrap_or_else(|e| picard_analysis::metrics_cli::fail(&format!("{e:?}")));
     check_coordinate_sorted(&input, &header, assume_sorted);
 
@@ -204,95 +218,108 @@ fn main() {
         false
     };
 
-    let mut walker = ReferenceWalker::default();
-    let mut upper: Option<(i32, Vec<u8>)> = None;
-    let mut count = 0i64;
-    for record in records {
-        let record = &record;
-        if record.reference_index != -1 {
-            walker.get(record.reference_index);
-        }
+    // Which counter takes the reads of each group, and which those of none.
+    let library_of = |group: usize| {
+        let library = header.read_groups[group].attributes.get("LB");
+        library.unwrap_or(UNKNOWN_LIBRARY)
+    };
+    let counter_of = |library: &str| counters.iter().position(|(name, _)| name == library);
+    let group_counters: Vec<Option<usize>> = (0..header.read_groups.len())
+        .map(|group| counter_of(library_of(group)))
+        .collect();
+    let unknown_counter = counter_of(UNKNOWN_LIBRARY);
+
+    // The least quality as a byte, and whether any is that good.
+    let least = minimum_quality.clamp(-128, 127) as i8;
+    let good = u8::from(minimum_quality <= 127);
+    let accept = |part: &mut Part, read: &AsRead| {
+        let record = &*read.record;
         if !filtered(
             record.flags,
             record.mapping_quality,
             record.inferred_insert_size,
         ) {
-            let library = read_group(&header, record)
-                .map(|g| g.attributes.get("LB").unwrap_or(UNKNOWN_LIBRARY))
-                .unwrap_or(UNKNOWN_LIBRARY);
-            if !libraries.contains_key(library) {
-                thrown(&format!(
+            let group = read.group_place(&header.read_groups);
+            let Some(counter) = group.map_or(unknown_counter, |group| group_counters[group]) else {
+                let library = group.map_or(UNKNOWN_LIBRARY, |group| library_of(group));
+                return Err(format!(
                     "picard.PicardException: Record contains library that is missing from header: {library}"
                 ));
-            }
+            };
             let index = record.reference_index;
-            if upper.as_ref().is_none_or(|(i, _)| *i != index) {
-                let bases = contigs[index as usize].bases.to_ascii_uppercase();
-                upper = Some((index, bases));
-            }
-            let reference_bases = &upper.as_ref().expect("reference").1;
-            let contig_name = &contigs[index as usize].name;
+            let reference_bases = part
+                .bases
+                .under(record, context_size)
+                .expect("a contig of the reference");
+            let contig_name = &contigs.names()[index as usize];
             let original = if use_oq {
                 original_qualities(record)
             } else {
                 None
             };
             let quals = original.as_deref().unwrap_or(&record.base_qualities);
-            let counter = &mut counters
-                .iter_mut()
-                .find(|(l, _)| l == library)
-                .expect("library")
-                .1;
+            let counter = &mut part.counters[counter].1;
             let negative = record.flags & REVERSE != 0;
-            let paired = record.flags & PAIRED != 0;
-            let second = record.flags & SECOND != 0;
-            let full_length = 2 * context_size + 1;
+            // An unpaired read counts as read ONE.
+            let read_two = record.flags & (PAIRED | SECOND) == PAIRED | SECOND;
             for block in
                 htsjdk_bam::alignment_block::alignment_blocks(&record.cigar, record.alignment_start)
             {
-                for offset in 0..block.length {
-                    let read_pos = (block.read_start + offset) as usize;
-                    let ref_pos = block.reference_start + offset;
-                    let qual = quals[read_pos - 1] as i8;
-                    if i64::from(qual) < minimum_quality {
-                        continue;
-                    }
-                    let read_base = record.read_bases[read_pos - 1].to_ascii_uppercase();
-                    if read_base == b'N' {
-                        continue;
-                    }
-                    if let Some(mask) = &interval_mask {
-                        if !mask.get(index, ref_pos) {
-                            continue;
-                        }
-                    }
-                    if let Some(db) = &db_snp {
-                        if db.is_db_snp_site(contig_name, ref_pos) {
-                            continue;
-                        }
-                    }
-                    let start = i64::from(ref_pos) - context_size as i64 - 1;
-                    if start < 0 || start as usize + full_length > reference_bases.len() {
-                        continue;
-                    }
-                    let start = start as usize;
-                    let context = &reference_bases[start..start + full_length];
-                    if context.contains(&b'N') {
-                        continue;
-                    }
-                    if !matches!(read_base, b'A' | b'C' | b'G' | b'T' | b'N') {
-                        continue;
-                    }
-                    counter.count(context, read_base, negative, paired, second);
+                // The bases with a whole context around them on the contig.
+                let first = block.reference_start as usize - 1;
+                let end = (first + block.length as usize)
+                    .min(reference_bases.length.saturating_sub(context_size));
+                let start = first.max(context_size);
+                if start >= end {
+                    continue;
                 }
+                let contexts = part
+                    .contexts
+                    .over(index, start..end, context_size, reference_bases);
+                let read = block.read_start as usize - 1 + (start - first);
+                let read = read..read + (end - start);
+                let quals = &quals[read.clone()];
+                let taken = &mut part.taken;
+                taken.clear();
+                taken.extend(quals.iter().map(|&q| good & u8::from(q as i8 >= least)));
+                if interval_mask.is_some() || db_snp.is_some() {
+                    for (at, taken) in taken
+                        .iter_mut()
+                        .enumerate()
+                        .filter(|(_, taken)| **taken > 0)
+                    {
+                        let position = (start + 1 + at) as i32;
+                        let kept = (interval_mask.as_ref())
+                            .is_none_or(|mask| mask.get(index, position))
+                            && !(db_snp.as_ref())
+                                .is_some_and(|db| db.is_db_snp_site(contig_name, position));
+                        *taken = u8::from(kept);
+                    }
+                }
+                let called = &record.read_bases[read];
+                counter.count(contexts, called, taken, negative, read_two);
             }
         }
-        count += 1;
-        if stop_after > 0 && count >= stop_after {
-            break;
-        }
-        if record.reference_index == -1 {
-            break;
+        Ok(())
+    };
+    // The first read on no reference is the last that counts, but an unmapped one counts nowhere.
+    let in_any_order = |_: &Part, read: &AsRead| {
+        read.record.reference_index != -1 || read.record.flags & UNMAPPED != 0
+    };
+    let walk = Walk {
+        with_reference: true,
+        stop_after,
+        uses_no_ref_reads: false,
+    };
+    let new = Part {
+        counters: counters.clone(),
+        bases: contigs.spots(),
+        contexts: Contexts::default(),
+        taken: Vec::new(),
+    };
+    for part in share_out(records, walk, new, in_any_order, accept) {
+        for ((_, counter), (_, more)) in counters.iter_mut().zip(&part.counters) {
+            counter.merge(more);
         }
     }
 

@@ -22,14 +22,15 @@
 //! for CRAM, and nothing here spills to disk. Accepting them is what lets a row that names them
 //! measure the tool rather than the argument parser.
 
+use htsjdk_bam::record::BamRecord;
+use htsjdk_bam::tag::Tag;
 use htsjdk_bam::text_parse::ValidationStringency;
 use picard_analysis::args::arg;
-use picard_analysis::clean_sam::{clean_records, CleanError};
-use picard_analysis::java_writer;
+use picard_analysis::bam_edit::edit;
+use picard_analysis::clean_sam::cleaned;
+use picard_analysis::java_writer::{self, out_of_order};
+use picard_analysis::rewrite::Thrown;
 use picard_analysis::stream_output::Output;
-
-/// How many records are cleaned in parallel at a time, between reading and writing.
-const CHUNK: usize = 16 * 1024;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     picard_analysis::argument_check::check("CleanSam");
@@ -68,37 +69,39 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Nothing reached the disk before every record had been read, so a reader that throws leaves
     // no file.
     let mut out = Output::create(&output, &header, false)?;
-    let mut records = records.peekable();
-    // Each chunk after the first starts with the last record of the one before, already written,
-    // for the order check across the two.
-    let mut chunk = Vec::with_capacity(CHUNK + 1);
-    while records.peek().is_some() {
-        let carried = chunk.len();
-        chunk.extend(records.by_ref().take(CHUNK));
-        // Per record, `doWork` cleans and then hands the record to a presorted writer, which
-        // checks the order: whichever of the two throws first, in file order, ends the run. The
-        // records before it were written, and what of them reached the disk is what the writer's
-        // buffers let through.
-        let thrown_at = match clean_records(&header, &mut chunk[carried..]) {
-            Ok(()) => None,
-            Err(CleanError::Thrown { index, thrown }) => Some((carried + index, thrown)),
-            Err(CleanError::Parse(e)) => return Err(format!("{e:?}").into()),
-        };
-        let out_of_order = java_writer::first_out_of_order(&header, &chunk, &filename);
-        let failure = match (thrown_at, out_of_order) {
-            (Some(clean), Some(order)) => Some(if clean.0 <= order.0 { clean } else { order }),
-            (clean, order) => clean.or(order),
-        };
-        let written = failure.as_ref().map_or(chunk.len(), |(index, _)| *index);
-        for record in &chunk[carried..written] {
-            out.write(record)?;
+    let records = records.keeping_tags(&[b"MC"]);
+    let poured = out.pour(records, true, None::<BamRecord>, |previous, read, out| {
+        // `doWork` cleans the record and then hands it to a presorted writer, which checks the
+        // order: whichever of the two throws first ends the run. The records before it were
+        // written, and what of them reached the disk is what the writer's buffers let through.
+        let cleaned = cleaned(read.record, &header).map_err(Thrown)?;
+        let before = previous.as_ref();
+        if let Some(thrown) =
+            before.and_then(|before| out_of_order(&header, before, read.record, &filename))
+        {
+            return Err(Thrown(thrown).into());
         }
-        if let Some((_, thrown)) = failure {
+        read.record.mapping_quality = cleaned.mapping_quality;
+        let mate_cigar = cleaned.mate_cigar.map(|text| (Tag::new(b"MC"), Some(text)));
+        if let Some(cigar) = cleaned.cigar {
+            let mut whole = read.take_whole();
+            whole.cigar = cigar;
+            edit(&mut whole, mate_cigar.as_slice());
+            out.put(&whole)?;
+            *previous = Some(whole);
+        } else {
+            out.put_edited(read, mate_cigar.as_slice())?;
+            std::mem::swap(read.record, previous.get_or_insert_default());
+        }
+        Ok(())
+    });
+    if let Err(e) = poured {
+        if e.is::<Thrown>() {
             out.abandon_unclosed()?;
-            eprintln!("Exception in thread \"main\" {thrown}");
+            eprintln!("Exception in thread \"main\" {e}");
             std::process::exit(1);
         }
-        chunk.drain(..chunk.len() - 1);
+        return Err(e);
     }
     // Only a coordinate-sorted file is indexed, and asking for an index on any other order is not
     // an error: `initializeBAMWriter` simply does not enable the indexer.

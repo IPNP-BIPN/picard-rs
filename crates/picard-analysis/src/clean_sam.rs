@@ -27,18 +27,42 @@ const MATE_UNMAPPED: u16 = 0x8;
 /// mate's cigar, then the unmapped-MAPQ fix. `Err` is the exception the reference throws on the
 /// record, class and message.
 fn clean_record(rec: &mut BamRecord, header: &SamHeader) -> Result<(), String> {
+    let cleaned = cleaned(rec, header)?;
+    if let Some(cigar) = cleaned.cigar {
+        rec.cigar = cigar;
+    }
+    if let Some(mate_cigar) = cleaned.mate_cigar {
+        rec.tags.insert(Tag::new(b"MC"), mate_cigar);
+    }
+    rec.mapping_quality = cleaned.mapping_quality;
+    Ok(())
+}
+
+/// What a record is given.
+pub struct Cleaned {
+    pub cigar: Option<Cigar>,
+    /// The `MC` tag.
+    pub mate_cigar: Option<TagValue>,
+    pub mapping_quality: u8,
+}
+
+/// [`clean_record`], before anything is set.
+pub fn cleaned(rec: &BamRecord, header: &SamHeader) -> Result<Cleaned, String> {
+    let mut cleaned = Cleaned {
+        cigar: None,
+        mate_cigar: None,
+        mapping_quality: rec.mapping_quality,
+    };
     if rec.flags & READ_UNMAPPED == 0 {
         // getAlignmentEnd = alignmentStart + referenceLength - 1.
         let alignment_end = rec.alignment_start + rec.cigar.reference_length() as i32 - 1;
-        if let Some(clipped) = clip_off_end(
+        cleaned.cigar = clip_off_end(
             header,
             rec.reference_index,
             alignment_end,
             rec.read_length() as i32,
             &rec.cigar,
-        )? {
-            rec.cigar = clipped;
-        }
+        )?;
     }
 
     // `SAMUtils.hasMateCigar`: paired, mate mapped, and an `MC` (read as a String, which throws on
@@ -64,16 +88,15 @@ fn clean_record(rec: &mut BamRecord, header: &SamHeader) -> Result<(), String> {
                 mate_cigar.read_length() as i32,
                 &mate_cigar,
             )? {
-                rec.tags
-                    .insert(Tag::new(b"MC"), TagValue::Str(clipped.to_text()));
+                cleaned.mate_cigar = Some(TagValue::Str(clipped.to_text()));
             }
         }
     }
 
-    if rec.flags & READ_UNMAPPED != 0 && rec.mapping_quality != 0 {
-        rec.mapping_quality = 0;
+    if rec.flags & READ_UNMAPPED != 0 {
+        cleaned.mapping_quality = 0;
     }
-    Ok(())
+    Ok(cleaned)
 }
 
 /// `AbstractAlignmentMerger.createNewCigarIfMapsOffEndOfReference` for an alignment the caller has

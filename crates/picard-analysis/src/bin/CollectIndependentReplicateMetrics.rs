@@ -23,15 +23,17 @@ use std::collections::BTreeMap;
 
 use htsjdk_bam::alignment_block::alignment_blocks;
 use htsjdk_bam::record::BamRecord;
-use htsjdk_bam::tag::{Tag, TagValue};
+use htsjdk_bam::tag::Tag;
 use htsjdk_metrics::file::{Histogram, MetricBean, MetricsFile, Value};
+use picard_analysis::bam_stream::AsRead;
 use picard_analysis::collect_independent_replicate_metrics::{
     classify_set, edit_distance, SetClassification,
 };
-use picard_analysis::duplicate_set::duplicate_sets;
-use picard_analysis::mark_duplicates::{base_quality_score, Options, Record as SetRecord, Span};
+use picard_analysis::duplicate_set::{duplicate_sets, Groups, Place, PlaceSpool};
+use picard_analysis::mark_duplicates::{Options, Record as SetRecord};
 use picard_analysis::metrics_cli::string_tag;
-use picard_analysis::metrics_cli::{absolute, fail, open_input, thrown, Args};
+use picard_analysis::metrics_cli::{absolute, fail, open_input, open_input_to_fold, thrown, Args};
+use picard_analysis::vcf_io::fields;
 
 const TOOL: &str = "CollectIndependentReplicateMetrics";
 
@@ -244,6 +246,19 @@ impl QueryInterval {
     }
 }
 
+/// What a thread makes of the records before any set is cut.
+struct FirstPass<'a> {
+    groups: Groups<'a>,
+    spool: PlaceSpool,
+    /// Reused.
+    marked: SetRecord,
+    encoded: Vec<u8>,
+    /// The numbers in the file of the first two records that it wanted.
+    wanted: Vec<u64>,
+    /// Those of the first two that lack the mate cigar they need.
+    missing: Vec<u64>,
+}
+
 /// One VCF data line, as far as the site filters read it.
 struct Site {
     contig: String,
@@ -329,26 +344,29 @@ impl Vcf {
             .lines()
             .filter(|line| !line.starts_with('#') && !line.is_empty())
             .map(|line| {
-                let f: Vec<&str> = line.split('\t').collect();
+                let f: Vec<&str> = fields(line, b'\t').collect();
                 let start: i32 = f[1].parse().unwrap_or(0);
                 let reference = f[3].to_string();
                 let mut alleles = vec![reference.clone()];
                 if f[4] != "." {
-                    alleles.extend(f[4].split(',').map(str::to_string));
+                    alleles.extend(fields(f[4], b',').map(str::to_string));
                 }
                 let snp = alleles.len() > 1
                     && alleles.iter().all(|a| {
                         a.len() == 1 && a.bytes().all(|b| b.is_ascii_alphabetic()) && a != "*"
                     });
                 let filtered = !(f[6] == "PASS" || f[6] == ".");
-                let keys: Vec<&str> = f.get(8).map(|k| k.split(':').collect()).unwrap_or_default();
+                let keys: Vec<&str> = f
+                    .get(8)
+                    .map(|k| fields(k, b':').collect())
+                    .unwrap_or_default();
                 let gt_at = keys.iter().position(|k| *k == "GT");
                 let gq_at = keys.iter().position(|k| *k == "GQ");
                 let genotypes = f
                     .iter()
                     .skip(9)
                     .map(|column| {
-                        let values: Vec<&str> = column.split(':').collect();
+                        let values: Vec<&str> = fields(column, b':').collect();
                         let gt = gt_at
                             .and_then(|i| values.get(i))
                             .map(|gt| {
@@ -446,13 +464,13 @@ fn main() {
             Some(magic == [0x1f, 0x8b])
         })
         .unwrap_or(false);
-    // Only the tags read below are decoded on the records held: RG, MC and the two barcode tags.
-    let keep: Vec<&'static [u8; 2]> = ["RG", "MC", barcode_tag.as_str(), barcode_bq.as_str()]
+    // Only the tags read below are decoded on the records held: MC and the two barcode tags.
+    let keep: Vec<&'static [u8; 2]> = ["MC", barcode_tag.as_str(), barcode_bq.as_str()]
         .iter()
         .filter_map(|name| <[u8; 2]>::try_from(name.as_bytes()).ok())
         .map(|tag| &*Box::leak(Box::new(tag)))
         .collect();
-    let (header, records) = open_input(&input)
+    let (header, records) = open_input_to_fold(&input)
         .keeping_tags(Vec::leak(keep))
         .into_parts();
     if !has_index(&input, raw_is_bam) {
@@ -564,82 +582,76 @@ fn main() {
             // `CountingPairedFilter`: unpaired, or paired with an unmapped mate.
             && (!filter_unpaired || (r.flags & PAIRED != 0 && r.flags & MATE_UNMAPPED == 0))
     };
-    let kept: Vec<BamRecord> = records.filter(|r| wanted(r)).collect();
-    let set_records: Vec<SetRecord> = kept
-        .iter()
-        .map(|record| {
-            let group = string_tag(record, "RG").and_then(|id| {
-                header
-                    .read_groups
-                    .iter()
-                    .position(|g| g.id == id)
-                    .map(|p| (p, &header.read_groups[p]))
-            });
-            let (library, read_group) = match group {
-                Some((p, g)) => (
-                    g.attributes
-                        .get("LB")
-                        .unwrap_or("Unknown Library")
-                        .to_string(),
-                    p as i32,
-                ),
-                None => ("Unknown Library".to_string(), -1),
-            };
-            SetRecord {
-                name: record.read_name.clone(),
-                flags: record.flags,
-                reference_index: record.reference_index,
-                alignment_start: record.alignment_start,
-                span: Span::of(&record.cigar),
-                read_length: record.read_bases.len() as u32,
-                base_quality_score: base_quality_score(&record.base_qualities),
-                mate_reference_index: record.mate_reference_index,
-                library: library.into(),
-                read_group,
-                barcode: None,
-                existing_dt: None,
-                read_group_id: picard_analysis::mark_duplicates::read_group_id(record, &[]),
-                mate_span: match record.tags.find(Tag::new(b"MC")).as_deref() {
-                    Some(TagValue::Str(text)) => htsjdk_bam::text_parse::parse_cigar(text)
-                        .ok()
-                        .as_ref()
-                        .map(Span::of),
-                    _ => None,
-                },
-                mate_alignment_start: record.mate_alignment_start,
-            }
-        })
-        .collect();
     // `DuplicateSetIterator` sorts the records by `SAMRecordDuplicateComparator`, whose every
     // comparison first asks each record for its mate's unclipped coordinate, and that needs the
     // MC tag of a paired record whose mate is mapped. Any such record without one throws as soon
     // as the sort reaches it: the second record first (TimSort's first comparison is `a[1]` against
     // `a[0]`), then the first, then the rest in order. One record alone is never compared.
-    if kept.len() > 1 {
-        let order = std::iter::once(1)
-            .chain(std::iter::once(0))
-            .chain(2..kept.len());
-        if let Some(at) = order.into_iter().find(|&at| {
-            let r = &kept[at];
-            r.flags & PAIRED != 0
-                && r.flags & (UNMAPPED | MATE_UNMAPPED) == 0
-                && !r.tags.contains(Tag::new(b"MC"))
-        }) {
+    let groups = Groups::of(&header);
+    let argv: Vec<String> = picard_analysis::args::process().into_iter().collect();
+    let spool = PlaceSpool::new(groups.libraries(), header.sequences.len(), &argv);
+    let spool = spool.unwrap_or_else(|e| fail(&e));
+    let new = || FirstPass {
+        groups: groups.clone(),
+        spool: spool.share(),
+        marked: SetRecord::default(),
+        encoded: Vec::new(),
+        wanted: Vec::new(),
+        missing: Vec::new(),
+    };
+    // The sets are cut a place at a time, each record encoded as a BAM holds it until then.
+    let take = |pass: &mut FirstPass, read: &AsRead| {
+        let record = &*read.record;
+        if !wanted(record) {
+            return Ok(());
+        }
+        if pass.wanted.len() < 2 {
+            pass.wanted.push(read.number);
+        }
+        if pass.missing.len() < 2
+            && record.flags & PAIRED != 0
+            && record.flags & (UNMAPPED | MATE_UNMAPPED) == 0
+            && !record.tags.contains(Tag::new(b"MC"))
+        {
+            pass.missing.push(read.number);
+        }
+        pass.encoded.clear();
+        (record.encode_with_bin_into(0, &mut pass.encoded)).map_err(|e| format!("{e:?}"))?;
+        pass.groups.read(read, &mut pass.marked);
+        (pass.spool.add(read.number, &pass.marked, &pass.encoded)).map_err(|e| e.to_string())
+    };
+    let passes = records.fold(false, new, |pass, read| take(pass, read).is_ok());
+    let passes = passes.unwrap_or_else(|records| {
+        let (mut pass, mut records) = (new(), records.lend());
+        while let Some(read) = records.next_encoded() {
+            take(&mut pass, &read).unwrap_or_else(|e: String| fail(&e));
+        }
+        vec![pass]
+    });
+    let (mut shares, mut first, mut missing) = (Vec::new(), Vec::new(), Vec::new());
+    for pass in passes {
+        shares.push(pass.spool);
+        first.extend(pass.wanted);
+        missing.extend(pass.missing);
+    }
+    first.sort_unstable();
+    missing.sort_unstable();
+    if let Some(second) = first.get(1) {
+        let refused = missing.iter().find(|&at| at == second);
+        if let Some(&at) = refused.or(missing.first()) {
             // The record as SAM, every tag included: read again whole, as the held one is not.
-            let whole = open_input(&input)
-                .into_iter()
-                .filter(|r| wanted(r))
-                .nth(at)
-                .expect("the same records");
+            let whole = open_input(&input).into_iter().nth(at as usize);
+            let whole = whole.expect("the same records");
             thrown(&format!(
                 "htsjdk.samtools.SAMException: Mate CIGAR (Tag MC) not found: {}",
                 picard_analysis::view_sam::sam_string(&header, &whole)
             ));
         }
     }
-    let sets = duplicate_sets(&set_records, &Options::default());
+    let places = spool.together(shares);
+    let places = places.unwrap_or_else(|e| fail(&e.to_string()));
     // `ProgressLogger.record` on the first set takes the count modulo the interval.
-    if args.int("PROGRESS_STEP_INTERVAL", 100_000) == 0 && !sets.is_empty() {
+    if args.int("PROGRESS_STEP_INTERVAL", 100_000) == 0 && !first.is_empty() {
         thrown("java.lang.ArithmeticException: / by zero");
     }
 
@@ -656,9 +668,9 @@ fn main() {
     let mut new_locus = false;
     let mut examined = 0i64;
 
-    'set: for set in &sets {
-        let reads: Vec<&BamRecord> = set.iter().map(|i| &kept[*i]).collect();
-        let rep = reads[0];
+    // Whether there is to be a next set.
+    let mut walk = |reads: Vec<BamRecord>| -> bool {
+        let rep = &reads[0];
         let rep_interval = QueryInterval {
             reference: rep.reference_index,
             start: rep.alignment_start,
@@ -696,7 +708,7 @@ fn main() {
         }
         new_locus = true;
         let Some(q) = query else {
-            break;
+            return false;
         };
         let size = reads.len() as i64;
         locus.add(C::nTotalReads, size);
@@ -715,10 +727,10 @@ fn main() {
         for read in &reads {
             let offset = read_position_at(read, q.start) - 1;
             if offset == -1 {
-                continue 'set;
+                return true;
             }
             if i32::from(read.base_qualities[offset as usize]) <= minimum_bq {
-                continue 'set;
+                return true;
             }
             let base = read.read_bases[offset as usize].to_ascii_uppercase();
             let base = (base as char).to_string();
@@ -734,7 +746,7 @@ fn main() {
         locus.add(C::nAlternateReads, n_alt as i64);
         locus.add(C::nReferenceReads, n_ref as i64);
         if size == 1 || size > 3 {
-            continue;
+            return true;
         }
         let classification = classify_set(n_ref, n_alt, n_other);
         if size == 2 {
@@ -819,10 +831,19 @@ fn main() {
                 1,
             );
         }
-        if stop_after > 0 && examined > stop_after {
-            break;
-        }
-    }
+        stop_after <= 0 || examined <= stop_after
+    };
+    let sets = |place: &Place| -> Vec<Vec<BamRecord>> {
+        let read = |&at: &usize| match BamRecord::decode(&place.kept[at]) {
+            Ok(Some((record, _))) => record,
+            other => fail(&format!("spilled record: {other:?}")),
+        };
+        (duplicate_sets(&place.records, &Options::default()).iter())
+            .map(|set| set.iter().map(read).collect())
+            .collect()
+    };
+    (places.in_turn(sets, |sets| sets.into_iter().all(&mut walk)))
+        .unwrap_or_else(|e| fail(&e.to_string()));
     if use_locus && new_locus {
         metric.merge(&locus);
     } else {

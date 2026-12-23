@@ -114,8 +114,8 @@ impl<R: std::io::Read + std::io::Seek> Reader<R> {
         self.seek((self.at + n as u64).min(self.len));
     }
 
-    /// `parseString`: the length in seven-bit groups, the bytes as Latin-1 characters.
-    pub fn string(&mut self) -> Result<String, ReadError> {
+    /// The length in front of a string, in seven-bit groups, with that many bytes left to read.
+    fn string_length(&mut self) -> Result<u64, ReadError> {
         let mut total: i64 = 0;
         let mut partial = self.byte()?;
         let mut groups = 0;
@@ -125,9 +125,6 @@ impl<R: std::io::Read + std::io::Seek> Reader<R> {
             groups += 1;
         }
         total += i64::from(partial) << (7 * groups);
-        if total == 0 {
-            return Ok(String::new());
-        }
         let available = self.len - self.at;
         let want = total as u64;
         if available < want {
@@ -135,14 +132,34 @@ impl<R: std::io::Read + std::io::Seek> Reader<R> {
                 "java.io.IOException: Did not fully read string. Read {available} out of {want}."
             )));
         }
-        let mut b = vec![0u8; want as usize];
-        std::io::Read::read_exact(&mut self.src, &mut b).map_err(|_| Self::eof())?;
-        self.at += want;
-        Ok(if b.is_ascii() {
-            String::from_utf8(b).expect("ASCII is UTF-8")
+        Ok(want)
+    }
+
+    /// `parseString`, the bytes as Latin-1 characters.
+    pub fn string(&mut self) -> Result<String, ReadError> {
+        let want = self.string_length()?;
+        let text = |b: &[u8]| match std::str::from_utf8(b) {
+            Ok(text) if b.is_ascii() => text.to_string(),
+            _ => b.iter().map(|&c| char::from(c)).collect(),
+        };
+        let text = if let Some(buffered) = self.src.buffer().get(..want as usize) {
+            let text = text(buffered);
+            std::io::BufRead::consume(&mut self.src, want as usize);
+            text
         } else {
-            b.iter().map(|&c| char::from(c)).collect()
-        })
+            let mut b = vec![0u8; want as usize];
+            std::io::Read::read_exact(&mut self.src, &mut b).map_err(|_| Self::eof())?;
+            text(&b)
+        };
+        self.at += want;
+        Ok(text)
+    }
+
+    /// [`Reader::string`] for one that is not used.
+    fn skip_string(&mut self) -> Result<(), ReadError> {
+        let want = self.string_length()?;
+        self.skip(want as usize);
+        Ok(())
     }
 }
 
@@ -157,35 +174,17 @@ pub fn illumina_strand(name: &str) -> Result<String, ReadError> {
     }
 }
 
-/// One `IlluminaBPMLocusEntry`.
+/// What is read of one `IlluminaBPMLocusEntry`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BpmLocus {
-    pub version: i32,
-    pub ilmn_id: String,
     pub name: String,
     pub index: usize,
     pub ilmn_strand: String,
     pub snp: String,
     pub chrom: String,
-    pub ploidy: String,
-    pub species: String,
     pub map_info: i32,
-    pub top_genomic_seq: String,
     pub customer_strand: String,
-    pub address_a: i32,
-    pub address_b: i32,
-    pub allele_a_probe_seq: String,
-    pub allele_b_probe_seq: String,
-    pub genome_build: String,
-    pub source: String,
-    pub source_version: String,
-    pub source_strand: String,
-    pub source_seq: String,
-    pub exp_clusters: i32,
-    pub intensity_only: bool,
     pub assay_type: i32,
-    pub frac: [f32; 4],
-    pub ref_strand: Option<char>,
     pub normalization_id: i32,
 }
 
@@ -208,37 +207,36 @@ fn locus_entry<R: std::io::Read + std::io::Seek>(r: &mut Reader<R>) -> Result<Bp
             "Unsupported Locus version: {version}"
         )));
     }
-    let ilmn_id = r.string()?;
+    r.skip_string()?; // IlmnId
     let name = r.string()?;
-    r.string()?;
-    r.string()?;
-    r.string()?;
+    for _ in 0..3 {
+        r.skip_string()?;
+    }
     let index = r.int()? - 1;
-    r.string()?;
+    r.skip_string()?;
     let ilmn_strand = illumina_strand(&r.string()?)?;
     let snp = r.string()?;
     let chrom = r.string()?;
-    let ploidy = r.string()?;
-    let species = r.string()?;
+    r.skip_string()?; // ploidy
+    r.skip_string()?; // species
     let map_text = r.string()?;
     let map_info: i32 = map_text.parse().map_err(|_| {
         ReadError::Picard(format!(
             "java.lang.NumberFormatException: For input string: \"{map_text}\""
         ))
     })?;
-    let top_genomic_seq = r.string()?;
+    r.skip_string()?; // the genomic sequence
     let customer_strand = r.string()?;
-    let address_a = r.int()?;
+    r.int()?; // address A
     let address_b = r.int()?;
-    let allele_a_probe_seq = r.string()?;
-    let allele_b_probe_seq = r.string()?;
-    let genome_build = r.string()?;
-    let source = r.string()?;
-    let source_version = r.string()?;
-    let source_strand = illumina_strand(&r.string()?)?;
-    let source_seq = r.string()?;
+    // The two probes, the build, the source and its version.
+    for _ in 0..5 {
+        r.skip_string()?;
+    }
+    illumina_strand(&r.string()?)?;
+    r.skip_string()?; // the source sequence
     r.byte()?;
-    let exp_clusters = i32::from(r.byte()?);
+    r.byte()?; // expected clusters
     let intensity = i32::from(r.byte()?);
     if intensity != 0 && intensity != 1 {
         return Err(ReadError::Picard(format!(
@@ -246,15 +244,13 @@ fn locus_entry<R: std::io::Read + std::io::Seek>(r: &mut Reader<R>) -> Result<Bp
         )));
     }
     let assay_type = i32::from(r.byte()?);
-    let mut frac = [0.0f32; 4];
     if version >= 7 {
-        for f in &mut frac {
-            *f = r.float()?;
+        for _ in 0..4 {
+            r.float()?;
         }
     }
-    let mut ref_strand = None;
     if version == 8 {
-        ref_strand = r.string()?.chars().next();
+        r.skip_string()?; // the reference strand
     }
     if !(0..=2).contains(&assay_type) {
         return Err(ReadError::Picard(format!(
@@ -267,32 +263,14 @@ fn locus_entry<R: std::io::Read + std::io::Seek>(r: &mut Reader<R>) -> Result<Bp
         )));
     }
     Ok(BpmLocus {
-        version,
-        ilmn_id,
         name,
         index: index.max(0) as usize,
         ilmn_strand,
         snp,
         chrom,
-        ploidy,
-        species,
         map_info,
-        top_genomic_seq,
         customer_strand,
-        address_a,
-        address_b,
-        allele_a_probe_seq,
-        allele_b_probe_seq,
-        genome_build,
-        source,
-        source_version,
-        source_strand,
-        source_seq,
-        exp_clusters,
-        intensity_only: intensity == 1,
         assay_type,
-        frac,
-        ref_strand,
         normalization_id: 0,
     })
 }
@@ -786,19 +764,29 @@ pub struct ExtendedManifest {
     pub descriptor_file_name: String,
     pub extended_manifest_version: String,
     pub num_assays: usize,
-    header: Vec<String>,
+    /// Where the heading has each of [`ExtendedManifest::COLUMNS`].
+    columns: [Option<usize>; 9],
     rows: Box<dyn Iterator<Item = String>>,
 }
 
 /// `CsvInputParser`'s split: commas, nothing quoted.
-fn csv(line: &str) -> Vec<String> {
-    line.trim_end_matches('\r')
-        .split(',')
-        .map(str::to_string)
-        .collect()
+fn csv(line: &str) -> Vec<&str> {
+    line.trim_end_matches('\r').split(',').collect()
 }
 
 impl ExtendedManifest {
+    const COLUMNS: [&'static str; 9] = [
+        "Name",
+        "Chr",
+        "MapInfo",
+        "GenomeBuild",
+        "IlmnStrand",
+        "AlleleA_ProbeSeq",
+        "AlleleB_ProbeSeq",
+        "BeadSetID",
+        "Source",
+    ];
+
     /// `new Build37ExtendedIlluminaManifest(file)`: a file that cannot be read as text is read as
     /// an empty one.
     pub fn open(path: &str) -> Result<ExtendedManifest, String> {
@@ -815,9 +803,11 @@ impl ExtendedManifest {
             let row = csv(&line);
             let tag = row[0].trim();
             match tag {
-                "Descriptor File Name" => descriptor = row.get(1).cloned().unwrap_or_default(),
+                "Descriptor File Name" => {
+                    descriptor = row.get(1).copied().unwrap_or_default().to_string()
+                }
                 "CreateExtendedIlluminaManifest.version" => {
-                    version = row.get(1).cloned().unwrap_or_default()
+                    version = row.get(1).copied().unwrap_or_default().to_string()
                 }
                 "Loci Count" => {
                     count = row.get(1).and_then(|v| v.trim().parse().ok()).unwrap_or(0);
@@ -832,12 +822,13 @@ impl ExtendedManifest {
             .ok_or_else(|| {
                 format!("java.io.IOException: Unable to find section [Assay] in {path}")
             })?;
-        let header = csv(rows.next().as_deref().unwrap_or("").trim());
+        let heading = rows.next().unwrap_or_default();
+        let heading = csv(heading.trim());
         Ok(ExtendedManifest {
             descriptor_file_name: descriptor,
             extended_manifest_version: version,
             num_assays: count,
-            header,
+            columns: Self::COLUMNS.map(|name| heading.iter().position(|column| *column == name)),
             rows: Box::new(rows.take(count)),
         })
     }
@@ -845,41 +836,36 @@ impl ExtendedManifest {
     /// `extendedIterator().next()`.
     fn record(&self, line: &str) -> Result<crate::gtc_to_vcf::ManifestRecord, String> {
         let row = csv(line);
-        let column = |name: &str| self.header.iter().position(|h| h == name);
-        let get = |name: &str| -> String {
-            column(name)
-                .and_then(|i| row.get(i).cloned())
-                .unwrap_or_default()
-        };
-        let end = row.len();
-        let flag_name = row.last().cloned().unwrap_or_default();
-        let flag = crate::gtc_to_vcf::Flag::parse(&flag_name).ok_or_else(|| {
+        let field = |at: Option<usize>| at.and_then(|at| row.get(at).copied()).unwrap_or_default();
+        let [name, chr, position, genome_build, ilmn_strand, probe_a, probe_b, bead_set_id, source] =
+            self.columns.map(field);
+        let flag_name = field(row.len().checked_sub(1));
+        let flag = crate::gtc_to_vcf::Flag::parse(flag_name).ok_or_else(|| {
             format!(
                 "java.lang.IllegalArgumentException: No enum constant picard.arrays.illumina.Build37ExtendedIlluminaManifestRecord.Flag.{flag_name}"
             )
         })?;
-        let at = |back: usize| row.get(end.wrapping_sub(back)).cloned().unwrap_or_default();
-        let failed = flag.is_fail();
+        // The columns the tool added, counted from the row's end; a failed assay has none.
+        let at = |back: usize| match flag.is_fail() {
+            true => "",
+            false => field(row.len().checked_sub(back)),
+        };
         Ok(crate::gtc_to_vcf::ManifestRecord {
-            name: get("Name"),
-            chr: get("Chr"),
-            position: get("MapInfo").trim().parse().unwrap_or(0),
-            genome_build: get("GenomeBuild"),
-            b37_chr: if failed { "0".to_string() } else { at(7) },
-            b37_pos: if failed {
-                0
-            } else {
-                at(6).trim().parse().unwrap_or(0)
-            },
-            ref_allele: if failed { String::new() } else { at(5) },
-            allele_a: if failed { String::new() } else { at(4) },
-            allele_b: if failed { String::new() } else { at(3) },
-            rs_id: if failed { String::new() } else { at(2) },
-            ilmn_strand: get("IlmnStrand"),
-            probe_a: get("AlleleA_ProbeSeq"),
-            probe_b: get("AlleleB_ProbeSeq"),
-            bead_set_id: get("BeadSetID").trim().parse().unwrap_or(0),
-            source: get("Source"),
+            name: name.to_string(),
+            chr: chr.to_string(),
+            position: position.trim().parse().unwrap_or(0),
+            genome_build: genome_build.to_string(),
+            b37_chr: if flag.is_fail() { "0" } else { at(7) }.to_string(),
+            b37_pos: at(6).trim().parse().unwrap_or(0),
+            ref_allele: at(5).to_string(),
+            allele_a: at(4).to_string(),
+            allele_b: at(3).to_string(),
+            rs_id: at(2).to_string(),
+            ilmn_strand: ilmn_strand.to_string(),
+            probe_a: probe_a.to_string(),
+            probe_b: probe_b.to_string(),
+            bead_set_id: bead_set_id.trim().parse().unwrap_or(0),
+            source: source.to_string(),
             flag,
         })
     }

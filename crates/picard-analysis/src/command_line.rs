@@ -150,7 +150,7 @@ fn held(option: &OptionDecl, given: &Given) -> Vec<String> {
 
 /// What an unset option holds, `None` for one the line leaves out.
 fn default_value(options: &ToolOptions, option: &OptionDecl) -> Option<String> {
-    let set = || heap_dependent_default(options.name, option.name);
+    let set = || jvm_default(options.name, option.name);
     (option.default != "null").then(|| set().unwrap_or_else(|| option.default.to_string()))
 }
 
@@ -266,14 +266,17 @@ pub fn library_complexity_records_in_ram(max_memory: i64) -> i64 {
 
 /// A default no table can hold, because the reference computes it from its own JVM.
 ///
-/// Only one tool here has one: EstimateLibraryComplexity's `MAX_RECORDS_IN_RAM`, which follows
-/// `Runtime.maxMemory()`. This takes it to be [`default_heap`]; a Picard run with another heap prints
-/// another number.
-fn heap_dependent_default(tool: &str, option: &str) -> Option<String> {
-    if tool != "EstimateLibraryComplexity" || option != "MAX_RECORDS_IN_RAM" {
-        return None;
+/// Every tool's `COMPRESSION_LEVEL` follows a property ([`crate::output::default_level`]).
+/// EstimateLibraryComplexity's `MAX_RECORDS_IN_RAM` follows `Runtime.maxMemory()`, taken to be
+/// [`default_heap`]; a Picard run with another heap prints another number.
+fn jvm_default(tool: &str, option: &str) -> Option<String> {
+    match (tool, option) {
+        (_, "COMPRESSION_LEVEL") => Some(crate::output::default_level().to_string()),
+        ("EstimateLibraryComplexity", "MAX_RECORDS_IN_RAM") => {
+            Some(library_complexity_records_in_ram(default_max_memory()?).to_string())
+        }
+        _ => None,
     }
-    Some(library_complexity_records_in_ram(default_max_memory()?).to_string())
 }
 
 /// The heap HotSpot 17 gives itself without a `-Xmx`: a quarter of the memory, at most what compressed

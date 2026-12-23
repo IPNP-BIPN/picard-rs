@@ -28,9 +28,10 @@ use std::io::{BufRead, BufReader, BufWriter, Seek, SeekFrom, Write};
 use std::os::unix::fs::FileExt;
 
 use jmath::to_string::double_to_string as java_double_to_string;
+use picard_analysis::base_class::any;
 use picard_analysis::metrics_cli::{absolute, fail, thrown, Args};
 use picard_analysis::sort_gff::contig_ranks;
-use picard_analysis::vcf_io::extract_dictionary;
+use picard_analysis::vcf_io::{extract_dictionary, fields, lossy};
 
 const GFF3_EXTENSIONS: [&str; 4] = [".gff3", ".gff", ".gff3.gz", ".gff.gz"];
 
@@ -241,8 +242,8 @@ fn java_split_whitespace(line: &str) -> Vec<&str> {
 }
 
 /// `ParsingUtils.split(input, delim)`: every field, empty ones and a trailing one included.
-fn parsing_utils_split(input: &str, delimiter: char) -> Vec<&str> {
-    input.split(delimiter).collect()
+fn parsing_utils_split(input: &str, delimiter: u8) -> Vec<&str> {
+    fields(input, delimiter).collect()
 }
 
 /// `Integer.parseInt`.
@@ -282,6 +283,9 @@ fn java_parse_double(text: &str) -> Option<f64> {
 /// `URLDecoder.decode(s, "UTF-8")`.
 fn url_decode(text: &str) -> Result<String, DecodeError> {
     let bytes = text.as_bytes();
+    if !any(bytes, |byte| (byte == b'+') | (byte == b'%')) {
+        return Ok(text.to_string());
+    }
     let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
@@ -357,8 +361,8 @@ fn parse_attributes(text: &str) -> Result<Vec<(String, Vec<String>)>, DecodeErro
     if text == "." {
         return Ok(attributes);
     }
-    for attribute in parsing_utils_split(text, ';') {
-        let key_value = parsing_utils_split(attribute, '=');
+    for attribute in parsing_utils_split(text, b';') {
+        let key_value = parsing_utils_split(attribute, b'=');
         if key_value.len() != 2 {
             return Err(DecodeError::Tribble(format!(
                 "Attribute string {text} is invalid"
@@ -366,7 +370,7 @@ fn parse_attributes(text: &str) -> Result<Vec<(String, Vec<String>)>, DecodeErro
         }
         let key = url_decode(java_trim(key_value[0]))?;
         let mut values = Vec::new();
-        for value in parsing_utils_split(java_trim(key_value[1]), ',') {
+        for value in parsing_utils_split(java_trim(key_value[1]), b',') {
             values.push(url_decode(java_trim(value))?);
         }
         match attributes.iter_mut().find(|(k, _)| *k == key) {
@@ -384,7 +388,7 @@ fn java_trim(text: &str) -> &str {
 
 /// `Gff3Codec.parseLine`, and the `Gff3BaseData` it builds.
 fn parse_line(line: &str, current_line: i32) -> Result<Gff3Feature, DecodeError> {
-    let split = parsing_utils_split(line, '\t');
+    let split = parsing_utils_split(line, b'\t');
     if split.len() != 9 {
         return Err(DecodeError::Tribble(format!(
             "Found an invalid number of columns in the given Gff3 file at line + {current_line} - \
@@ -492,7 +496,7 @@ impl<R: BufRead> Lines<R> {
     }
 
     fn text(&self) -> std::borrow::Cow<'_, str> {
-        String::from_utf8_lossy(&self.line)
+        lossy(&self.line)
     }
 }
 
@@ -552,7 +556,7 @@ fn can_decode(store: &File) -> bool {
         }
     }
     let line = lines.text();
-    let fields = parsing_utils_split(&line, '\t');
+    let fields = parsing_utils_split(&line, b'\t');
     if fields.len() != 9 {
         return false;
     }
@@ -784,7 +788,7 @@ fn write_sorted(
     for (n, key) in keys.iter().enumerate() {
         line.resize(key.length, 0);
         store.read_exact_at(&mut line, key.offset)?;
-        let Ok(feature) = parse_line(&String::from_utf8_lossy(&line), 0) else {
+        let Ok(feature) = parse_line(&lossy(&line), 0) else {
             unreachable!("the line decoded when it was first read");
         };
         text.clear();

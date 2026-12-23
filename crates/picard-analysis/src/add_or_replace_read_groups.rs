@@ -135,10 +135,13 @@ fn replace_read_groups(header: &mut SamHeader, opts: &Options) {
 pub fn replace_and_stamp(header: &mut SamHeader, records: &mut [BamRecord], opts: &Options) {
     use rayon::prelude::*;
     replace_read_groups(header, opts);
-    records.par_iter_mut().for_each(|rec| {
-        rec.tags
-            .insert(Tag::new(b"RG"), TagValue::Str(opts.rgid.clone()));
-    });
+    records.par_iter_mut().for_each(|rec| stamp(rec, opts));
+}
+
+/// The `RG` tag every record gets.
+pub fn stamp(record: &mut BamRecord, opts: &Options) {
+    let id = TagValue::Str(opts.rgid.clone());
+    record.tags.insert(Tag::new(b"RG"), id);
 }
 
 /// `AddOrReplaceReadGroups.doWork` up to the write: the reheadered records with the new `RG` tag.

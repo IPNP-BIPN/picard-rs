@@ -112,17 +112,27 @@ pub const NORMALIZATION_HEADER: &str =
 /// One row as the file writes it: the score to four decimal places and nothing quoted.
 pub fn normalization_line(row: &NormalizationRow) -> String {
     format!(
-        "{},{},{},{},{:.4},{},{},{},{}",
+        "{},{},{},{},{},{},{},{},{}",
         row.index,
         row.name,
         row.chromosome,
         row.position,
-        row.gentrain_score,
+        four_decimals(row.gentrain_score),
         row.snp,
         row.illumina_strand,
         row.customer_strand,
         row.normalization_id
     )
+}
+
+/// `{value:.4}`. Ten thousand times a float is a double without rounding, so this rounds as that does.
+fn four_decimals(value: f32) -> String {
+    let scaled = f64::from(value) * 10_000.0;
+    if value.is_sign_negative() || scaled.is_nan() || scaled > 1e15 {
+        return format!("{value:.4}");
+    }
+    let units = scaled.round_ties_even() as u64;
+    format!("{}.{:04}", units / 10_000, units % 10_000)
 }
 
 /// What `CompareGtcFiles` answers a caller: a status rather than a list.
@@ -163,4 +173,23 @@ pub fn compare(fields: &[(&str, Vec<String>, Vec<String>)]) -> Comparison {
         }
     }
     Comparison::Same
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_score_is_written_as_display_writes_it() {
+        let mut random = 5u32;
+        for n in 0..300_000u32 {
+            random = random.wrapping_mul(1664525).wrapping_add(1013904223);
+            let value = match n % 3 {
+                0 => f32::from_bits(random),
+                1 => (random >> 8) as f32 / (1 << 24) as f32,
+                _ => (random >> 20) as f32 / 32.0,
+            };
+            assert_eq!(four_decimals(value), format!("{value:.4}"), "{value:e}");
+        }
+    }
 }

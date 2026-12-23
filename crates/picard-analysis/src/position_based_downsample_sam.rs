@@ -43,6 +43,28 @@ pub struct Coord {
     pub count: i32,
 }
 
+impl Coord {
+    /// Makes room for one more read.
+    pub fn add(&mut self, location: &PhysicalLocation) {
+        self.merge(&Coord {
+            min_x: location.x,
+            min_y: location.y,
+            max_x: location.x,
+            max_y: location.y,
+            count: 1,
+        });
+    }
+
+    /// Makes room for the reads of `other`.
+    pub fn merge(&mut self, other: &Coord) {
+        self.max_x = self.max_x.max(other.max_x);
+        self.min_x = self.min_x.min(other.min_x);
+        self.max_y = self.max_y.max(other.max_y);
+        self.min_y = self.min_y.min(other.min_y);
+        self.count += other.count;
+    }
+}
+
 /// `fillTileMinMaxCoord`: the first pass, which reads every record to learn each tile's extent
 /// and then widens it.
 ///
@@ -55,13 +77,13 @@ pub fn tile_extents(
     let mut tiles: BTreeMap<i16, Coord> = BTreeMap::new();
     for location in locations {
         let location = location.borrow();
-        let coord = tiles.entry(location.tile).or_default();
-        coord.max_x = coord.max_x.max(location.x);
-        coord.min_x = coord.min_x.min(location.x);
-        coord.max_y = coord.max_y.max(location.y);
-        coord.min_y = coord.min_y.min(location.y);
-        coord.count += 1;
+        tiles.entry(location.tile).or_default().add(location);
     }
+    widened(tiles)
+}
+
+/// The second half of [`tile_extents`], for extents that hold every read.
+pub fn widened(mut tiles: BTreeMap<i16, Coord>) -> BTreeMap<i16, Coord> {
     for coord in tiles.values_mut() {
         let span_x = coord.max_x - coord.min_x;
         let span_y = coord.max_y - coord.min_y;
