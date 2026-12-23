@@ -168,8 +168,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
         std::process::exit(1);
     }
-    // `IOUtil.openFileForReading`.
+    // `IOUtil.openFileForReading`, inside the writing block, which closes the dictionary it had begun.
     if std::fs::File::open(&reference).is_err() {
+        std::fs::write(&output, [])?;
+        picard_analysis::cram_output::write_digest(&output)?;
         picard_analysis::metrics_cli::thrown(&format!(
             "htsjdk.samtools.SAMException: Error opening file: {}",
             picard_analysis::fingerprint::reference_path(&reference)

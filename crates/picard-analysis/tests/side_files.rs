@@ -180,3 +180,21 @@ fn a_missing_mate_leaves_whole_fastq_files() {
     assert_eq!(said("LENIENT"), (0, format!("Ignoring {error}")));
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// The dictionary is begun before the reference is opened, and closed when that throws
+/// (CreateSequenceDictionary.java:236-255).
+#[test]
+fn a_missing_reference_leaves_an_empty_dictionary() {
+    let dir = directory("dictionary");
+    let argv = [
+        format!("REFERENCE={}", dir.join("none.fasta").display()),
+        format!("OUTPUT={}", dir.join("none.dict").display()),
+        "CREATE_MD5_FILE=true".to_string(),
+    ];
+    let ran = common::run(env!("CARGO_BIN_EXE_CreateSequenceDictionary"), &argv);
+    assert_eq!(ran.code, 1);
+    let opening = "htsjdk.samtools.SAMException: Error opening file: ";
+    assert!(ran.said.contains(opening), "{}", ran.said);
+    assert_eq!(digested(&dir.join("none.dict")), "");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
