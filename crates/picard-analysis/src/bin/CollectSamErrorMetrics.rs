@@ -331,6 +331,8 @@ fn main() {
                      \"this.vcfFileReader\" is null",
                 );
             }
+            // Its header is read first.
+            picard_analysis::vcf_io::VcfReader::open(path).unwrap_or_else(|e| thrown(&e));
             thrown(&format!(
                 "htsjdk.tribble.TribbleException: An index is required, but none found with \
                  file ending .idx, for input source: file://{path}"

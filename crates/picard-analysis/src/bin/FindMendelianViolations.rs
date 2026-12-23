@@ -411,7 +411,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     // `VariantProcessor` reads the input by interval, so it opens it requiring an index; a VCF
-    // without one is refused before a record is read.
+    // without one is refused once its header is read.
+    let mut vcf = VcfReader::open(&input).unwrap_or_else(|e| die(&e));
     if !std::path::Path::new(&format!("{input}.idx")).exists()
         && !std::path::Path::new(&format!("{input}.tbi")).exists()
     {
@@ -421,7 +422,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
         std::process::exit(1);
     }
-    let mut vcf = VcfReader::open(&input).unwrap_or_else(|e| die(&e));
     let tab_mode =
         arg(&args, "TAB_MODE=").is_some_and(|value| picard_analysis::args::is_true(&value));
     // The input was read whole before the pedigree, so its read failure outranks the pedigree's.

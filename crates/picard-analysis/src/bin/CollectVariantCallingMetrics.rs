@@ -351,7 +351,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     // `VariantProcessor` reads the input by interval, so it opens it requiring an index; a VCF
-    // without one is refused before a record is read.
+    // without one is refused once its header is read.
+    let mut vcf = VcfReader::open(&input).unwrap_or_else(|e| die(&e));
     if !std::path::Path::new(&format!("{input}.idx")).exists()
         && !std::path::Path::new(&format!("{input}.tbi")).exists()
     {
@@ -365,7 +366,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if gvcf {
         // `GvcfMetricAccumulator.setup` refuses a file with more than one sample, and the message
         // is the tool's answer for those rows.
-        let mut vcf = VcfReader::open(&input).unwrap_or_else(|e| die(&e));
         let samples = vcf.file.header.samples.len();
         if samples != 1 {
             vcf.fail(&format!(
@@ -376,7 +376,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Both files are streamed, the input after the known sites it is measured against, and a
     // failure is the one reading them whole in that order gave: the input's first.
-    let mut vcf = VcfReader::open(&input).unwrap_or_else(|e| die(&e));
     let mut known =
         VcfReader::open(&dbsnp).unwrap_or_else(|e| fail_all(std::slice::from_mut(&mut vcf), &e));
     vcf.raw_calls();

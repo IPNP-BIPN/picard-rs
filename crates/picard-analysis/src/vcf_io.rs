@@ -1202,6 +1202,8 @@ pub fn read_path(path: &str) -> Result<LazyVcf, String> {
     if is_bcf(path) {
         return read_bcf_path(path);
     }
+    // Which refuses the header in its own words.
+    VcfReader::open(path)?;
     let text = read_text(path)?;
     read_lazy(&text)
         .map_err(|failure| format!("{}: {}", failure.error.class(), failure.error.message()))
@@ -2314,11 +2316,13 @@ impl VcfReader {
         let file = match read_vcf(&text) {
             Ok(file) => file,
             Err(failure) => {
+                // `TribbleIndexedFeatureReader.readHeader`, whatever the codec threw.
                 return Err(source.resolve(Failure::Parse(format!(
-                    "{}: {}",
-                    failure.error.class(),
-                    failure.error.message()
-                ))))
+                    "htsjdk.tribble.TribbleException$MalformedFeatureFile: Unable to parse header \
+                     with error: {}, for input source: {}",
+                    failure.error.message(),
+                    crate::fingerprint::file_uri(path)
+                ))));
             }
         };
         let samples = &file.header.samples;

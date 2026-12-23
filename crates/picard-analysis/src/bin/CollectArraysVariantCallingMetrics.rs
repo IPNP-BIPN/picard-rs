@@ -351,6 +351,8 @@ fn main() {
             &["The parameter CALL_RATE_PF_THRESHOLD must be > 0 and <= 1.0".to_string()],
         );
     }
+    // The header is read before the index is looked for.
+    let mut vcf = VcfReader::open(&input).unwrap_or_else(|e| thrown(&e));
     if !std::path::Path::new(&format!("{input}.idx")).exists()
         && !std::path::Path::new(&format!("{input}.tbi")).exists()
     {
@@ -359,7 +361,6 @@ fn main() {
             file_uri(&input)
         ));
     }
-    let mut vcf = VcfReader::open(&input).unwrap_or_else(|e| thrown(&e));
     let mut dbsnp = VcfReader::open(&dbsnp_path).unwrap_or_else(|e| {
         vcf.check().unwrap_or_else(|read| thrown(&read));
         thrown(&e)
