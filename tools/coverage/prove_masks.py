@@ -21,20 +21,24 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "fuzz"))
 import run_fuzz  # noqa: E402
 from run_fuzz import run_array  # noqa: E402
 
-# mask: a row of a t=2 array it fires on, and the CPUs each of the two runs gets. The clock moves by
-# itself between them; the order of a HashSet moves with the machine, not with the run.
+# mask: a row of a t=2 array it fires on, and the JVM options of the second run. The clock moves by
+# itself between them. The order of a HashSet of enums is that of their identity hashes, and HotSpot
+# seeds its generator alike in every JVM: two runs on one x86-64 host drew the same (CI run
+# 51478382210), with 1 and with 4 CPUs. So the second takes the JVM's other generator, and what moves is
+# what identity hashes decide.
+OTHER_HASHES = "-XX:+UnlockExperimentalVMOptions -XX:hashCode=0 "
 WITNESSES = {
-    "start-time": ("CollectQualityYieldMetrics", 0, (4, 4)),
-    "line-prefixes": ("ExtractFingerprint", 0, (4, 4)),
-    "error-log-time": ("CompareGtcFiles", 1, (4, 4)),
-    "stderr-frame": ("CheckTerminatorBlock", 0, (4, 4)),
-    "hashset-order": ("CollectInsertSizeMetrics", 1, (1, 4)),
+    "start-time": ("CollectQualityYieldMetrics", 0, ""),
+    "line-prefixes": ("ExtractFingerprint", 0, ""),
+    "error-log-time": ("CompareGtcFiles", 1, ""),
+    "stderr-frame": ("CheckTerminatorBlock", 0, ""),
+    "hashset-order": ("CollectInsertSizeMetrics", 1, OTHER_HASHES),
 }
 
 
 def answers(rule, masked, workdir, fixtures):
     """The witness of `rule` run twice: both answers, read with the mask or with every other one."""
-    tool, number, cpus = WITNESSES[rule]
+    tool, number, second = WITNESSES[rule]
     array = json.loads((run_array.ARRAYS / f"{tool}.t2.json").read_text())
     row = next(r for r in array["array"] if r["row"] == number)
     args = run_array.row_arguments(row, array["excluded"])
@@ -43,9 +47,9 @@ def answers(rule, masked, workdir, fixtures):
     if not masked and rule == "stderr-frame":
         taken_off["STDERR_FRAME"] = re.compile(r"(?!)")
     told = []
-    for count in cpus:
+    for java_options in ("", second):
         def on(argv, *rest, **options):
-            return run([*argv[:2], f"--cpus={count}", *argv[2:]], *rest, **options)
+            return run([*argv[:-1], argv[-1].replace("java -jar", f"java {java_options}-jar", 1)], *rest, **options)
 
         with mock.patch.multiple(run_array, run_captured=on, **taken_off):
             told.append(run_fuzz.both_sides(tool, args, None, workdir, fixtures, run_fuzz.coverage_entry(tool))[0])
