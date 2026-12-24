@@ -222,8 +222,6 @@ def coverage_job(manifest):
         f"{' --stdout' if t.get('output') == 'stdout' else ''}"
         f"{' --stderr' if t.get('output') == 'stderr' else ''}"
         f"{''.join(f' --strip-line-prefix={p!r}' for p in t.get('strip_line_prefixes', []))}"
-        # A tool that stamps a @PG carrying its command line: see run_array.py.
-        f"{' --strip-program-records' if t.get('strip_program_records') else ''}"
         # A tool whose exit code says what it FOUND rather than that it failed.
         f"{' --exit-code-is-a-result' if t.get('exit_code_is_a_result') else ''}"
         # A tool that writes `<OUTPUT>.<suffix>` rather than the file it was given.
@@ -287,6 +285,9 @@ def coverage_job(manifest):
           python3 tools/coverage/measure.py {logs}{pending_flags} \\
             --out tools/coverage/measured.json \\
             --pending-out tools/coverage/pending/measured.json
+
+      - name: What a mask takes off, Picard itself does not reproduce
+        run: python3 tools/coverage/prove_masks.py --fixtures-dir /tmp/corpus
 
       - name: The committed measurement still holds
         # The corpus and the measurement are goldens like any other: produced here, committed, and

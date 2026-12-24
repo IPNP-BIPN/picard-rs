@@ -263,10 +263,11 @@ pub fn accumulate(site: &Site, trio: &Trio, options: &Options, metrics: &mut Met
     let child = &site.child;
 
     // A genotype with a non-SNP allele, or one with no reference allele of its own, takes the
-    // whole trio out of the count.
+    // whole trio out of the count. So does a no-call, whose alleles have no base, even that of the
+    // parent a haploid child has nothing from (MendelianViolationDetector.java:126).
     let reference_is_a_base = site.alleles[0].len() == 1;
     for genotype in [mother, father, child] {
-        if genotype.is_het_non_ref() {
+        if genotype.is_het_non_ref() || genotype.is_no_call() {
             return Outcome::Skipped;
         }
         let all_bases = genotype

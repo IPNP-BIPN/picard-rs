@@ -13,6 +13,7 @@ use picard_analysis::barcode_extractor::{finalize, parse_input_file, Distance, E
 use picard_analysis::illumina_files::{parse_read_structure, SegmentKind};
 use picard_analysis::illumina_reader::{eamss, Run};
 use picard_analysis::metrics_cli::{refuse_validation, thrown, Args};
+use picard_analysis::vcf_io::log_error;
 
 const TOOL: &str = "ExtractIlluminaBarcodes";
 
@@ -141,15 +142,32 @@ fn main() {
     for (at, (k, _)) in declared.iter().enumerate() {
         declared_at.entry(k.clone()).or_insert(at);
     }
+    // `PerTileBarcodeExtractor.run` keeps a tile's exception to itself and the other tiles go on
+    // (ExtractIlluminaBarcodes.java:388); the run then ends without its metrics (:216).
+    let mut failed = false;
+    let mut fail = |tile: i32, exception: &str| {
+        log_error(TOOL, &format!("Error processing tile {tile}"));
+        eprintln!("{exception}");
+        failed = true;
+    };
     // `doWork` keeps one list of tile extractors across the lanes and submits the WHOLE list after
     // each lane, so a lane's tiles run once for every lane from it to the last. Each run counts
     // into the same extractor's metrics, and writes the same barcode file again.
     for (k, &lane) in lanes.iter().enumerate() {
         let times = (lanes.len() - k) as i64;
-        let run = Run::new(&basecalls, lane);
-        let tiles = run.available_tiles().unwrap_or_else(|e| thrown(&e));
-        for tile in tiles {
-            let clusters = run.tile(tile, &reads, 2).unwrap_or_else(|e| thrown(&e));
+        let mut wanted = vec!["BaseCalls", "PF"];
+        if minimum > 0 {
+            wanted.push("QualityScores");
+        }
+        let run = Run::new(&basecalls, lane, &wanted, &basecalls).unwrap_or_else(|e| thrown(&e));
+        for &tile in &run.tiles {
+            let clusters = match run.tile(tile, &reads, 2) {
+                Ok(clusters) => clusters,
+                Err(e) => {
+                    fail(tile, &e);
+                    continue;
+                }
+            };
             let mut text = String::new();
             for i in 0..clusters.len() {
                 let c = clusters.cluster(i);
@@ -157,13 +175,16 @@ fn main() {
                     .iter()
                     .map(|i| c.reads[*i].0.clone())
                     .collect();
-                // The provider runs EAMSS over every read it hands out, the barcode reads included.
+                // The provider of a `.bcl` run runs EAMSS over every read it hands out, the barcode
+                // reads included.
                 let quals: Vec<Vec<u8>> = barcode_reads
                     .iter()
                     .map(|i| {
                         let (bases, quals) = &c.reads[*i];
                         let mut quals = quals.clone();
-                        eamss(bases, &mut quals);
+                        if clusters.masks_qualities() {
+                            eamss(bases, &mut quals);
+                        }
                         quals
                     })
                     .collect();
@@ -218,10 +239,21 @@ fn main() {
             } else {
                 std::fs::write(&path, text)
             };
-            if let Err(e) = written {
-                thrown(&format!("htsjdk.samtools.SAMException: {e}"));
+            if written.is_err() {
+                let uri = picard_analysis::java_writer::bam_filename(&path.display().to_string());
+                fail(
+                    tile,
+                    &format!("htsjdk.samtools.SAMException: Error opening file for writing: {uri}"),
+                );
             }
         }
+    }
+    if failed {
+        log_error(
+            TOOL,
+            "Abandoning metrics calculation because one or more PerTileBarcodeExtractors failed.",
+        );
+        std::process::exit(4);
     }
     finalize(&mut metrics, &mut no_match);
     let mut file = MetricsFile::new();

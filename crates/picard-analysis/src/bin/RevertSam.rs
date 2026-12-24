@@ -9,15 +9,21 @@
 //! the usage block rather than throwing; the other two are `PicardException`s thrown from
 //! `doWork`, one before any record is read and one after the whole file has been written.
 
+use std::collections::BTreeMap;
+use std::sync::Mutex;
+
 use htsjdk_bam::record::BamRecord;
 use picard_analysis::args::arg;
 use picard_analysis::bam_stream::AsRead;
 use picard_analysis::revert_sam::{
-    revert_header, revert_primary, sort_before_writing, Options, RevertError, Sanitizer, SortOrder,
+    hard_clips_unreadable, revert_header, revert_primary, sort_before_writing, Options,
+    RevertError, Sanitizer, SortOrder,
 };
 use picard_analysis::rewrite::Put;
 use picard_analysis::sort_sam::{sorting_args, Sorting};
-use picard_analysis::stream_output::Output;
+use picard_analysis::stream_output::{
+    assert_directory_is_writable, check_file_is_readable, check_file_is_writable, Output,
+};
 
 /// A collection argument as Barclay builds it: the default, each value appended, `null` emptying it.
 fn collection(args: &[String], keys: &[&str], default: Vec<String>, set: bool) -> Vec<String> {
@@ -99,6 +105,39 @@ fn thrown(message: &str) -> ! {
     std::process::exit(1);
 }
 
+/// `hardClippingWarnCounter`: the warnings of the hard clips that could not be read, which come in the
+/// file's order once all of it is reverted, whatever thread met them and however the run ends.
+#[derive(Default)]
+struct Unreadable(Mutex<BTreeMap<u64, String>>);
+
+impl Unreadable {
+    const MOST: usize = 100;
+
+    fn note(&self, number: u64, name: &str) {
+        let mut names = self.0.lock().expect("no thread has failed");
+        names.insert(number, name.to_string());
+        if names.len() > Unreadable::MOST {
+            names.pop_last();
+        }
+    }
+}
+
+impl Drop for Unreadable {
+    fn drop(&mut self) {
+        let names = self
+            .0
+            .get_mut()
+            .unwrap_or_else(|failed| failed.into_inner());
+        let warn = |said: &str| picard_analysis::vcf_io::log("WARNING", "RevertSam", said);
+        for name in names.values() {
+            warn(&format!("Problem with tag XB or XQ, in read {name}"));
+        }
+        if names.len() == Unreadable::MOST {
+            warn("No more such warnings will be issued, even if problem persists.");
+        }
+    }
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     picard_analysis::argument_check::check("RevertSam");
     picard_analysis::output::install();
@@ -117,16 +156,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some("coordinate") => SortOrder::Coordinate,
         Some(other) => return Err(format!("unknown SORT_ORDER: {other}").into()),
     };
-    // Barclay's own checks come first: OUTPUT and OUTPUT_MAP exclude each other, and OUTPUT is
-    // required unless OUTPUT_MAP is given.
-    if output.is_some() && output_map.is_some() {
-        eprintln!("Argument 'OUTPUT' cannot be used in conjunction with argument(s) OUTPUT_MAP");
-        std::process::exit(1);
-    }
-    if output.is_none() && output_map.is_none() {
-        eprintln!("Argument OUTPUT was missing: Argument 'OUTPUT' is required unless one of {{[OUTPUT_MAP]}} are provided");
-        std::process::exit(1);
-    }
     let (clear, reverse, complement) = picard_analysis::revert_sam::default_tags();
     let options = Options {
         sort_order,
@@ -150,9 +179,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ),
     };
 
-    // Barclay validates the command line before the tool is constructed, prints the usage, and
-    // then every message it collected. The harness records that trailing block, so the messages
-    // are printed here in the same order and nothing else is written.
+    // `customCommandLineValidation`.
     let errors = validation(
         &options,
         by_read_group,
@@ -160,10 +187,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         output_map.as_deref(),
     );
     if !errors.is_empty() {
-        for message in &errors {
-            eprintln!("{message}");
-        }
-        std::process::exit(1);
+        picard_analysis::metrics_cli::refuse_validation("RevertSam", &errors);
     }
 
     if let Some(stringency) = arg(&args, "VALIDATION_STRINGENCY=") {
@@ -172,6 +196,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
+    check_file_is_readable(&input).unwrap_or_else(|e| picard_analysis::metrics_cli::thrown(&e));
+    if let Some(output) = &output {
+        if by_read_group {
+            assert_directory_is_writable(output);
+        } else {
+            check_file_is_writable(output)
+                .unwrap_or_else(|e| picard_analysis::metrics_cli::thrown(&e));
+        }
+    }
     let (mut header, records) = picard_analysis::bam_stream::Input::open(&input)?.into_parts();
 
     // `validateHeaderOverrides`: an override needs every read group to agree on the field.
@@ -253,8 +286,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // tool throws. Writing before the exit is not tidiness: a row that stopped short of the write
     // would differ from the reference on the file as well as on the message.
     let out_header = revert_header(&header, &options);
+    let unreadable = Unreadable::default();
+    let revert_one = |number: u64, record: BamRecord| {
+        if hard_clips_unreadable(&record, &options) {
+            unreadable.note(number, &record.read_name);
+        }
+        revert_primary(record, &options)
+    };
     let revert = |_: &mut (), read: &mut AsRead, out: &mut dyn Put| {
-        revert_primary(read.take_whole(), &options).map_or(Ok(()), |record| out.put(&record))
+        let reverted = revert_one(read.number, read.take_whole());
+        reverted.map_or(Ok(()), |record| out.put(&record))
     };
     // The writer sorts what it is not handed presorted, through a SortingCollection, and every
     // record is read before the output is created.
@@ -280,7 +321,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 out.pour(records, true, (), revert)?;
                 return out.finish_create_index();
             }
-            None => Box::new(records.filter_map(|record| revert_primary(record, &options).map(Ok))),
+            None => {
+                let mut numbers = 0..;
+                let numbered = move |record| (numbers.next().expect("no end"), record);
+                let reverted = records.map(numbered);
+                Box::new(reverted.filter_map(|(number, record)| revert_one(number, record).map(Ok)))
+            }
         };
 
     // `OUTPUT_BY_READGROUP`: a writer per read group, each with the single header's fields and its
@@ -326,6 +372,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     for (_, out) in outs {
         out.finish_create_index()?;
     }
+    drop(unreadable);
     if let Some(error) = error {
         eprintln!(
             "Exception in thread \"main\" {}: {}",

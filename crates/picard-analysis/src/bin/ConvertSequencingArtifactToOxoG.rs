@@ -20,6 +20,7 @@ use picard_analysis::convert_artifact_to_oxog::{
 };
 use picard_analysis::java_hash_map::JavaHashMap;
 use picard_analysis::metrics_cli::{fail, refuse_validation, thrown, Args};
+use picard_analysis::stream_output::{check_file_is_readable, check_file_is_writable};
 
 const TOOL: &str = "ConvertSequencingArtifactToOxoG";
 
@@ -175,6 +176,11 @@ fn main() {
         oxog_out.expect("set"),
     );
 
+    // `doWork` checks the files before it opens one.
+    check_file_is_readable(&pre_adapter_in)
+        .and_then(|()| check_file_is_readable(&bait_bias_in))
+        .and_then(|()| check_file_is_writable(&oxog_out))
+        .unwrap_or_else(|e| thrown(&e));
     let pre_rows = read_beans(&pre_adapter_in);
     let bait_rows = read_beans(&bait_bias_in);
 

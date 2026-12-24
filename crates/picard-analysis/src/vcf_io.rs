@@ -1202,6 +1202,8 @@ pub fn read_path(path: &str) -> Result<LazyVcf, String> {
     if is_bcf(path) {
         return read_bcf_path(path);
     }
+    // Which refuses the header in its own words.
+    VcfReader::open(path)?;
     let text = read_text(path)?;
     read_lazy(&text)
         .map_err(|failure| format!("{}: {}", failure.error.class(), failure.error.message()))
@@ -1282,9 +1284,9 @@ const AHEAD_BYTES: usize = 4 << 20;
 
 /// The input's lines, `\n` included, inflated when the file is gzip.
 enum Lines {
-    Plain(std::io::BufReader<std::fs::File>),
+    Plain(Box<dyn std::io::BufRead + Send>),
     Bgzf {
-        reader: htsjdk_bgzf::BgzfReader<std::io::BufReader<std::fs::File>>,
+        reader: Box<htsjdk_bgzf::BgzfReader<std::io::BufReader<std::fs::File>>>,
         block: Vec<u8>,
         at: usize,
     },
@@ -1315,14 +1317,21 @@ impl Lines {
         use std::io::BufRead;
 
         let mut reader = std::io::BufReader::with_capacity(BUFFER_SIZE, std::fs::File::open(path)?);
-        Ok(if reader.fill_buf()?.starts_with(&[0x1f, 0x8b]) {
+        let head = reader.fill_buf()?;
+        let (gzip, extra) = (head.starts_with(&[0x1f, 0x8b]), head.get(3).copied());
+        Ok(if gzip && extra.is_some_and(|flags| flags & 4 == 0) {
+            // No extra field, so no BGZF: `gzip`'s own, one stream.
+            let inflated = flate2::bufread::MultiGzDecoder::new(reader);
+            let inflated = std::io::BufReader::with_capacity(BUFFER_SIZE, inflated);
+            Lines::Plain(Box::new(inflated))
+        } else if gzip {
             Lines::Bgzf {
-                reader: htsjdk_bgzf::BgzfReader::new(reader),
+                reader: Box::new(htsjdk_bgzf::BgzfReader::new(reader)),
                 block: Vec::new(),
                 at: 0,
             }
         } else {
-            Lines::Plain(reader)
+            Lines::Plain(Box::new(reader))
         })
     }
 
@@ -2314,11 +2323,13 @@ impl VcfReader {
         let file = match read_vcf(&text) {
             Ok(file) => file,
             Err(failure) => {
+                // `TribbleIndexedFeatureReader.readHeader`, whatever the codec threw.
                 return Err(source.resolve(Failure::Parse(format!(
-                    "{}: {}",
-                    failure.error.class(),
-                    failure.error.message()
-                ))))
+                    "htsjdk.tribble.TribbleException$MalformedFeatureFile: Unable to parse header \
+                     with error: {}, for input source: {}",
+                    failure.error.message(),
+                    crate::fingerprint::file_uri(path)
+                ))));
             }
         };
         let samples = &file.header.samples;
@@ -2546,12 +2557,12 @@ pub fn fail_all(files: &mut [VcfReader], exception: &str) -> ! {
 /// `FileExtensions.VCF_LIST`: what `IOUtil.unrollPaths` takes as a variant file rather than a list.
 pub const VCF_LIST: [&str; 4] = [".vcf", ".vcf.gz", ".vcf.bgz", ".bcf"];
 
-/// `IOUtil.unrollPaths(paths, VCF_LIST)`: a path whose file name ends in a VCF extension is itself,
-/// and any other is read as a list of paths, one per non-blank trimmed line, recursively.
+/// `IOUtil.unrollPaths`: a path whose file name ends in one of `extensions` is itself, and any other
+/// is read as a list of paths, one per non-blank trimmed line, recursively.
 ///
 /// The Java walks a stack and reverses what it collected, which is the input order, lists
 /// expanded in place.
-pub fn unroll_paths(inputs: &[String]) -> Result<Vec<String>, String> {
+pub fn unroll_paths(inputs: &[String], extensions: &[&str]) -> Result<Vec<String>, String> {
     let mut stack: Vec<String> = inputs.to_vec();
     let mut output: Vec<String> = Vec::new();
     while let Some(path) = stack.pop() {
@@ -2559,22 +2570,21 @@ pub fn unroll_paths(inputs: &[String]) -> Result<Vec<String>, String> {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        if VCF_LIST.iter().any(|ext| name.ends_with(ext)) {
+        if extensions.iter().any(|ext| name.ends_with(ext)) {
             output.push(path);
             continue;
         }
         let text = std::fs::read_to_string(&path).map_err(|_| {
-            let absolute = std::path::absolute(&path).unwrap_or_else(|_| path.clone().into());
             format!(
-                "java.lang.IllegalArgumentException: had trouble reading from file://{}",
-                absolute.display()
+                "java.lang.IllegalArgumentException: had trouble reading from {}",
+                crate::fingerprint::file_uri(&path)
             )
         })?;
         stack.extend(
             text.lines()
                 .map(str::trim)
                 .filter(|l| !l.is_empty())
-                .map(str::to_string),
+                .map(crate::fingerprint::host_path),
         );
     }
     output.reverse();
@@ -2607,6 +2617,11 @@ pub fn log_error(tool: &str, message: &str) {
 
 /// The same line at another of `Log.LogLevel`'s levels, named as the enum names it (`WARNING`).
 pub fn log(level: &str, tool: &str, message: &str) {
+    eprintln!("{}", log_line(level, tool, message));
+}
+
+/// What [`log`] prints, without the line's end.
+pub fn log_line(level: &str, tool: &str, message: &str) -> String {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
@@ -2622,12 +2637,12 @@ pub fn log(level: &str, tool: &str, message: &str) {
     let day = doy - (153 * mp + 2) / 5 + 1;
     let month = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = yoe + era * 400 + i64::from(month <= 2);
-    eprintln!(
+    format!(
         "{level}\t{year:04}-{month:02}-{day:02} {:02}:{:02}:{:02}\t{tool}\t{message}",
         seconds / 3_600,
         seconds % 3_600 / 60,
         seconds % 60
-    );
+    )
 }
 
 /// Print the line the JVM prints for an uncaught exception, and exit the way it does.

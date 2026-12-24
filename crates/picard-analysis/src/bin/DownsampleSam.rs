@@ -38,14 +38,35 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map(|v| v.parse())
         .transpose()?
         .unwrap_or(1.0);
+    // `customCommandLineValidation`, which lets a NaN through.
+    if !(0.0..=1.0).contains(&probability) && !probability.is_nan() {
+        let message = format!(
+            "Downsampling requires 0<=PROBABILITY<=1. Found invalid value: {}",
+            jmath::to_string::double_to_string(probability)
+        );
+        picard_analysis::metrics_cli::refuse_validation("DownsampleSam", &[message]);
+    }
     let accuracy: f64 = arg(&args, "ACCURACY=")
         .map(|v| v.parse())
         .transpose()?
         .unwrap_or(0.0001);
-    let seed: i32 = arg(&args, "RANDOM_SEED=")
-        .map(|v| v.parse())
-        .transpose()?
-        .unwrap_or(DEFAULT_SEED);
+    let seed: i32 = match args.iter().find_map(|a| a.strip_prefix("RANDOM_SEED=")) {
+        None => DEFAULT_SEED,
+        // `new Random().nextInt()` for a null seed: another subset at every run, by design.
+        Some("null") => {
+            let seed = std::hash::BuildHasher::hash_one(&std::hash::RandomState::new(), 0) as i32;
+            picard_analysis::vcf_io::log(
+                "WARNING",
+                "DownsampleSam",
+                &format!(
+                    "Drawing a random seed because RANDOM_SEED was not set. Set RANDOM_SEED to \
+                     {seed} to reproduce these results in the future."
+                ),
+            );
+            seed
+        }
+        Some(seed) => seed.parse()?,
+    };
     let metrics_file = arg(&args, "METRICS_FILE=");
 
     // `SamReaderFactory` at LENIENT for a SAM; a BAM's records are validated as they are read.

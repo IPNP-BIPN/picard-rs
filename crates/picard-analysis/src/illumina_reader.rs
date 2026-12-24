@@ -1,15 +1,24 @@
 //! The clusters of an Illumina run, as `picard.illumina.parser.IlluminaDataProvider` hands them
-//! out for a per-tile `.bcl` run: per tile, per cluster, the bases and qualities of each output
-//! read, the filter's verdict and the position.
+//! out for a per-tile `.bcl` run, and `NewIlluminaDataProvider` for a NovaSeq's `.cbcl` files: per
+//! tile, per cluster, the bases and qualities of each output read, the filter's verdict and the
+//! position.
 //!
 //! Ported from `picard.illumina.parser.IlluminaDataProviderFactory`, `IlluminaDataProvider`,
-//! `BclParser`, `BaseBclReader`, `FilterParser`, `LocsFileReader` and
-//! `BclQualityEvaluationStrategy` at tag 3.4.0. A basecall byte's low two bits are the base and
-//! its high six the quality, a byte of zero is a no-call (`N`), and every quality is raised to at
-//! least `minimum_quality` (Illumina's alleged minimum, two). A position is
+//! `NewIlluminaDataProvider`, `BclParser`, `BaseBclReader`, `CbclReader`, `FilterParser`,
+//! `LocsFileReader` and `BclQualityEvaluationStrategy` at tag 3.5.0. A basecall byte's low two bits
+//! are the base and its high six the quality, a byte of zero is a no-call (`N`), and every quality
+//! is raised to at least `minimum_quality` (Illumina's alleged minimum, two). A position is
 //! `Math.round(coordinate * 10 + 1000)` in float arithmetic.
+//!
+//! The multi-tile layout (a NextSeq's `<cycle>.bcl.bgzf`) is not read: such a lane is refused as
+//! one without base calls.
 
-use crate::illumina_dir::{long_lane, per_tile_files, Layout, PerTilePerCycle};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use crate::illumina_dir::{
+    cbcl_files, long_lane, per_tile_files, CbclFiles, Layout, PerTilePerCycle,
+};
 
 /// One cluster.
 #[derive(Debug, Clone)]
@@ -47,6 +56,28 @@ fn read(path: &std::path::Path) -> Result<Vec<u8>, String> {
             path.display()
         )
     })
+}
+
+/// The file's bytes, inflated when its name ends in `.gz`, as `BclReader` and `IOUtil` open it.
+pub fn inflated(path: &std::path::Path) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    let bytes = read(path)?;
+    // shortcut: `IOUtil` also opens a `.bz2`, which nothing here writes; add a decoder if a run has
+    // one.
+    if path.extension().is_some_and(|e| e == "bz2") {
+        return Err(format!("picard-rs does not read bzip2: {}", path.display()));
+    }
+    if path.extension().is_none_or(|e| e != "gz") {
+        return Ok(bytes);
+    }
+    let mut out = Vec::new();
+    match flate2::read::MultiGzDecoder::new(&bytes[..]).read_to_end(&mut out) {
+        Ok(_) => Ok(out),
+        Err(e) => Err(format!(
+            "htsjdk.samtools.util.RuntimeIOException: Error reading {}: {e}",
+            path.display()
+        )),
+    }
 }
 
 /// `MMapBackedIteratorFactory`'s header check and `assertTotalElementsEqual`.
@@ -108,7 +139,7 @@ fn filter(path: &std::path::Path) -> Result<Vec<bool>, String> {
 }
 
 /// `LocsFileReader`: a one, a float 1.0, a count, and a pair of floats per cluster.
-fn locs(path: &std::path::Path) -> Result<Vec<(f32, f32)>, String> {
+pub fn locs(path: &std::path::Path) -> Result<Vec<(f32, f32)>, String> {
     let bytes = read(path)?;
     if bytes.len() < 12 {
         return elements(&bytes, 12, 4, 0, path).map(|_| Vec::new());
@@ -188,7 +219,7 @@ fn clocs(path: &std::path::Path) -> Result<Vec<(f32, f32)>, String> {
 
 /// `PosFileReader`: a whitespace-separated x and y per line, neither negative.
 fn pos(path: &std::path::Path) -> Result<Vec<(f32, f32)>, String> {
-    let text = String::from_utf8_lossy(&read(path)?).into_owned();
+    let text = String::from_utf8_lossy(&inflated(path)?).into_owned();
     let mut out = Vec::new();
     for (number, line) in text.lines().enumerate() {
         let values: Vec<&str> = line.split_whitespace().collect();
@@ -232,71 +263,143 @@ fn no_file(tile: i32, files: &std::collections::BTreeMap<i32, std::path::PathBuf
     )
 }
 
-/// A run directory's per-tile files for one lane.
+/// Reads a file of positions: [`locs`], [`clocs`] or [`pos`].
+type ReadPositions = fn(&Path) -> Result<Vec<(f32, f32)>, String>;
+
+/// A lane as `IlluminaDataProviderFactory` opens it: of each data type asked for, the files of the
+/// first format in `DATA_TYPE_TO_PREFERRED_FORMATS` that the lane has files of.
 pub struct Run {
-    pub layout: Layout,
-    pub lane: i32,
-    pub bcl: PerTilePerCycle,
+    layout: Layout,
+    bcl: PerTilePerCycle,
+    cbcl: CbclFiles,
+    filters: BTreeMap<i32, PathBuf>,
+    positions: BTreeMap<i32, PathBuf>,
+    read_positions: ReadPositions,
+    /// `getAvailableTiles`.
+    pub tiles: Vec<i32>,
 }
 
 impl Run {
-    pub fn new(basecalls: &std::path::Path, lane: i32) -> Run {
+    /// The factory's constructor. `wanted` holds names of `IlluminaDataType`; `barcodes` is where
+    /// `Barcodes` are read from.
+    pub fn new(
+        basecalls: &Path,
+        lane: i32,
+        wanted: &[&str],
+        barcodes: &Path,
+    ) -> Result<Run, String> {
         let layout = Layout::new(basecalls);
-        let bcl = PerTilePerCycle::new(".bcl", &basecalls.join(long_lane(lane)), lane);
-        Run { layout, lane, bcl }
-    }
+        let calls_dir = basecalls.join(long_lane(lane));
+        let places_dir = layout.intensities.join(long_lane(lane));
+        let asks = |kind: &str| wanted.contains(&kind);
+        // The formats chosen, in `SupportedIlluminaFormat` order: the extension, and the tiles, but
+        // for a format that does not say which it has (`checkTileCount`).
+        let mut formats: Vec<(&str, Option<Vec<i32>>)> = Vec::new();
+        let mut unmatched: Vec<&str> = Vec::new();
 
-    /// `IlluminaDataProviderFactory`'s first refusal: the data types of `wanted` that no file
-    /// format of the lane provides (`findUnmatchedTypes`), `Barcodes` read from `barcodes`. Picard
-    /// prints them from a `HashSet`, in an order its identity hashes decide; the comparison takes
-    /// the list as a set, so these come in `wanted`'s order.
-    pub fn unmatched(&self, wanted: &[&'static str], barcodes: &std::path::Path) -> Option<String> {
-        let intensities_lane = self.layout.intensities.join(long_lane(self.lane));
-        let missing = |kind: &str| match kind {
-            "BaseCalls" | "QualityScores" => self.bcl.files.is_empty(),
-            "PF" => per_tile_files(
-                &self.layout.basecalls.join(long_lane(self.lane)),
-                self.lane,
-                ".filter",
-            )
-            .is_empty(),
-            "Position" => {
-                per_tile_files(&intensities_lane, self.lane, ".locs").is_empty()
-                    && !self.layout.intensities.join("s.locs").exists()
-                    && per_tile_files(&intensities_lane, self.lane, ".clocs").is_empty()
-                    && per_tile_files(&self.layout.intensities, self.lane, "_pos.txt").is_empty()
-            }
-            "Barcodes" => !has_barcode_files(barcodes, self.lane),
-            _ => false,
+        let cbcl = cbcl_files(&calls_dir, lane);
+        let mut bcl = PerTilePerCycle {
+            extension: ".bcl".to_string(),
+            base: calls_dir.clone(),
+            files: BTreeMap::new(),
         };
-        let unmatched: Vec<&str> = wanted.iter().copied().filter(|k| missing(k)).collect();
-        (!unmatched.is_empty()).then(|| {
-            format!(
+        if asks("BaseCalls") || asks("QualityScores") {
+            bcl = PerTilePerCycle::bcl(&calls_dir, lane)?;
+            if bcl.files_available() {
+                let mut tiles: Vec<i32> =
+                    bcl.files.values().flat_map(|m| m.keys().copied()).collect();
+                tiles.sort_unstable();
+                tiles.dedup();
+                formats.push((&bcl.extension, Some(tiles)));
+            } else if !cbcl.is_empty() {
+                formats.push((".cbcl", None));
+            } else {
+                unmatched.extend(["BaseCalls", "QualityScores"]);
+            }
+        }
+
+        let tile_locs = per_tile_files(&places_dir, lane, ".locs");
+        let run_locs = Some(layout.intensities.join("s.locs")).filter(|path| path.exists());
+        let tile_clocs = per_tile_files(&places_dir, lane, ".clocs");
+        let mut positions = per_tile_files(&layout.intensities, lane, "_pos.txt");
+        let mut read_positions: ReadPositions = pos;
+        if asks("Position") {
+            if run_locs.is_some() || !tile_locs.is_empty() {
+                let named = tile_locs.keys().copied().collect();
+                formats.push((".locs", run_locs.is_none().then_some(named)));
+                (positions, read_positions) = (tile_locs, locs);
+            } else if !tile_clocs.is_empty() {
+                formats.push((".clocs", Some(tile_clocs.keys().copied().collect())));
+                (positions, read_positions) = (tile_clocs, clocs);
+            } else if !positions.is_empty() {
+                formats.push(("_pos.txt", Some(positions.keys().copied().collect())));
+            } else {
+                unmatched.push("Position");
+            }
+        } else {
+            positions.clear();
+        }
+
+        let filters = per_tile_files(&calls_dir, lane, ".filter");
+        if asks("PF") {
+            match filters.is_empty() {
+                true => unmatched.push("PF"),
+                false => formats.push((".filter", Some(filters.keys().copied().collect()))),
+            }
+        }
+        if asks("Barcodes") {
+            let files = per_tile_files(barcodes, lane, "_barcode.txt");
+            match files.is_empty() {
+                true => unmatched.push("Barcodes"),
+                false => formats.push(("_barcode.txt", Some(files.keys().copied().collect()))),
+            }
+        }
+        // `findUnmatchedTypes`, in the order asked for: Picard's is that of a `HashSet` of enums,
+        // which their identity hashes decide.
+        if !unmatched.is_empty() {
+            let unmatched: Vec<&str> = (wanted.iter().copied())
+                .filter(|kind| unmatched.contains(kind))
+                .collect();
+            return Err(format!(
                 "picard.PicardException: Could not find a format with available files for the following data types: {}",
                 unmatched.join(", ")
-            )
-        })
-    }
-
-    /// `getAvailableTiles`: the tiles the BCLs cover, in `TILE_NUMBER_COMPARATOR` order (by
-    /// number).
-    pub fn available_tiles(&self) -> Result<Vec<i32>, String> {
-        let mut tiles: Vec<i32> = self
-            .bcl
-            .files
-            .values()
-            .flat_map(|m| m.keys().copied())
-            .collect();
-        tiles.sort_unstable();
-        tiles.dedup();
-        if tiles.is_empty() {
-            return Err(format!(
-                "picard.PicardException: No available tiles were found, make sure that {} has a lane {}",
-                crate::fingerprint::reference_path(&self.layout.basecalls.display().to_string()),
-                self.lane
             ));
         }
-        Ok(tiles)
+
+        // `getActualTiles`, then the sort by `TILE_NUMBER_COMPARATOR`.
+        let mut counted = formats.iter().filter_map(|(_, tiles)| tiles.as_ref());
+        let mut tiles = counted.next().cloned().unwrap_or_default();
+        if counted.any(|other| *other != tiles) {
+            let summary = |(extension, tiles): &(&str, Option<Vec<i32>>)| {
+                let tiles: Vec<String> = tiles.iter().flatten().map(i32::to_string).collect();
+                format!("{extension}({})", tiles.join(", "))
+            };
+            let all: Vec<String> = formats[..1].iter().chain(&formats).map(summary).collect();
+            return Err(format!(
+                "picard.PicardException: Formats do not have the same number of tiles! {}",
+                all.join(", ")
+            ));
+        }
+        if tiles.is_empty() {
+            return Err(format!(
+                "picard.PicardException: No available tiles were found, make sure that {} has a lane {lane}",
+                crate::fingerprint::reference_path(&basecalls.display().to_string()),
+            ));
+        }
+        tiles.sort_by(crate::basecalls_converter::tile_order);
+        // `setTilesForPerRunFile`: the run's one `s.locs` stands for every tile.
+        if let (Some(run_locs), true) = (run_locs, asks("Position")) {
+            positions = tiles.iter().map(|tile| (*tile, run_locs.clone())).collect();
+        }
+        Ok(Run {
+            layout,
+            bcl,
+            cbcl,
+            filters,
+            positions,
+            read_positions,
+            tiles,
+        })
     }
 
     /// `makeDataProvider(tile)` drained: every cluster of the tile, `reads` being each output
@@ -314,6 +417,9 @@ impl Run {
     /// `makeDataProvider(tile)`: the tile's files read, its clusters decoded one at a time by
     /// [`Tile::cluster`].
     pub fn tile(&self, tile: i32, reads: &[Vec<i32>], minimum_quality: u8) -> Result<Tile, String> {
+        if !self.cbcl.is_empty() {
+            return self.cbcl_tile(tile, reads);
+        }
         let cycles: Vec<i32> = reads.iter().flatten().copied().collect();
         let available = self.bcl.files.len();
         if cycles.iter().any(|c| !self.bcl.files.contains_key(c)) {
@@ -324,12 +430,11 @@ impl Run {
         }
         // `CycleIlluminaFileMap.assertValid`, which counts the tiles of the lowest cycle alone.
         if let Some(first) = cycles.iter().min().and_then(|c| self.bcl.files.get(c)) {
-            let tiles = self.available_tiles()?;
-            let found = tiles.iter().filter(|t| first.contains_key(t)).count();
-            if found != tiles.len() {
+            let found = self.tiles.iter().filter(|t| first.contains_key(t)).count();
+            if found != self.tiles.len() {
                 return Err(format!(
                     "picard.PicardException: Expected CycledIlluminaFileMap to contain {} tiles but only {found} were found!",
-                    tiles.len()
+                    self.tiles.len()
                 ));
             }
         }
@@ -338,7 +443,7 @@ impl Run {
             let path = self.bcl.files.get(&cycle).and_then(|m| m.get(&tile)).ok_or_else(|| {
                 format!("htsjdk.samtools.util.RuntimeIOException: Could not find BCL file for cycle {index}")
             })?;
-            let bytes = std::fs::read(path).map_err(|_| {
+            let bytes = inflated(path).map_err(|_| {
                 format!(
                     "picard.PicardException: File not found: ({})",
                     path.display()
@@ -350,8 +455,10 @@ impl Run {
                     absolute(path)
                 ));
             }
+            // `assertProperFileStructure`, of a file whose length says how many clusters it holds.
             let count = u32_at(&bytes, 0) as i32;
-            if i64::from(count) != bytes.len() as i64 - 4 {
+            let plain = self.bcl.extension == ".bcl";
+            if plain && i64::from(count) != bytes.len() as i64 - 4 {
                 return Err(format!(
                     "picard.PicardException: Expected {count} in file {} but found {}",
                     absolute(path),
@@ -360,59 +467,16 @@ impl Run {
             }
             Ok(bytes)
         };
-        let lane_dir = self.layout.basecalls.join(long_lane(self.lane));
-        let filters = per_tile_files(&lane_dir, self.lane, ".filter");
-        let tile_locs = per_tile_files(
-            &self.layout.intensities.join(long_lane(self.lane)),
-            self.lane,
-            ".locs",
-        );
-        let run_locs = self.layout.intensities.join("s.locs");
-        let tile_clocs = per_tile_files(
-            &self.layout.intensities.join(long_lane(self.lane)),
-            self.lane,
-            ".clocs",
-        );
-        let tile_pos = per_tile_files(&self.layout.intensities, self.lane, "_pos.txt");
-        // `IlluminaDataProviderFactory`: a data type with no file for any tile of the lane.
-        let unmatched: Vec<&str> = [
-            ("PF", filters.is_empty()),
-            (
-                "Position",
-                tile_locs.is_empty()
-                    && !run_locs.exists()
-                    && tile_clocs.is_empty()
-                    && tile_pos.is_empty(),
-            ),
-        ]
-        .iter()
-        .filter(|(_, missing)| *missing)
-        .map(|(name, _)| *name)
-        .collect();
-        if !unmatched.is_empty() {
-            return Err(format!(
-                "picard.PicardException: Could not find a format with available files for the following data types: {}",
-                unmatched.join(", ")
-            ));
-        }
-        let pf = filter(filters.get(&tile).ok_or_else(|| no_file(tile, &filters))?)?;
-        // `DATA_TYPE_TO_PREFERRED_FORMATS`: locs, then clocs, then pos, chosen for the lane.
-        let positions = if !tile_locs.is_empty() || run_locs.exists() {
-            match tile_locs.get(&tile) {
-                Some(p) => locs(p)?,
-                None if run_locs.exists() => locs(&run_locs)?,
-                None => return Err(no_file(tile, &tile_locs)),
-            }
-        } else if !tile_clocs.is_empty() {
-            clocs(
-                tile_clocs
-                    .get(&tile)
-                    .ok_or_else(|| no_file(tile, &tile_clocs))?,
-            )?
-        } else {
-            pos(tile_pos
+        let of = |files: &BTreeMap<i32, PathBuf>| {
+            files
                 .get(&tile)
-                .ok_or_else(|| no_file(tile, &tile_pos))?)?
+                .cloned()
+                .ok_or_else(|| no_file(tile, files))
+        };
+        let pf = filter(&of(&self.filters)?)?;
+        let positions = match self.positions.is_empty() {
+            true => Vec::new(),
+            false => (self.read_positions)(&of(&self.positions)?)?,
         };
         // shortcut: a tile's BCLs are held whole, a byte per cluster per cycle (12 MB for 200,000
         // clusters of 58 cycles); read them a block of clusters at a time if tiles grow far past that.
@@ -424,7 +488,7 @@ impl Run {
         // The clusters are counted by the first BCL, or by the filter file when no cycle is read
         // (a provider of PF and positions alone).
         let count = match data.first() {
-            Some(d) => u32_at(d, 0) as usize,
+            Some(d) => d.len() - 4,
             None => pf.len(),
         };
         Ok(Tile {
@@ -433,24 +497,213 @@ impl Run {
             lengths: reads.iter().map(Vec::len).collect(),
             minimum_quality,
             data,
+            bins: Vec::new(),
             pf,
+            positions,
+        })
+    }
+
+    /// `NewIlluminaDataProvider` over one `CbclReader`: the clusters that passed the filter, whose
+    /// calls are a nibble each in the block the tile has in every cycle's file.
+    fn cbcl_tile(&self, tile: i32, reads: &[Vec<i32>]) -> Result<Tile, String> {
+        let pf = filter(self.filters.get(&tile).ok_or_else(|| {
+            format!("picard.PicardException: Filter file for tile {tile} does not exist.")
+        })?)?;
+        let positions = locs(&self.layout.intensities.join("s.locs"))?;
+        let positions: Vec<_> = (positions.into_iter().zip(&pf))
+            .filter_map(|(place, passed)| passed.then_some(place))
+            .collect();
+        let mut count = positions.len();
+        let (mut data, mut bins) = (Vec::new(), Vec::new());
+        let cycles: Vec<i32> = reads.iter().flatten().copied().collect();
+        for (index, surfaces) in cbcl_headers(&self.cbcl, &cycles)?.into_iter().enumerate() {
+            let found = surfaces.into_iter().rev().find_map(|(path, header)| {
+                let at = header.tiles.iter().rposition(|t| t.tile == tile)?;
+                Some((path, header, at))
+            });
+            // The tile in no file leaves `cycleData[0]` null.
+            let (path, header, at) =
+                found.ok_or_else(|| "java.lang.NullPointerException".to_string())?;
+            let mut calls = header.block(path, at, index + 1)?;
+            let known = |call: &u8| *call == 0 || usize::from(call >> 2) < header.bins.len();
+            if header.bins.len() < 4 && !calls.iter().all(known) {
+                return Err("java.lang.ArrayIndexOutOfBoundsException".to_string());
+            }
+            if !header.pf_only {
+                let mut passed = pf.iter();
+                calls.retain(|_| passed.next().is_some_and(|passed| *passed));
+            }
+            count = count
+                .min(calls.len())
+                .min(header.tiles[at].clusters as usize);
+            data.push(calls);
+            bins.push(header.bins);
+        }
+        Ok(Tile {
+            tile,
+            count,
+            lengths: reads.iter().map(Vec::len).collect(),
+            minimum_quality: 0,
+            data,
+            bins,
+            pf: vec![true; count],
             positions,
         })
     }
 }
 
+/// `CbclReader.readHeader`: per cycle read, each surface's file and what its header says.
+pub fn cbcl_headers<'a>(
+    files: &'a CbclFiles,
+    cycles: &[i32],
+) -> Result<Vec<Vec<(&'a Path, CbclHeader)>>, String> {
+    let mut headers: Vec<Vec<(&Path, CbclHeader)>> = cycles.iter().map(|_| Vec::new()).collect();
+    for (surface, files) in files {
+        for (index, cycle) in cycles.iter().enumerate() {
+            let path = files.get(cycle).ok_or_else(|| {
+                format!(
+                    "picard.PicardException: Expected cbcl file for surface {surface} cycle {} but it was not found.",
+                    index + 1
+                )
+            })?;
+            headers[index].push((path, CbclHeader::read(path)?));
+        }
+    }
+    Ok(headers)
+}
+
+/// What a `.cbcl` file says before its blocks.
+pub struct CbclHeader {
+    /// Its length, which is where the first tile's block is.
+    pub size: u64,
+    /// The quality that each value of a call's high two bits stands for.
+    bins: Vec<u8>,
+    pub tiles: Vec<CbclTile>,
+    /// Whether the clusters that failed the filter were left out.
+    pf_only: bool,
+}
+
+/// One tile's gzip block in a `.cbcl` file.
+pub struct CbclTile {
+    pub tile: i32,
+    clusters: u32,
+    inflated: u32,
+    pub deflated: u32,
+}
+
+impl CbclHeader {
+    pub fn read(path: &Path) -> Result<CbclHeader, String> {
+        use std::io::Read;
+        let invalid = |class: &str| {
+            let name = absolute(path);
+            format!("{class}: BCL {name} has invalid header structure.")
+        };
+        let mut file = std::fs::File::open(path).map_err(|_| {
+            format!(
+                "picard.PicardException: File not found: ({})",
+                absolute(path)
+            )
+        })?;
+        let mut first = [0; 6];
+        file.read_exact(&mut first)
+            .map_err(|_| invalid("htsjdk.samtools.util.RuntimeIOException"))?;
+        let size = u32_at(&first, 2);
+        let malformed = || invalid("picard.PicardException");
+        let mut rest = vec![0; size.checked_sub(6).ok_or_else(malformed)? as usize];
+        file.read_exact(&mut rest).map_err(|_| malformed())?;
+        let mut rest = &rest[..];
+        let bits = rest.split_off(..2).ok_or_else(malformed)?;
+        if bits[0] != 2 && bits[0] != bits[1] {
+            return Err(format!(
+                "picard.PicardException: CBCL data not encoded in nibbles. (not currently supported) bitsPerBasecall : {} bitsPerQualityScore : {}",
+                bits[0] as i8, bits[1] as i8
+            ));
+        }
+        let mut int = || Some(u32::from_le_bytes(*rest.split_off(..4)?.first_chunk()?));
+        // A bin is a pair: the quality it was made of, which nothing reads, and the one it is.
+        let bins = (0..int().ok_or_else(malformed)?)
+            .map(|_| int().and(int()).map(|quality| quality as u8))
+            .collect::<Option<Vec<u8>>>();
+        let tiles = (0..int().ok_or_else(malformed)?)
+            .map(|_| {
+                Some(CbclTile {
+                    tile: int()? as i32,
+                    clusters: int()?,
+                    inflated: int()?,
+                    deflated: int()?,
+                })
+            })
+            .collect::<Option<Vec<CbclTile>>>();
+        Ok(CbclHeader {
+            size: u64::from(size),
+            bins: bins.ok_or_else(malformed)?,
+            tiles: tiles.ok_or_else(malformed)?,
+            pf_only: *rest.first().ok_or_else(malformed)? == 1,
+        })
+    }
+
+    /// `cacheTile`: the calls of the tile at `at`, a byte each. `cycle` is counted among the
+    /// cycles that are read, as Picard's message has it.
+    fn block(&self, path: &Path, at: usize, cycle: usize) -> Result<Vec<u8>, String> {
+        use std::io::{Read, Seek};
+        let tile = &self.tiles[at];
+        let before: u64 = self.tiles[..at].iter().map(|t| u64::from(t.deflated)).sum();
+        let mut deflated = vec![0; tile.deflated as usize];
+        (std::fs::File::open(path))
+            .and_then(|mut file| {
+                file.seek(std::io::SeekFrom::Start(self.size + before))?;
+                file.read_exact(&mut deflated)
+            })
+            .map_err(|_| {
+                format!(
+                    "picard.PicardException: Error while reading from BCL file for cycle {cycle}. Offending file on disk is {}",
+                    absolute(path)
+                )
+            })?;
+        let mut calls = Vec::with_capacity(tile.inflated as usize);
+        if tile.inflated > 0 {
+            let read = flate2::read::MultiGzDecoder::new(&deflated[..])
+                .take(u64::from(tile.inflated))
+                .read_to_end(&mut calls);
+            if read.is_err() {
+                return Err(format!(
+                    "picard.PicardException: Unexpected end of file {} this file is likely corrupt or truncated. We have read {} and were expecting to read {}",
+                    absolute(path),
+                    calls.len(),
+                    tile.inflated
+                ));
+            }
+            if calls.len() != tile.inflated as usize {
+                return Err(format!(
+                    "picard.PicardException: Error while decompressing from BCL file for cycle {cycle}. Offending file on disk is {}",
+                    absolute(path)
+                ));
+            }
+        }
+        Ok(calls.iter().flat_map(|b| [b & 0xf, b >> 4]).collect())
+    }
+}
+
 /// One tile's files as read: a byte per cluster per cycle, the filter's verdicts and the positions.
+/// A `.cbcl` tile's byte is a nibble, and `bins` has the qualities its high two bits stand for.
 pub struct Tile {
     pub tile: i32,
     count: usize,
     lengths: Vec<usize>,
     minimum_quality: u8,
     data: Vec<Vec<u8>>,
+    bins: Vec<Vec<u8>>,
     pf: Vec<bool>,
     positions: Vec<(f32, f32)>,
 }
 
 impl Tile {
+    /// Whether the qualities are EAMSS-masked when asked for: `BclParser` does it, `CbclReader`
+    /// does not.
+    pub fn masks_qualities(&self) -> bool {
+        self.bins.is_empty()
+    }
+
     /// The clusters the tile holds.
     pub fn len(&self) -> usize {
         self.count
@@ -471,8 +724,32 @@ impl Tile {
         (qseq_coordinate(x), qseq_coordinate(y))
     }
 
+    /// `decodeQualityBinnedBasecall`: the quality is its bin's, whatever that is, and an empty
+    /// nibble is a no-call of quality two.
+    fn binned(&self, i: usize) -> Cluster {
+        let mut cycles = self.data.iter().zip(&self.bins);
+        let call = |(calls, bins): (&Vec<u8>, &Vec<u8>)| match calls[i] {
+            0 => (b'N', 2),
+            call => (b"ACGT"[usize::from(call & 3)], bins[usize::from(call >> 2)]),
+        };
+        let reads = (self.lengths.iter())
+            .map(|length| cycles.by_ref().take(*length).map(call).unzip())
+            .collect();
+        let (x, y) = self.position(i);
+        Cluster {
+            tile: self.tile,
+            x,
+            y,
+            pf: true,
+            reads,
+        }
+    }
+
     /// Cluster `i`, decoded.
     pub fn cluster(&self, i: usize) -> Cluster {
+        if !self.bins.is_empty() {
+            return self.binned(i);
+        }
         let minimum_quality = self.minimum_quality;
         let mut at = 0;
         let mut read_data = Vec::with_capacity(self.lengths.len());
@@ -566,29 +843,23 @@ pub fn eamss(bases: &[u8], qualities: &mut [u8]) {
 }
 
 /// `BarcodeFileReader`: per cluster of a tile, the barcode it matched (`Y` in the second column,
-/// the third column then), from `s_<lane>_<tile>_barcode.txt` in `dir`. `None` when the tile has
-/// no such file.
+/// the third column then), from `s_<lane>_<tile>_barcode.txt` in `dir`, compressed or not. `None`
+/// when the tile has no such file.
 pub fn matched_barcodes(
-    dir: &std::path::Path,
+    dir: &Path,
     lane: i32,
     tile: i32,
-) -> Option<Vec<Option<String>>> {
+) -> Result<Option<Vec<Option<String>>>, String> {
     let files = per_tile_files(dir, lane, "_barcode.txt");
-    let path = files.get(&tile)?;
-    let text = std::fs::read_to_string(path).ok()?;
-    Some(
-        text.lines()
-            .map(|line| {
-                let fields: Vec<&str> = line.split_whitespace().collect();
-                (fields.get(1) == Some(&"Y")).then(|| fields.get(2).unwrap_or(&"").to_string())
-            })
-            .collect(),
-    )
-}
-
-/// Whether a lane has any barcode file in `dir`.
-pub fn has_barcode_files(dir: &std::path::Path, lane: i32) -> bool {
-    !per_tile_files(dir, lane, "_barcode.txt").is_empty()
+    let Some(path) = files.get(&tile) else {
+        return Ok(None);
+    };
+    let text = String::from_utf8_lossy(&inflated(path)?).into_owned();
+    let barcode = |line: &str| {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        (fields.get(1) == Some(&"Y")).then(|| fields.get(2).unwrap_or(&"").to_string())
+    };
+    Ok(Some(text.lines().map(barcode).collect()))
 }
 
 #[cfg(test)]
@@ -603,16 +874,18 @@ mod unmatched_types {
         let basecalls = root.join("Data/Intensities/BaseCalls");
         std::fs::create_dir_all(&basecalls).unwrap();
         std::fs::write(root.join("Data/Intensities/s.locs"), b"").unwrap();
-        let run = Run::new(&basecalls, 2);
         let wanted = ["Position", "BaseCalls", "QualityScores", "PF", "Barcodes"];
         assert_eq!(
-            run.unmatched(&wanted, &basecalls).as_deref(),
+            Run::new(&basecalls, 2, &wanted, &basecalls)
+                .err()
+                .as_deref(),
             Some(
                 "picard.PicardException: Could not find a format with available files for the \
                  following data types: BaseCalls, QualityScores, PF, Barcodes"
             )
         );
-        assert_eq!(run.unmatched(&["Position"], &basecalls), None);
+        let refused = Run::new(&basecalls, 2, &["Position"], &basecalls).err();
+        assert!(refused.unwrap().contains("No available tiles were found"));
         std::fs::remove_dir_all(&root).unwrap();
     }
 }
@@ -637,5 +910,163 @@ mod position_files {
         std::fs::remove_file(&path).unwrap();
         assert_eq!(positions, vec![(1.0, 2.0), (25.5, 0.0)]);
         assert!(extra.contains("still had more elements"), "{extra}");
+    }
+}
+
+#[cfg(test)]
+mod layouts {
+    use super::{locs, matched_barcodes, Run};
+    use std::io::Write;
+    use std::path::{Path, PathBuf};
+
+    const EVERY_TYPE: [&str; 5] = ["Position", "BaseCalls", "QualityScores", "PF", "Barcodes"];
+
+    /// A run's basecalls directory, whose lane 1 has a tile 1101 of three clusters, the second of
+    /// which failed the filter, at (0, 0), (1, 1) and (2, 2).
+    fn basecalls(name: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("picard-rs-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let basecalls = root.join("Data/Intensities/BaseCalls");
+        for cycle in ["C1.1", "C2.1"] {
+            std::fs::create_dir_all(basecalls.join("L001").join(cycle)).unwrap();
+        }
+        let filter = [0, 0, 0, 0, 3, 0, 0, 0, 3, 0, 0, 0, 1, 0, 1];
+        std::fs::write(basecalls.join("L001/s_1_1101.filter"), filter).unwrap();
+        let floats = [1.0f32, 0.0, 0.0, 1.0, 1.0, 2.0, 2.0];
+        let mut places = [1u32, 0, 3].map(u32::to_le_bytes).concat();
+        places.extend(floats[1..].iter().flat_map(|f| f.to_le_bytes()));
+        places[4..8].copy_from_slice(&floats[0].to_le_bytes());
+        let run_wide = root.join("Data/Intensities/s.locs");
+        std::fs::write(&run_wide, places).unwrap();
+        assert_eq!(locs(&run_wide).unwrap()[2], (2.0, 2.0));
+        basecalls
+    }
+
+    fn gzip(bytes: &[u8]) -> Vec<u8> {
+        let mut writer = crate::java_writer::gzip_writer(Vec::new(), 6);
+        writer.write_all(bytes).unwrap();
+        writer.finish().unwrap()
+    }
+
+    fn remove(basecalls: &Path) {
+        std::fs::remove_dir_all(basecalls.ancestors().nth(3).unwrap()).unwrap();
+    }
+
+    /// `ParameterizedFileUtil.java:163` takes a compressed `.txt`, `IlluminaFileUtil.getUtil` a
+    /// lane of `.bcl.gz`, and refuses one of both.
+    #[test]
+    fn a_compressed_lane_reads_as_a_plain_one() {
+        let basecalls = basecalls("compressed");
+        let calls = [3, 0, 0, 0, 30 << 2, 0, 1 << 2 | 3];
+        for cycle in ["C1.1", "C2.1"] {
+            let file = basecalls.join("L001").join(cycle).join("s_1_1101.bcl.gz");
+            std::fs::write(file, gzip(&calls)).unwrap();
+        }
+        let barcodes = gzip(b"AC\tY\tAC\t0\t2\nGG\tN\t\t2\t2\nTT\tY\tTT\t0\t2\n");
+        std::fs::write(basecalls.join("s_1_1101_barcode.txt.gz"), barcodes).unwrap();
+        let run = Run::new(&basecalls, 1, &EVERY_TYPE, &basecalls).unwrap();
+        let clusters = run.clusters(1101, &[vec![1, 2]], 2).unwrap();
+        let reads: Vec<_> = clusters.iter().map(|c| c.reads[0].clone()).collect();
+        assert_eq!(
+            reads,
+            [
+                (b"AA".to_vec(), vec![30, 30]),
+                (b"NN".to_vec(), vec![2, 2]),
+                (b"TT".to_vec(), vec![2, 2]),
+            ]
+        );
+        assert!(clusters.iter().map(|c| c.pf).eq([true, false, true]));
+        let matched = matched_barcodes(&basecalls, 1, 1101).unwrap().unwrap();
+        assert_eq!(matched, [Some("AC".into()), None, Some("TT".into())]);
+
+        std::fs::write(basecalls.join("L001/C1.1/s_1_1101.bcl"), calls).unwrap();
+        let refused = Run::new(&basecalls, 1, &EVERY_TYPE, &basecalls).err();
+        let refused = refused.unwrap();
+        assert!(refused.starts_with("picard.PicardException: Not all BCL files in "));
+        assert!(refused.ends_with("/BaseCalls/L001 have the same extension!"));
+        remove(&basecalls);
+    }
+
+    /// A `.cbcl` file: a header of `bins` and tiles, then each tile's calls, two to a byte.
+    fn cbcl(tiles: &[(u32, &[u8])], passed_only: bool) -> Vec<u8> {
+        let mut ints = vec![4u32, 0, 2, 11, 11, 25, 25, 37, 37, tiles.len() as u32];
+        let mut blocks = Vec::new();
+        for (tile, calls) in tiles {
+            let pairs = calls.chunks(2);
+            let bytes: Vec<u8> = pairs
+                .map(|pair| pair[0] | pair.get(1).unwrap_or(&0) << 4)
+                .collect();
+            let block = gzip(&bytes);
+            let sizes = [calls.len(), bytes.len(), block.len()].map(|n| n as u32);
+            ints.push(*tile);
+            ints.extend(sizes);
+            blocks.extend(block);
+        }
+        let size = 2 + 4 + 2 + 4 * ints.len() + 1;
+        let mut file = vec![1, 0];
+        file.extend((size as u32).to_le_bytes());
+        file.extend([2, 2]);
+        file.extend(ints.into_iter().flat_map(u32::to_le_bytes));
+        file.push(u8::from(passed_only));
+        file.extend(blocks);
+        file
+    }
+
+    /// `CbclReader`: only the clusters that passed, whether the file left the others out
+    /// (`filterNonPfReads`) or not; a quality is its bin's, and an empty nibble is `N` at two
+    /// (`BaseBclReader.decodeQualityBinnedBasecall`). The tile is in the second surface's files.
+    #[test]
+    fn a_novaseq_lane_has_the_clusters_that_passed() {
+        let basecalls = basecalls("cbcl");
+        let lane = basecalls.join("L001");
+        let other: &[(u32, &[u8])] = &[(2101, &[5, 5])];
+        std::fs::write(lane.join("C1.1/L001_1.cbcl"), cbcl(other, false)).unwrap();
+        std::fs::write(lane.join("C2.1/L001_1.cbcl"), cbcl(other, false)).unwrap();
+        let all = cbcl(&[(1201, &[9]), (1101, &[3 << 2, 7, 1 << 2 | 1])], false);
+        std::fs::write(lane.join("C1.1/L001_2.cbcl"), all).unwrap();
+        let passed = cbcl(&[(1101, &[0, 2 << 2 | 2])], true);
+        std::fs::write(lane.join("C2.1/L001_2.cbcl"), passed).unwrap();
+        let run = Run::new(&basecalls, 1, &EVERY_TYPE[..4], &basecalls).unwrap();
+        assert_eq!(run.tiles, [1101]);
+        let tile = run.tile(1101, &[vec![1, 2]], 2).unwrap();
+        assert!(!tile.masks_qualities());
+        let clusters = run.clusters(1101, &[vec![1, 2]], 2).unwrap();
+        let reads: Vec<_> = clusters.iter().map(|c| c.reads[0].clone()).collect();
+        assert_eq!(
+            reads,
+            [
+                (b"AN".to_vec(), vec![37, 2]),
+                (b"CG".to_vec(), vec![11, 25])
+            ]
+        );
+        assert!(clusters.iter().all(|c| c.pf));
+        assert!(clusters.iter().map(|c| c.x).eq([1000, 1020]));
+
+        std::fs::remove_file(lane.join("C2.1/L001_1.cbcl")).unwrap();
+        let run = Run::new(&basecalls, 1, &EVERY_TYPE[..4], &basecalls).unwrap();
+        assert_eq!(
+            run.tile(1101, &[vec![1, 2]], 2).err().as_deref(),
+            Some("picard.PicardException: Expected cbcl file for surface 1 cycle 2 but it was not found.")
+        );
+        remove(&basecalls);
+    }
+
+    /// `IlluminaFileUtil.getActualTiles`: `s.locs` is for whatever tiles there are, and names none.
+    #[test]
+    fn the_formats_must_have_the_same_tiles() {
+        let basecalls = basecalls("tiles");
+        for tile in [1101, 1102] {
+            let file = basecalls.join(format!("L001/C1.1/s_1_{tile}.bcl"));
+            std::fs::write(file, [0; 4]).unwrap();
+        }
+        let refused = Run::new(&basecalls, 1, &EVERY_TYPE[..4], &basecalls).err();
+        assert_eq!(
+            refused.as_deref(),
+            Some(
+                "picard.PicardException: Formats do not have the same number of tiles! \
+                 .bcl(1101, 1102), .bcl(1101, 1102), .locs(), .filter(1101)"
+            )
+        );
+        remove(&basecalls);
     }
 }

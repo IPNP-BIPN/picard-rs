@@ -5,6 +5,8 @@
 //! `file:` URI, which is path-dependent). Both sides strip `UR` and compare `@HD` and each
 //! `SN`/`LN`/`M5` raw.
 
+mod common;
+
 use std::io::Read;
 
 use picard_analysis::create_sequence_dictionary::create_sequence_dictionary;
@@ -84,4 +86,33 @@ fn the_dictionary_is_byte_identical_apart_from_the_ur_field() {
             ours.lines().nth(at)
         );
     }
+}
+
+/// `CreateSequenceDictionaryTest.testSequenceMD5sRespectLineEndings` (:221): a gzipped FASTA with
+/// Windows line ends has the dictionary of the plain one. The digest beside it is
+/// `makeWriter`'s (CreateSequenceDictionary.java:276).
+#[test]
+fn a_gzipped_reference_is_read_and_the_digest_asked_for_is_written() {
+    use std::io::Write;
+    let dir = std::env::temp_dir().join(format!("dictionary-gz-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = |name: &str| dir.join(name).display().to_string();
+    let fasta = std::fs::File::create(file("r.fasta.gz")).unwrap();
+    let mut fasta = flate2::write::GzEncoder::new(fasta, Default::default());
+    fasta.write_all(b">chr1 first\r\nAC\r\nGT\r\n").unwrap();
+    fasta.finish().unwrap();
+    let argv = [
+        format!("REFERENCE={}", file("r.fasta.gz")),
+        format!("OUTPUT={}", file("r.dict")),
+        "URI=u".to_string(),
+        "CREATE_MD5_FILE=true".to_string(),
+    ];
+    let ran = common::run(env!("CARGO_BIN_EXE_CreateSequenceDictionary"), &argv);
+    assert_eq!(ran.code, 0, "{}", ran.said);
+    let sequence = "@SQ\tSN:chr1\tLN:4\tM5:f1f8f4bf413b16ad135722aa4591043e\tUR:u\n";
+    let dictionary = std::fs::read_to_string(file("r.dict")).unwrap();
+    assert_eq!(dictionary, format!("@HD\tVN:1.6\n{sequence}"));
+    let digest = std::fs::read_to_string(file("r.dict.md5")).unwrap();
+    assert_eq!(digest, "84f39845361906b95e76a88ff3e136d0");
+    std::fs::remove_dir_all(&dir).unwrap();
 }

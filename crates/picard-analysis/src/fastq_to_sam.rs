@@ -460,8 +460,8 @@ pub fn read_fastq(path: &str) -> std::io::Result<String> {
     Ok(text)
 }
 
-/// The opened FASTQ, gunzipped when its name says so, as [`read_fastq`] reads it.
-pub(crate) fn open_fastq(path: &str) -> std::io::Result<Box<dyn std::io::BufRead + Send>> {
+/// The opened FASTQ or FASTA, gunzipped when its name says so, as [`read_fastq`] reads it.
+pub fn open_fastq(path: &str) -> std::io::Result<Box<dyn std::io::BufRead + Send>> {
     let file = std::fs::File::open(path)?;
     Ok(
         if [".gz", ".gzip", ".bfq"].iter().any(|e| path.ends_with(e)) {

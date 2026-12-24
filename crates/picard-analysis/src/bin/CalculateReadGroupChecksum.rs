@@ -35,7 +35,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some(header) => header.read_groups,
         None => {
             let mut raw = Vec::new();
-            std::fs::File::open(&input)?.read_to_end(&mut raw)?;
+            picard_analysis::bam_stream::open_file(&input)?.read_to_end(&mut raw)?;
             let raw = picard_analysis::cram_input::uncram(raw);
             if raw.starts_with(&[0x1f, 0x8b]) {
                 let plain =

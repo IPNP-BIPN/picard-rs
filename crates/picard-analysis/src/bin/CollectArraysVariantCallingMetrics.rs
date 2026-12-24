@@ -16,6 +16,7 @@ use htsjdk_metrics::file::{MetricBean, MetricsFile, Value};
 use htsjdk_vcf::header::HeaderLine;
 use htsjdk_vcf::variant::VariantContext;
 use picard_analysis::collect_variant_calling_metrics::{zygosity, Zygosity};
+use picard_analysis::command_line::days_from_civil;
 use picard_analysis::fingerprint::file_uri;
 use picard_analysis::metrics_cli::{refuse_validation, Args};
 use picard_analysis::overlap::PositionSet;
@@ -254,17 +255,6 @@ fn sex_symbol(s: &str) -> String {
     symbol.to_string()
 }
 
-/// Days from 1970-01-01 to a civil date.
-fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
-    let y = if m <= 2 { y - 1 } else { y };
-    let era = y.div_euclid(400);
-    let yoe = y - era * 400;
-    let mp = (m + 9) % 12;
-    let doy = (153 * mp + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
-}
-
 /// The day of the month of the `n`th Sunday (`n` = 0 for the last) of a month.
 fn sunday(y: i64, m: i64, n: i64) -> i64 {
     // 1970-01-01 was a Thursday: day 0 has weekday 4 (Sunday = 0).
@@ -361,6 +351,8 @@ fn main() {
             &["The parameter CALL_RATE_PF_THRESHOLD must be > 0 and <= 1.0".to_string()],
         );
     }
+    // The header is read before the index is looked for.
+    let mut vcf = VcfReader::open(&input).unwrap_or_else(|e| thrown(&e));
     if !std::path::Path::new(&format!("{input}.idx")).exists()
         && !std::path::Path::new(&format!("{input}.tbi")).exists()
     {
@@ -369,7 +361,6 @@ fn main() {
             file_uri(&input)
         ));
     }
-    let mut vcf = VcfReader::open(&input).unwrap_or_else(|e| thrown(&e));
     let mut dbsnp = VcfReader::open(&dbsnp_path).unwrap_or_else(|e| {
         vcf.check().unwrap_or_else(|read| thrown(&read));
         thrown(&e)

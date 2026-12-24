@@ -16,6 +16,7 @@ use std::io::{BufRead, Write};
 
 use picard_analysis::args::arg;
 use picard_analysis::create_sequence_dictionary::{create_sequence_dictionary_with, Options};
+use picard_analysis::fastq_to_sam::open_fastq;
 
 /// `SAMSequenceRecord.LEGAL_RNAME_PATTERN`, as its `toString` prints it.
 const LEGAL_RNAME: &str = "[0-9A-Za-z!#$%&+./:;?@^_|~-][0-9A-Za-z!#$%&*+./:;=?@^_|~-]*";
@@ -157,6 +158,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
         std::process::exit(1);
     }
+    picard_analysis::stream_output::check_file_is_writable(&output)
+        .unwrap_or_else(|e| picard_analysis::metrics_cli::thrown(&e));
     // Then the reference is opened by its extension, and one that is not a FASTA's throws inside
     // the writing block, whose handler deletes the dictionary it had begun and says so.
     if extension.is_none() {
@@ -164,6 +167,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "Exception in thread \"main\" picard.PicardException: Unknown problem. Partial dictionary file was deleted."
         );
         std::process::exit(1);
+    }
+    // `IOUtil.openFileForReading`, inside the writing block, which closes the dictionary it had begun.
+    if std::fs::File::open(&reference).is_err() {
+        std::fs::write(&output, [])?;
+        picard_analysis::cram_output::write_digest(&output)?;
+        picard_analysis::metrics_cli::thrown(&format!(
+            "htsjdk.samtools.SAMException: Error opening file: {}",
+            picard_analysis::fingerprint::reference_path(&reference)
+        ));
     }
 
     let truncate = arg(&args, "TRUNCATE_NAMES_AT_WHITESPACE=")
@@ -181,17 +193,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // `getHtsPath().getURIString()`: the path made absolute against the working directory, its
         // links left as they are, as a `file://` URI.
         // shortcut: the URI is not percent-encoded; encode it once a path with a space matters.
-        None => {
-            std::fs::metadata(&reference)?;
-            format!("file://{}", std::path::absolute(&reference)?.display())
-        }
+        None => format!("file://{}", std::path::absolute(&reference)?.display()),
     };
 
     if !truncate {
         // The contigs are read in order and at most NUM_SEQUENCES of them, so the refusal is the
         // first whole header among those that the legal-name pattern does not match.
         let limit = options.num_sequences.unwrap_or(usize::MAX);
-        let lines = std::io::BufReader::new(std::fs::File::open(&reference)?).split(b'\n');
+        let lines = open_fastq(&reference)?.split(b'\n');
         let names = lines
             .map_while(Result::ok)
             .filter_map(|line| {
@@ -207,7 +216,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             std::process::exit(1);
         }
     }
-    let dict = create_sequence_dictionary_with(std::fs::File::open(&reference)?, &uri, &options)
+    let dict = create_sequence_dictionary_with(open_fastq(&reference)?, &uri, &options)
         .map_err(|e| format!("{e:?}"))?;
     let dict = match arg(&args, "ALT_NAMES=") {
         Some(path) => with_alt_names(&dict, &std::fs::read_to_string(&path)?, &path),
@@ -216,5 +225,5 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut out = std::io::BufWriter::new(std::fs::File::create(&output)?);
     out.write_all(dict.as_bytes())?;
     out.flush()?;
-    Ok(())
+    Ok(picard_analysis::cram_output::write_digest(&output)?)
 }

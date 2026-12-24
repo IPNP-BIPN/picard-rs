@@ -24,8 +24,9 @@
 //!   `java.util.Random(1)` that lives as long as the run, so the draws happen in read order.
 //! * **An `IllegalStateException` restarts the merge.** `SamAlignmentMerger.mergeAlignment` catches
 //!   one -- the aligned reads out of queryname order, or the merge finding them behind the unmapped
-//!   reads -- sorts the aligned reads by queryname and runs the whole merge again. The strategy and
-//!   its generator are not rebuilt, so the second run continues the first run's draws.
+//!   reads -- sorts the aligned reads by queryname and runs the whole merge again, unless
+//!   `UNMAPPED_BAM` is a pipe. The strategy and its generator are not rebuilt, so the second run
+//!   continues the first run's draws.
 //! * **Only coordinate output gets NM, MD and UQ.** They are recomputed against the reference as
 //!   the sorted records are written; queryname and unsorted output is written as the records are
 //!   merged, with whatever tags the aligner gave them.
@@ -55,7 +56,8 @@ use picard_analysis::metrics_cli::{
 use picard_analysis::rewrite::{Put, Thrown};
 use picard_analysis::set_nm_md_and_uq_tags::{fixed_tags, Options as NmOptions};
 use picard_analysis::sort_sam::{SortOrder, SortedRecords, Sorting, DEFAULT_MAX_RECORDS_IN_RAM};
-use picard_analysis::stream_output::{goes_to_a_file, Output};
+use picard_analysis::stream_output::{check_file_is_readable, goes_to_a_file, Output};
+use picard_analysis::vcf_io;
 
 const TOOL: &str = "MergeBamAlignment";
 
@@ -1277,6 +1279,54 @@ struct Merger<'s> {
     program_id: Option<String>,
     /// The place in `header` of each sequence of the aligned reads' header, or -1.
     places: Vec<i32>,
+    /// Where a quick pass puts what it unmaps, for [`say`].
+    noted: Option<&'s Noted>,
+}
+
+/// The aligned reads made unmapped, each after why.
+type Noted = Mutex<Vec<(&'static str, BamRecord)>>;
+
+fn warn(why: &str, aligned: &BamRecord, header: &SamHeader) {
+    let said = format!("{why}; making unmapped: {}", describe(aligned, header));
+    vcf_io::log("WARNING", "AbstractAlignmentMerger", &said);
+}
+
+/// Warns of the reads that a quick pass noted, which has them without the tags that it does not look
+/// at: those are read again. The reads of a name come together, and in the merge's order.
+fn say(noted: Vec<(&'static str, BamRecord)>, aligned: &Source, header: &SamHeader) {
+    if noted.is_empty() {
+        return;
+    }
+    let mut by_name: HashMap<String, Vec<(&str, BamRecord)>> = HashMap::new();
+    for (why, rec) in noted {
+        let of = by_name.entry(rec.read_name.clone()).or_default();
+        of.push((why, rec));
+    }
+    let mut names = Vec::new();
+    for whole in aligned.records(&Spares::default(), None::<fn([u8; 2]) -> bool>, None) {
+        let Some(noted) = by_name.get_mut(&whole.read_name) else {
+            continue;
+        };
+        if names.last() != Some(&whole.read_name) {
+            names.push(whole.read_name.clone());
+        }
+        // The merge changes no more of a read than which hit is the primary, and `HI`.
+        let is_whole = |rec: &BamRecord| {
+            (rec.flags ^ whole.flags) & !SECONDARY == 0
+                && rec.reference_index == whole.reference_index
+                && rec.alignment_start == whole.alignment_start
+        };
+        for (_, rec) in noted.iter_mut().filter(|(_, rec)| is_whole(rec)) {
+            let hit = rec.tags.find(Tag::new(b"HI")).map(|hit| hit.into_owned());
+            rec.tags = whole.tags.clone();
+            if rec.tags.find(Tag::new(b"HI")).as_deref() != hit.as_ref() {
+                set_tag(rec, b"HI", hit);
+            }
+        }
+    }
+    for (why, rec) in names.iter().flat_map(|name| &by_name[name]) {
+        warn(why, rec, header);
+    }
 }
 
 impl Merger<'_> {
@@ -1432,7 +1482,19 @@ impl Merger<'_> {
                 .map_or(0, |s| s.length);
             length < aligned.alignment_start
         };
-        if cigar_maps_no_bases_to_ref(&unaligned.cigar) || beyond_end() {
+        let unmapped = if cigar_maps_no_bases_to_ref(&unaligned.cigar) {
+            Some("Record contains no unclipped bases")
+        } else {
+            beyond_end().then_some("Record mapped off end of reference")
+        };
+        if let Some(why) = unmapped {
+            match self.noted {
+                None => warn(why, aligned, aligned_header),
+                Some(noted) => {
+                    let mut noted = noted.lock().expect("no thread has failed");
+                    noted.push((why, aligned.clone()));
+                }
+            }
             make_read_unmapped(unaligned);
         } else if contaminant {
             let strategy = self.settings.unmapping;
@@ -2291,11 +2353,14 @@ fn merge_dictionaries(
             let v2 = s2.attributes.get(&tag);
             if let (Some(a), Some(b)) = (v1, v2) {
                 if a != b && (tag == "M5" || tag == "LN") {
-                    return Err(Failure::Other(format!(
-                        "java.lang.IllegalArgumentException: Cannot merge dictionaries. Found \
-                         sequence entry for which tags differ: {} and tag {tag} has the two \
-                         values: {a} and {b}.",
+                    let message = format!(
+                        "Cannot merge dictionaries. Found sequence entry for which tags differ: \
+                         {} and tag {tag} has the two values: {a} and {b}.",
                         s1.name
+                    );
+                    vcf_io::log_error("SAMSequenceDictionary", &message);
+                    return Err(Failure::Other(format!(
+                        "java.lang.IllegalArgumentException: {message}"
                     )));
                 }
             }
@@ -2848,12 +2913,7 @@ fn main() {
         .chain(read2.iter())
         .chain(std::iter::once(&reference))
     {
-        if !std::path::Path::new(path).is_file() {
-            thrown(&format!(
-                "htsjdk.samtools.SAMException: Cannot read non-existent file: file://{}",
-                absolute(path)
-            ));
-        }
+        check_file_is_readable(path).unwrap_or_else(|e| thrown(&e));
     }
 
     // Every input is read through once here, so that a file that cannot be read fails the run
@@ -2884,14 +2944,13 @@ fn main() {
         output: output.clone(),
     };
     let dictionary_text =
-        std::fs::read_to_string(std::path::Path::new(&reference).with_extension("dict"))
-            .unwrap_or_else(|_| {
-                thrown(&format!(
-                    "picard.PicardException: No sequence dictionary found for {}.  Use Picard's \
+        picard_analysis::metrics_cli::dictionary_text(&reference).unwrap_or_else(|_| {
+            thrown(&format!(
+                "picard.PicardException: No sequence dictionary found for {}.  Use Picard's \
              CreateSequenceDictionary to create a sequence dictionary.",
-                    absolute(&reference)
-                ))
-            });
+                absolute(&reference)
+            ))
+        });
     let reference_dictionary = htsjdk_bam::sam_file::read_sam(&dictionary_text)
         .unwrap_or_else(|e| thrown(&format!("htsjdk.samtools.SAMFormatException: {e:?}")))
         .0
@@ -2940,7 +2999,9 @@ fn main() {
         header,
         program_id,
         places: Vec::new(),
+        noted: None,
     };
+    let noted = Noted::default();
     // Records in coordinate order are written when all are merged, any others as they come: an output
     // that is not a file cannot be begun again.
     let twice = settings.sort_order == "coordinate" || goes_to_a_file(&output);
@@ -2948,6 +3009,7 @@ fn main() {
         let random = picker.random.clone();
         let mut pass = |quick: bool| {
             picker.random = random.clone();
+            merger.noted = quick.then_some(&noted);
             merge_pass(
                 &mut merger,
                 &mut picker,
@@ -2963,15 +3025,38 @@ fn main() {
             )
         };
         // What is thrown may show a read with every tag it has, and comes after what is said of the
-        // reads before it: both are for a pass in turn over all of each.
-        match twice.then(|| pass(true)) {
-            Some(Ok(sink)) => Ok(sink),
+        // reads before it: both are for a pass in turn over all of each. So is what is said of reads
+        // that are not in the order of the file.
+        let quick = twice.then(|| pass(true));
+        let noted = std::mem::take(&mut *noted.lock().expect("no thread has failed"));
+        match quick {
+            Some(Ok(sink)) if noted.is_empty() || !force_sort => {
+                say(noted, &aligned, &aligned_header);
+                Ok(sink)
+            }
             _ => pass(false),
         }
     };
     let mut result = merge(false);
-    if let Err(Failure::IllegalState(_)) = result {
-        result = merge(true);
+    if let Err(Failure::IllegalState(message)) = &result {
+        let log = |level, said: &str| vcf_io::log(level, "SamAlignmentMerger", said);
+        if std::path::Path::new(&unmapped_path).is_file() {
+            let message = if message.is_empty() { "null" } else { message };
+            log(
+                "WARNING",
+                &format!(
+                    "Exception merging bam alignment - attempting to sort aligned reads and try \
+                     again: {message}"
+                ),
+            );
+            result = merge(true);
+        } else {
+            log(
+                "ERROR",
+                "Input is not regular file, cannot sort and restart. Please queryname sort the \
+                 input prior to piping it in.",
+            );
+        }
     }
     let sink = match result {
         Ok(sink) => sink,

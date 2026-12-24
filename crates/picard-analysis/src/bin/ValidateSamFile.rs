@@ -13,8 +13,18 @@ use htsjdk_bam::record::BamRecord;
 use picard_analysis::args::{arg, every};
 use picard_analysis::fasta_records::{span, Reference, Stretch};
 use picard_analysis::set_nm_md_and_uq_tags::md_and_nm;
+use picard_analysis::stream_output::check_file_is_readable;
 use picard_analysis::validate_sam_file::{validate_records, Options};
 use std::sync::OnceLock;
+
+/// `doWork` catches every exception, logs its message and returns -1.
+fn failed(thrown: &str) -> ! {
+    let message = thrown
+        .split_once(": ")
+        .map_or(thrown, |(_, message)| message);
+    picard_analysis::vcf_io::log_error("ValidateSamFile", message);
+    std::process::exit(255);
+}
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     picard_analysis::argument_check::check("ValidateSamFile");
@@ -31,15 +41,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let index_stringency =
         arg(&args, "INDEX_VALIDATION_STRINGENCY=").unwrap_or_else(|| "EXHAUSTIVE".to_string());
 
-    // `customCommandLineValidation`, printed by Barclay after the usage block.
+    // `customCommandLineValidation`.
     if (!validate_index && index_stringency != "NONE")
         || (validate_index && index_stringency == "NONE")
     {
-        eprintln!(
+        let message = format!(
             "VALIDATE_INDEX and INDEX_VALIDATION_STRINGENCY must be consistent: VALIDATE_INDEX is \
              {validate_index} and INDEX_VALIDATION_STRINGENCY is {index_stringency}"
         );
-        std::process::exit(1);
+        picard_analysis::metrics_cli::refuse_validation("ValidateSamFile", &[message]);
     }
 
     let mode = arg(&args, "MODE=").unwrap_or_else(|| "VERBOSE".to_string());
@@ -64,6 +74,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
+    let reference = arg(&args, "REFERENCE_SEQUENCE=");
+    for path in std::iter::once(&input).chain(&reference) {
+        check_file_is_readable(path).unwrap_or_else(|e| failed(&e));
+    }
+
     // The tool validates the records itself, so they are read as `BamReader` hands them over.
     let (header, records) = picard_analysis::bam_stream::Input::open_to_fold(&input)?
         .unvalidated()
@@ -71,7 +86,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // The reference is read only for the NM VALUE check: the bases under each record as a sorted
     // file goes through them, and otherwise each contig a record is on, kept.
-    let reference = arg(&args, "REFERENCE_SEQUENCE=")
+    let reference = reference
         .map(|path| Reference::open(&path).map_err(|e| format!("{e:?}")))
         .transpose()?;
     let sorted = header.attributes.get("SO") == Some("coordinate");

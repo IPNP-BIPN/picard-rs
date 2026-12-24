@@ -196,11 +196,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some(other) => return Err(format!("unknown VALIDATION_STRINGENCY: {other}").into()),
     };
 
-    // `customCommandLineValidation`, which runs before `doWork` and is reported by Barclay as an
-    // argument error rather than as an uncaught exception.
+    // `customCommandLineValidation`.
     if create_index && sort_order != "coordinate" {
-        eprintln!("Can't CREATE_INDEX unless SORT_ORDER is coordinate");
-        std::process::exit(1);
+        let message = "Can't CREATE_INDEX unless SORT_ORDER is coordinate";
+        picard_analysis::metrics_cli::refuse_validation("MergeSamFiles", &[message.to_string()]);
     }
 
     let intervals = match arg(&args, "INTERVALS=") {

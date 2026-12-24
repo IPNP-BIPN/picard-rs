@@ -79,15 +79,84 @@ pub fn assert_directory_is_writable(dir: &str) {
     std::process::exit(1);
 }
 
-/// `Files.isWritable`: whether this process may write `path`, which `access(2)` answers for the
-/// user it runs as, where the mode bits alone do not (a root-owned 755 directory reads as writable).
+/// `IOUtil.assertDirectoryIsReadable`, which names the directory by its absolute path.
+pub fn assert_directory_is_readable(dir: &str) {
+    let path = std::path::Path::new(dir);
+    let message = if !path.exists() {
+        "Directory does not exist"
+    } else if !path.is_dir() {
+        "Cannot read from directory because it is not a directory"
+    } else if !accessible(path, libc::R_OK) {
+        "Directory exists but is not readable"
+    } else {
+        return;
+    };
+    crate::metrics_cli::thrown(&format!(
+        "htsjdk.samtools.SAMException: {message}: {}",
+        crate::fingerprint::reference_path(dir)
+    ));
+}
+
+/// `IOUtil.assertFileIsReadable`: what htsjdk throws for a file that does not exist, is a
+/// directory or cannot be read, naming it by its URI.
+pub fn check_file_is_readable(path: &str) -> Result<(), String> {
+    let file = std::path::Path::new(path);
+    let uri = crate::fingerprint::file_uri(path);
+    let message = if !file.exists() {
+        format!("Cannot read non-existent file: {uri}")
+    } else if file.is_dir() {
+        format!("Cannot read file because it is a directory: {uri}/")
+    } else if !accessible(file, libc::R_OK) {
+        format!("File exists but is not readable: {uri}")
+    } else {
+        return Ok(());
+    };
+    Err(format!("htsjdk.samtools.SAMException: {message}"))
+}
+
+/// `IOUtil.assertFileIsWritable`: the same for a file to be written, or for the directory it would
+/// be made in, naming the file by its absolute path.
+pub fn check_file_is_writable(path: &str) -> Result<(), String> {
+    let file = std::path::Path::new(path);
+    let shown = crate::fingerprint::reference_path(path);
+    let message = if file.is_dir() {
+        format!("Cannot write file because it is a directory: {shown}")
+    } else if file.exists() {
+        if writable(file) {
+            return Ok(());
+        }
+        format!("File exists but is not writable: {shown}")
+    } else {
+        let absolute = std::path::absolute(file).unwrap_or_else(|_| file.to_path_buf());
+        let parent = absolute.parent().unwrap_or(&absolute);
+        let reason = if !parent.exists() {
+            "Neither file nor parent directory exist."
+        } else if !parent.is_dir() {
+            "File does not exist and parent is not a directory."
+        } else if !writable(parent) {
+            "File does not exist and parent directory is not writable.."
+        } else {
+            return Ok(());
+        };
+        format!("Cannot write file: {shown}. {reason}")
+    };
+    Err(format!("htsjdk.samtools.SAMException: {message}"))
+}
+
+/// `Files.isWritable`.
 fn writable(path: &std::path::Path) -> bool {
+    accessible(path, libc::W_OK)
+}
+
+/// Whether this process may read or write `path`, which `access(2)` answers for the user it runs
+/// as, where the mode bits alone do not (a root-owned 755 directory reads as writable).
+fn accessible(path: &std::path::Path, mode: libc::c_int) -> bool {
     use std::os::unix::ffi::OsStrExt;
     let Ok(c) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
         return false;
     };
     // SAFETY: `c` is a valid NUL-terminated path for the duration of the call.
-    unsafe { libc::access(c.as_ptr(), libc::W_OK) == 0 }
+    unsafe { libc::access(c.as_ptr(), mode) == 0 }
 }
 
 /// An output directory the tool creates, removed again with everything in it if the run fails
@@ -268,18 +337,26 @@ impl Output {
     pub fn create(path: &str, header: &SamHeader, opened_first: bool) -> io::Result<Output> {
         // Nor is what was there before the run, a link to a file say, the run's to remove.
         let opened_first = opened_first || std::fs::symlink_metadata(path).is_ok();
+        let open = || {
+            File::create(path).unwrap_or_else(|_| {
+                crate::metrics_cli::thrown(&format!(
+                    "htsjdk.samtools.util.RuntimeIOException: Error opening file: {}",
+                    crate::fingerprint::file_uri(path)
+                ))
+            })
+        };
         let sam = path.ends_with(".sam");
         let coordinate = header.attributes.get("SO") == Some("coordinate");
         let shared = Arc::new(header.clone());
         let sink = if crate::cram_output::is_cram(path) {
             Sink::Cram(crate::cram_output::CramFile::create(path, header)?)
         } else if sam {
-            let mut out = BufWriter::with_capacity(1 << 20, File::create(path)?);
+            let mut out = BufWriter::with_capacity(1 << 20, open());
             let text = header.encode_replacing_version();
             out.write_all(text.as_bytes())?;
             Sink::Sam(out, shared.clone(), text.len())
         } else {
-            bam_sink(File::create(path)?, header)?
+            bam_sink(open(), header)?
         };
         OPEN.lock()
             .expect("not poisoned")
@@ -609,17 +686,17 @@ impl Output {
         }
     }
 
-    /// `getFilename()`: a BAM writer's absolute path as a URI, a SAM writer's as a path, neither
-    /// with its links resolved.
+    /// `getFilename()`: a BAM writer's absolute path as a URI, its links not resolved, and `null`
+    /// for a SAM writer, which `SAMFileWriterFactory.makeSAMWriter` makes on a stream.
     /// shortcut: the URI is not percent-encoded; encode it once a path with a space matters.
     fn writer_name(&self) -> String {
+        if matches!(self.sink, Some(Sink::Sam(..))) {
+            return "null".to_string();
+        }
         let absolute = std::path::absolute(&self.path)
             .map(|p| p.display().to_string())
             .unwrap_or_else(|_| self.path.clone());
-        match self.sink {
-            Some(Sink::Sam(..)) => absolute,
-            _ => format!("file://{absolute}"),
-        }
+        format!("file://{absolute}")
     }
 
     /// Ends a run that threw after the records written so far: the file as htsjdk's unclosed
@@ -683,9 +760,9 @@ impl Output {
                 write_index(&self.path, begun.close(file)?, index_bam)?;
             }
             Sink::Pouring => unreachable!("it was abandoned"),
-            Sink::Cram(writer) => writer.finish(create_index)?,
+            Sink::Cram(writer) => return Ok(writer.finish(create_index)?),
         }
-        Ok(())
+        Ok(crate::cram_output::write_digest(&self.path)?)
     }
 }
 
@@ -746,6 +823,21 @@ impl Drop for Output {
     }
 }
 
+/// What `CREATE_INDEX` and `CREATE_MD5_FILE` leave beside a BAM whose blocks were copied
+/// (BamFileIoUtils.java:166, 205): the digest, and the index, read back from the file, unless
+/// `BAMIndexer` refuses the header's order. A gathered BAM's index is [`index_path`], and a
+/// reheadered one's has `.bai` after the whole name.
+pub fn write_side_files(path: &str, index_path: &str) -> Result<(), Box<dyn std::error::Error>> {
+    use crate::{bam_stream::header_only, cram_output, metrics_cli::sort_order};
+    let taken = |header| matches!(sort_order(&header), "coordinate" | "unsorted");
+    if cram_output::create_index_argument() && header_only(path).is_some_and(taken) {
+        let bam = io::BufReader::with_capacity(1 << 20, File::open(path)?);
+        let index = build_bam_index_from(bam).map_err(|e| format!("{e:?}"))?;
+        std::fs::write(index_path, index)?;
+    }
+    Ok(cram_output::write_digest(path)?)
+}
+
 /// `BAMFileWriter.createBamIndex`: the `.bam` suffix is dropped, anything else is kept.
 pub fn index_path(output: &str) -> String {
     match output.strip_suffix(".bam") {
@@ -767,6 +859,56 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("stream_output_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         dir.join(name).display().to_string()
+    }
+
+    /// The words of htsjdk 5.0.0's `IOUtil.assertFileIsReadable` and `assertFileIsWritable`.
+    #[test]
+    fn a_file_is_refused_in_htsjdks_words() {
+        let file = scratch("here.txt");
+        std::fs::write(&file, "").unwrap();
+        let dir = file.strip_suffix("/here.txt").unwrap();
+        assert_eq!(check_file_is_readable(&file), Ok(()));
+        assert_eq!(
+            check_file_is_readable(&format!("{dir}/gone")).unwrap_err(),
+            format!(
+                "htsjdk.samtools.SAMException: Cannot read non-existent file: file://{dir}/gone"
+            )
+        );
+        // `Path.toUri()` keeps a `.` component, as RevertSamTest.testNoRgInfoOutputByRg prints it.
+        assert_eq!(
+            check_file_is_readable(&format!("{dir}/.//gone")).unwrap_err(),
+            format!(
+                "htsjdk.samtools.SAMException: Cannot read non-existent file: file://{dir}/./gone"
+            )
+        );
+        assert_eq!(
+            check_file_is_readable(dir).unwrap_err(),
+            format!("htsjdk.samtools.SAMException: Cannot read file because it is a directory: file://{dir}/")
+        );
+        assert_eq!(check_file_is_writable(&file), Ok(()));
+        assert_eq!(check_file_is_writable(&format!("{dir}/new")), Ok(()));
+        for (path, message) in [
+            (
+                dir.to_string(),
+                "Cannot write file because it is a directory: {}",
+            ),
+            (
+                format!("{dir}/no/f"),
+                "Cannot write file: {}. Neither file nor parent directory exist.",
+            ),
+            (
+                format!("{file}/f"),
+                "Cannot write file: {}. File does not exist and parent is not a directory.",
+            ),
+        ] {
+            assert_eq!(
+                check_file_is_writable(&path).unwrap_err(),
+                format!(
+                    "htsjdk.samtools.SAMException: {}",
+                    message.replace("{}", &path)
+                )
+            );
+        }
     }
 
     #[test]

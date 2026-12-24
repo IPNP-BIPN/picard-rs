@@ -75,6 +75,28 @@ pub enum ReorderError {
     UnsupportedSortOrder(String),
 }
 
+/// The `PicardException`s of `buildSequenceDictionaryMap`, in its words.
+impl std::fmt::Display for ReorderError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ReorderError::DiscordantContigLength {
+                read_name,
+                read_length,
+                ref_name,
+                ref_length,
+            } => write!(
+                f,
+                "Discordant contig lengths: read {read_name} LN={read_length}, ref {ref_name} LN={ref_length}"
+            ),
+            ReorderError::MissingContig(name) => write!(
+                f,
+                "New reference sequence does not contain a matching contig for {name}"
+            ),
+            other => write!(f, "{other:?}"),
+        }
+    }
+}
+
 impl From<ParseError> for ReorderError {
     fn from(e: ParseError) -> Self {
         ReorderError::Parse(e)

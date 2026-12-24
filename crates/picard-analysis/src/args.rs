@@ -1,122 +1,51 @@
-//! The `NAME=value` words a tool reads, under the rules Picard's legacy parser applies to them.
+//! The words a tool reads of its command line, whichever syntax it was typed in.
 //!
-//! A command line written `NAME=value` goes through Barclay's `LegacyCommandLineArgumentParser`,
-//! which builds each value with the option type's `String` constructor. One written in Picard's
-//! new syntax, `--INPUT x` or `-I x`, goes through Barclay's own parser; [`raw`] rewrites its words
-//! as `NAME=value`, so both syntaxes reach a tool as the same words. These helpers are the ones
-//! every binary shares, so one rule holds for every tool.
+//! [`crate::argument_check::check`] reads the process's command line with the parser Picard would
+//! give it to, and leaves here what the line sets: a `NAME=value` word for each value, under the
+//! option's full name and as the value's Java class prints it. The helpers below are the ones every
+//! binary reads those words with, so one rule holds for every tool.
 
-static TOOL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+use std::sync::OnceLock;
 
-/// The tool whose names [`process`] resolves, set by `argument_check::check`.
-pub fn set_tool(tool: &str) {
-    let _ = TOOL.set(tool.to_string());
+/// A command line, as the parser that read it leaves it.
+pub struct Line {
+    /// The options set, as `NAME=value`, then the positional words.
+    pub words: Vec<String>,
+    /// How many of the words are positional.
+    pub positional: usize,
+    /// Whether Barclay's own parser read the line, and not its legacy one.
+    pub barclay: bool,
+    /// The parser's `getCommandLine()`, for a tool that records it.
+    pub recorded: Option<String>,
 }
 
-/// The process's arguments as a binary reads them: each `NAME=value` word under the full name
-/// Picard's legacy parser resolves NAME to, in any case and short or full, so a tool that asks for
-/// `PROBABILITY=` reads `P=0.5`, and one that asks for `INPUT=` reads `input=x`. A word the tool
-/// does not declare, or a Barclay `-` word, is left as it is. A `NAME=` with nothing after the `=`
-/// takes the next word as its value, as the legacy parser does. The first word is the program.
+static LINE: OnceLock<Line> = OnceLock::new();
+
+/// Keeps the process's command line, once.
+pub fn set(line: Line) {
+    let _ = LINE.set(line);
+}
+
+/// The process's command line, once [`crate::argument_check::check`] has read it.
+pub fn line() -> Option<&'static Line> {
+    LINE.get()
+}
+
+/// The program, then the words of its command line; as they were typed when nothing has read them.
 pub fn process() -> Vec<String> {
-    let Some(tool) = TOOL.get() else {
-        return std::env::args().collect();
-    };
-    joined(raw())
-        .into_iter()
-        .enumerate()
-        .map(|(i, word)| if i == 0 { word } else { canonical(tool, &word) })
-        .collect()
-}
-
-/// The process's arguments, the first word the program, with any new-syntax words written as
-/// `NAME=value` ([`from_barclay`]). A legacy command line is returned as it was typed.
-pub fn raw() -> Vec<String> {
     let mut words: Vec<String> = std::env::args().collect();
-    if let Some(tool) = TOOL.get() {
-        let rest = from_barclay(tool, &words[1.min(words.len())..]);
+    if let Some(line) = line() {
         words.truncate(1);
-        words.extend(rest);
+        words.extend(line.words.iter().cloned());
     }
     words
 }
 
-/// Barclay's arguments are help, not options, and every tool has them.
-const BARCLAY_COMMON: [&str; 5] = ["h", "help", "version", "showHidden", "arguments_file"];
-
-/// `--NAME value`, `-SHORT value` and `--NAME=value` words as `NAME=value` and `SHORT=value`, for
-/// the names `tool` declares. A `Boolean` option takes the next word only when it is `true` or
-/// `false`, in any case; alone it is true, as Barclay reads a flag. A word that is not a declared
-/// option (`-h`, a name the tool lacks) is left as it is, for `argument_check` to answer.
-pub fn from_barclay(tool: &str, words: &[String]) -> Vec<String> {
-    let mut out = Vec::with_capacity(words.len());
-    let mut words = words.iter().peekable();
-    while let Some(word) = words.next() {
-        let (name, attached) = match word.trim_start_matches('-').split_once('=') {
-            Some((name, value)) => (name, Some(value)),
-            None => (word.trim_start_matches('-'), None),
-        };
-        let full = (word.starts_with('-') && !name.is_empty())
-            .then_some(name)
-            .filter(|name| !BARCLAY_COMMON.contains(name))
-            .and_then(|name| crate::argument_check::full_name(tool, &name.to_uppercase()));
-        let Some(full) = full else {
-            out.push(word.clone());
-            continue;
-        };
-        // jopt-simple, under Barclay, reads `--NAME=value` as `--NAME value`.
-        if let Some(value) = attached {
-            out.push(format!("{name}={value}"));
-            continue;
-        }
-        let value = if crate::argument_check::is_boolean(tool, full) {
-            match words.peek() {
-                Some(next)
-                    if next.eq_ignore_ascii_case("true") || next.eq_ignore_ascii_case("false") =>
-                {
-                    words.next().cloned()
-                }
-                _ => Some("true".to_string()),
-            }
-        } else {
-            words.next().cloned()
-        };
-        match value {
-            Some(value) => out.push(format!("{name}={value}")),
-            None => out.push(word.clone()),
-        }
-    }
-    out
-}
-
-/// Each `NAME=` word, after the program, joined with the word after it: `I= x.bam` is `I=x.bam`.
-fn joined(raw: Vec<String>) -> Vec<String> {
-    let mut words = Vec::with_capacity(raw.len());
-    let mut raw = raw.into_iter();
-    words.extend(raw.next());
-    while let Some(word) = raw.next() {
-        let open =
-            !word.starts_with('-') && word.split_once('=').is_some_and(|(_, v)| v.is_empty());
-        match if open { raw.next() } else { None } {
-            Some(value) => words.push(word + &value),
-            None => words.push(word),
-        }
-    }
-    words
-}
-
-/// One word under its full name, when `tool` declares the name it starts with.
-fn canonical(tool: &str, word: &str) -> String {
-    if word.starts_with('-') {
-        return word.to_string();
-    }
-    match word.split_once('=') {
-        Some((name, value)) => match crate::argument_check::full_name(tool, &name.to_uppercase()) {
-            Some(full) => format!("{full}={value}"),
-            None => word.to_string(),
-        },
-        None => word.to_string(),
-    }
+/// The words that are no option's.
+pub fn positional() -> Vec<String> {
+    line().map_or(Vec::new(), |line| {
+        line.words[line.words.len() - line.positional..].to_vec()
+    })
 }
 
 /// The value of the first word that starts with `key`, which carries its `=` (`"INPUT="`).
@@ -193,58 +122,8 @@ pub fn collection(args: &[String], keys: &[&str]) -> Vec<String> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn a_short_or_lower_case_name_reads_as_the_full_one() {
-        assert_eq!(canonical("DownsampleSam", "P=0.5"), "PROBABILITY=0.5");
-        assert_eq!(
-            canonical("DownsampleSam", "probability=0.5"),
-            "PROBABILITY=0.5"
-        );
-        assert_eq!(canonical("DownsampleSam", "I=a=b.bam"), "INPUT=a=b.bam");
-        assert_eq!(
-            canonical("DownsampleSam", "NOT_AN_OPTION=1"),
-            "NOT_AN_OPTION=1"
-        );
-        assert_eq!(canonical("DownsampleSam", "--P"), "--P");
-    }
-
     fn words(line: &str) -> Vec<String> {
         line.split(' ').map(str::to_string).collect()
-    }
-
-    #[test]
-    fn the_new_syntax_reads_as_name_value() {
-        assert_eq!(
-            from_barclay(
-                "SortSam",
-                &words(
-                    "--INPUT in.bam -O out.bam --SORT_ORDER coordinate --CREATE_INDEX -R ref.fa"
-                )
-            ),
-            words("INPUT=in.bam O=out.bam SORT_ORDER=coordinate CREATE_INDEX=true R=ref.fa")
-        );
-        assert_eq!(
-            from_barclay("SortSam", &words("--CREATE_INDEX false --QUIET TRUE -I x")),
-            words("CREATE_INDEX=false QUIET=TRUE I=x")
-        );
-        // An attached value is read as a separate one is.
-        assert_eq!(
-            from_barclay(
-                "SortSam",
-                &words("--INPUT=x -SO=coordinate --CREATE_INDEX=false")
-            ),
-            words("INPUT=x SO=coordinate CREATE_INDEX=false")
-        );
-        // Help and an undeclared name are left for argument_check to answer.
-        assert_eq!(
-            from_barclay("SortSam", &words("-h --NOPE 1 --NOPE=2")),
-            words("-h --NOPE 1 --NOPE=2")
-        );
-        // A legacy line is untouched.
-        assert_eq!(
-            from_barclay("SortSam", &words("I=in.bam O=out.bam")),
-            words("I=in.bam O=out.bam")
-        );
     }
 
     #[test]
@@ -270,14 +149,6 @@ mod tests {
         let args = words("tool R=null I=a.bam I=null I=b.bam");
         assert_eq!(arg(&args, "R="), None);
         assert_eq!(all(&args, "INPUT=", "I="), vec!["b.bam".to_string()]);
-    }
-
-    #[test]
-    fn an_empty_value_takes_the_next_word() {
-        assert_eq!(
-            joined(words("tool I= in.bam O=x.bam -X= y A=")),
-            words("tool I=in.bam O=x.bam -X= y A=")
-        );
     }
 
     #[test]

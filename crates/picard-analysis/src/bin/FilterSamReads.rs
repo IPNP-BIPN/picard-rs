@@ -152,10 +152,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     if !errors.is_empty() {
-        for message in &errors {
-            eprintln!("{message}");
-        }
-        std::process::exit(1);
+        picard_analysis::metrics_cli::refuse_validation("FilterSamReads", &errors);
     }
 
     if let Some(stringency) = arg(&args, "VALIDATION_STRINGENCY=") {

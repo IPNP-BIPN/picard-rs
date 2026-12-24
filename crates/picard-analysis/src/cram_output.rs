@@ -134,13 +134,21 @@ pub fn write(path: &str, bam: Vec<u8>) -> std::io::Result<()> {
     write_from_bam(path, &bam, create_index_argument())
 }
 
+static SIDE_FILES: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+
+/// For a tool whose constructor sets `CREATE_INDEX` and `CREATE_MD5_FILE`: both hold unless the
+/// command line says otherwise.
+pub fn side_files_by_default() {
+    let _ = SIDE_FILES.set(());
+}
+
 /// `CREATE_INDEX` as this process was given it, in either spelling, the last one winning.
 pub fn create_index_argument() -> bool {
     boolean_argument("CREATE_INDEX=")
 }
 
 fn boolean_argument(prefix: &str) -> bool {
-    let mut value = false;
+    let mut value = SIDE_FILES.get().is_some();
     for raw in crate::args::process().into_iter().skip(1) {
         if let Some(v) = raw.trim_start_matches('-').strip_prefix(prefix) {
             value = v.eq_ignore_ascii_case("true");
@@ -149,19 +157,48 @@ fn boolean_argument(prefix: &str) -> bool {
     value
 }
 
-/// The CRAM, and with `CREATE_MD5_FILE` its digest beside it as `Md5CalculatingOutputStream`
-/// leaves it: thirty-two lower-case hex digits and no newline.
-fn write_with_md5(path: &str, bytes: &[u8]) -> std::io::Result<()> {
-    use md5::{Digest, Md5};
-    std::fs::write(path, bytes)?;
-    if boolean_argument("CREATE_MD5_FILE=") {
-        let digest: String = Md5::digest(bytes)
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
-        std::fs::write(format!("{path}.md5"), digest)?;
+/// With `CREATE_MD5_FILE`, the digest of the finished file beside it as `Md5CalculatingOutputStream`
+/// leaves it: thirty-two lower-case hex digits and no newline. Only a regular file has one.
+pub fn write_digest(path: &str) -> std::io::Result<()> {
+    use std::io::BufRead;
+    let mut digest = Digest::asked();
+    if digest.0.is_none() || !std::fs::metadata(path)?.is_file() {
+        return Ok(());
     }
-    Ok(())
+    let mut file = std::io::BufReader::with_capacity(1 << 20, std::fs::File::open(path)?);
+    loop {
+        let bytes = file.fill_buf()?;
+        if bytes.is_empty() {
+            break;
+        }
+        digest.update(bytes);
+        let read = bytes.len();
+        file.consume(read);
+    }
+    digest.write_beside(path)
+}
+
+/// The digest `CREATE_MD5_FILE` asks for, of the bytes given to it: a gzipped FASTQ's is its text's,
+/// since `Md5CalculatingOutputStream` is put around the stream that compresses (IOUtil.java:872).
+pub struct Digest(Option<md5::Md5>);
+
+impl Digest {
+    pub fn asked() -> Digest {
+        Digest(boolean_argument("CREATE_MD5_FILE=").then(md5::Md5::default))
+    }
+
+    pub fn update(&mut self, bytes: &[u8]) {
+        if let Some(md5) = &mut self.0 {
+            md5::Digest::update(md5, bytes);
+        }
+    }
+
+    pub fn write_beside(self, path: &str) -> std::io::Result<()> {
+        let Some(md5) = self.0 else { return Ok(()) };
+        let digest = md5::Digest::finalize(md5);
+        let digest: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+        std::fs::write(format!("{path}.md5"), digest)
+    }
 }
 
 /// `header` and `records` written to `path` as a CRAM.
@@ -171,7 +208,7 @@ pub fn write_records(
     records: &[htsjdk_bam::record::BamRecord],
 ) -> std::io::Result<()> {
     match encode(path, header, records) {
-        Ok(bytes) => write_with_md5(path, &bytes),
+        Ok(bytes) => std::fs::write(path, bytes).and_then(|()| write_digest(path)),
         Err(line) => {
             std::fs::write(path, [])?;
             crate::metrics_cli::thrown(&line)
@@ -206,13 +243,11 @@ pub struct CramFile {
     file: std::io::BufWriter<std::fs::File>,
     path: String,
     coordinate: bool,
-    md5: Option<md5::Md5>,
 }
 
 impl CramFile {
     /// Creates `path` for `header`, as the BAM writer would have stamped it.
     pub fn create(path: &str, header: &htsjdk_bam::header::SamHeader) -> std::io::Result<CramFile> {
-        use md5::Digest;
         // The header the whole-file path read back from the BAM it wrote.
         let header = htsjdk_bam::reader::parse_header_text(&header.encode());
         // shortcut: the reference source lives until exit, as `CramWriter` borrows it; one per
@@ -229,7 +264,6 @@ impl CramFile {
             file: std::io::BufWriter::new(std::fs::File::create(path)?),
             path: path.to_string(),
             coordinate,
-            md5: boolean_argument("CREATE_MD5_FILE=").then(md5::Md5::new),
         })
     }
 
@@ -240,27 +274,17 @@ impl CramFile {
             self.fail(&error.java_line());
         }
         let bytes = self.writer.take_output();
-        self.put(&bytes)
-    }
-
-    fn put(&mut self, bytes: &[u8]) -> std::io::Result<()> {
-        use md5::Digest;
-        if let Some(md5) = &mut self.md5 {
-            md5.update(bytes);
-        }
-        std::io::Write::write_all(&mut self.file, bytes)
+        std::io::Write::write_all(&mut self.file, &bytes)
     }
 
     /// The last container, the EOF container, and with `create_index` the `.bai`, which
     /// `CRAMBAIIndexer` refuses for a header that is not coordinate-sorted.
     pub fn finish(self, create_index: bool) -> std::io::Result<()> {
-        use md5::Digest;
         let CramFile {
             writer,
             mut file,
             path,
             coordinate,
-            md5,
         } = self;
         if create_index && !coordinate {
             fail(
@@ -274,11 +298,7 @@ impl CramFile {
             .unwrap_or_else(|error| fail(&mut file, &path, &error.java_line()));
         std::io::Write::write_all(&mut file, &rest)?;
         std::io::Write::flush(&mut file)?;
-        if let Some(mut md5) = md5 {
-            md5.update(&rest);
-            let digest: String = md5.finalize().iter().map(|b| format!("{b:02x}")).collect();
-            std::fs::write(format!("{path}.md5"), digest)?;
-        }
+        write_digest(&path)?;
         if create_index {
             std::fs::write(format!("{path}.bai"), index.unwrap_or_default())?;
         }
@@ -333,7 +353,8 @@ pub fn write_records_indexed(
             .map_err(|error| error.java_line());
     match written {
         Ok((bytes, index)) => {
-            write_with_md5(path, &bytes)?;
+            std::fs::write(path, bytes)?;
+            write_digest(path)?;
             std::fs::write(&index_path, index)
         }
         Err(line) => {

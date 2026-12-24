@@ -733,3 +733,151 @@ fn the_primary_is_picards() {
     );
     dump.check("merge_bam_alignment_hits");
 }
+
+/// Runs the tool on `unmapped` and `aligned`, `chr1` being forty bases long, the former on standard
+/// input where it is `piped`: the exit code, what is logged without the clock and the output.
+fn logged(
+    name: &str,
+    unmapped: &str,
+    aligned: &str,
+    piped: bool,
+    order: &str,
+) -> (i32, String, String) {
+    let dir = std::env::temp_dir().join(format!("picard-rs-mba-{name}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = |name: &str, text: &str| {
+        std::fs::write(dir.join(name), text).unwrap();
+        dir.join(name).display().to_string()
+    };
+    let reference = file("ref.fasta", &format!(">chr1\n{}\n", acgt(40)));
+    file("ref.dict", "@HD\tVN:1.6\n@SQ\tSN:chr1\tLN:40\n");
+    let whole = file("u.sam", unmapped);
+    let output = dir.join("o.sam");
+    let ran = Command::new(env!("CARGO_BIN_EXE_MergeBamAlignment"))
+        .arg(format!(
+            "UNMAPPED_BAM={}",
+            if piped { "/dev/stdin" } else { &whole }
+        ))
+        .arg(format!("ALIGNED_BAM={}", file("a.sam", aligned)))
+        .arg(format!("REFERENCE_SEQUENCE={reference}"))
+        .arg(format!("OUTPUT={}", output.display()))
+        .arg(format!("SORT_ORDER={order}"))
+        .arg("QUIET=true")
+        .arg("VALIDATION_STRINGENCY=SILENT")
+        .stdin(std::process::Stdio::from(cat(&whole)))
+        .output()
+        .unwrap();
+    let said = String::from_utf8(ran.stderr).unwrap();
+    let said = said
+        .lines()
+        .filter_map(|line| match line.splitn(4, '\t').collect::<Vec<_>>()[..] {
+            ["INFO", ..] => None,
+            [level @ ("WARNING" | "ERROR"), _, class, said] => {
+                Some(format!("{level} {class} {said}\n"))
+            }
+            _ => line.starts_with("Exception").then(|| format!("{line}\n")),
+        });
+    let said = said.collect();
+    let written = std::fs::read_to_string(&output).unwrap_or_default();
+    std::fs::remove_dir_all(&dir).unwrap();
+    (ran.status.code().unwrap(), said, written)
+}
+
+/// What `path` holds, in a pipe.
+fn cat(path: &str) -> std::process::ChildStdout {
+    let cat = Command::new("cat")
+        .arg(path)
+        .stdout(std::process::Stdio::piped())
+        .spawn();
+    cat.unwrap().stdout.unwrap()
+}
+
+/// SamAlignmentMerger.java:179-192, new in 3.5.0: what came through a pipe is gone, so the merge
+/// cannot begin again with the aligned reads sorted.
+#[test]
+fn only_a_file_is_merged_again_with_the_aligned_reads_sorted() {
+    let read =
+        |name: &str| format!("{name}\t4\t*\t0\t0\t*\t*\t0\t0\tACGTACGT\tIIIIIIII\tRG:Z:rg1\n");
+    let hit =
+        |name: &str| format!("{name}\t0\tchr1\t1\t60\t8M\t*\t0\t0\tACGTACGT\tIIIIIIII\tRG:Z:rg1\n");
+    let unmapped = format!("{UNMAPPED_HEADER}{}{}", read("a"), read("b"));
+    let sorted = format!("{ALIGNED_HEADER_40}{}{}", hit("a"), hit("b"));
+    let unsorted = format!("{ALIGNED_HEADER_40}{}{}", hit("b"), hit("a"));
+    let (code, said, merged) = logged("file", &unmapped, &unsorted, false, "queryname");
+    let why = "Underlying iterator is not queryname sorted";
+    let again =
+        "Exception merging bam alignment - attempting to sort aligned reads and try again: ";
+    assert_eq!(
+        (code, said),
+        (0, format!("WARNING SamAlignmentMerger {again}{why}\n"))
+    );
+    let piped = logged("sorted", &unmapped, &sorted, true, "queryname");
+    assert_eq!(piped, (0, String::new(), merged));
+    let (code, said, _) = logged("piped", &unmapped, &unsorted, true, "queryname");
+    let refused = "Input is not regular file, cannot sort and restart. Please queryname sort the input prior to piping it in.";
+    let thrown = format!("Exception in thread \"main\" java.lang.IllegalStateException: {why}");
+    assert_eq!(
+        (code, said),
+        (1, format!("ERROR SamAlignmentMerger {refused}\n{thrown}\n"))
+    );
+}
+
+/// AbstractAlignmentMerger.java:686: a read with nothing left to align, as one aligned past the end
+/// of its contig has once it is clipped, is made unmapped, and its alignment logged as the aligner
+/// gave it. The same is said whether the reads are merged in turn or by several threads. The lines
+/// are those of Picard 3.5.0 on these files.
+#[test]
+fn a_read_made_unmapped_is_logged_with_its_alignment() {
+    let read = |name: &str, flag: u16, tags: &str| {
+        format!("{name}\t{flag}\t*\t0\t0\t*\t*\t0\t0\tACGTACGT\tIIIIIIII\tRG:Z:rg1{tags}\n")
+    };
+    let hit = |name: &str, flag: u16, start: i32, cigar: &str, tags: &str| {
+        let bases = if cigar == "4H4M" {
+            "ACGT\tIIII"
+        } else {
+            "ACGTACGT\tIIIIIIII"
+        };
+        format!("{name}\t{flag}\tchr1\t{start}\t60\t{cigar}\t*\t0\t0\t{bases}{tags}")
+    };
+    let unmapped = [
+        read("a", 4, "\tXT:i:1"),
+        read("b", 4, ""),
+        read("c", 77, ""),
+        read("c", 141, ""),
+    ];
+    let unmapped = format!("{UNMAPPED_HEADER}{}", unmapped.concat());
+    let aligned = [
+        hit("a", 16, 1, "8M", "\tzz:Z:kept\tNM:i:0"),
+        hit("b", 0, 41, "8M", "\tzz:Z:kept"),
+        hit("c", 65, 1, "8M", "\tHI:i:0"),
+        hit("c", 129, 50, "4H4M", "\tHI:i:0\tzz:Z:x"),
+        hit("c", 321, 60, "8M", "\tHI:i:1\tzz:Z:y"),
+        hit("c", 385, 20, "8M", "\tHI:i:1"),
+    ];
+    let aligned = format!("{ALIGNED_HEADER_40}{}\n", aligned.join("\n"));
+    let none_left =
+        "WARNING AbstractAlignmentMerger Record contains no unclipped bases; making unmapped: ";
+    let expected = [
+        none_left.to_string() + &hit("a", 16, 1, "8M", "\tNM:i:0\tzz:Z:kept"),
+        none_left.to_string() + &hit("b", 0, 41, "8M", "\tzz:Z:kept"),
+        none_left.to_string()
+            + "c\t129\tchr1\t50\t60\t4S4M\t*\t0\t0\tNNNNACGT\t####IIII\tHI:i:0\tzz:Z:x",
+        none_left.to_string() + &hit("c", 321, 60, "8M", "\tHI:i:1\tzz:Z:y"),
+        String::new(),
+    ];
+    for order in ["coordinate", "queryname"] {
+        let (code, said, _) = logged(order, &unmapped, &aligned, false, order);
+        assert_eq!((code, said), (0, expected.join("\n")), "{order}");
+    }
+    // The aligned reads out of order, which are sorted and merged in turn.
+    let (head, last) = aligned.split_at(aligned.find("b\t0").unwrap());
+    let (b, c) = last.split_at(last.find("c\t65").unwrap());
+    let (_, said, _) = logged(
+        "resorted",
+        &unmapped,
+        &format!("{head}{c}{b}"),
+        false,
+        "queryname",
+    );
+    assert!(said.ends_with(&expected.join("\n")), "{said}");
+}

@@ -626,7 +626,7 @@ fn main() {
     let input = args.required("INPUT");
     let output = args.required("OUTPUT");
     let dictionary_path = args.get("SEQUENCE_DICTIONARY").map(str::to_string);
-    let records_in_memory = args.int("nRecordsInMemory", 50000);
+    let records_in_memory = args.int("NRECORDSINMEMORY", 50000);
 
     // `IOUtil.assertFileIsReadable(INPUT)`, `assertFileIsWritable(OUTPUT)`.
     if !std::path::Path::new(&input).is_file() {

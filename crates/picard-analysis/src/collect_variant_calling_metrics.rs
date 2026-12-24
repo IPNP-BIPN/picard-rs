@@ -354,6 +354,19 @@ impl Site {
     pub fn is_simple_insertion(&self) -> bool {
         self.is_simple_indel() && self.reference.len() == 1
     }
+    /// `VariantContext.subContextFromSample` of a GVCF's one sample, which is what
+    /// `GvcfMetricAccumulator.accumulate` counts: an alternate its genotype does not call, as every
+    /// record's `<NON_REF>` is, is left out. The calls keep the record's allele numbers, of which
+    /// only equality and zero are read, and the depths are not cut there either.
+    pub fn called_alternates_only(mut self) -> Self {
+        let mut allele = 0;
+        let calls = &self.calls;
+        self.alternates.retain(|_| {
+            allele += 1;
+            calls.iter().any(|c| c.alleles.contains(&Some(allele)))
+        });
+        self
+    }
     /// `isVariantExcluded`: a site with no alternate, or one where every call is homozygous
     /// reference, never reaches a counter at all.
     pub fn is_excluded(&self) -> bool {

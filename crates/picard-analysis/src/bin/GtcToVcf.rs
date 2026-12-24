@@ -14,7 +14,7 @@ use picard_analysis::extract_run::java_double_to_string;
 use picard_analysis::fingerprint::reference_path;
 use picard_analysis::gtc_to_vcf::{variant_line, Call, Cluster, Transformation};
 use picard_analysis::infinium::{Bpm, Egt, ExtendedManifest, Gtc, ReadError, Reader};
-use picard_analysis::metrics_cli::{refuse_validation, thrown, Args};
+use picard_analysis::metrics_cli::{dictionary_text, refuse_validation, thrown, Args};
 use picard_analysis::vcf_io::parse_sam_dictionary;
 use std::io::{Read, Seek, Write};
 
@@ -108,11 +108,7 @@ fn main() {
     let strict_zeroed = args.bool("DO_NOT_ALLOW_CALLS_ON_ZEROED_OUT_ASSAYS", false);
 
     // `customCommandLineValidation`: the dictionary must say GRCh37.
-    let dict_path = match reference.rsplit_once('.') {
-        Some((stem, _)) => format!("{stem}.dict"),
-        None => format!("{reference}.dict"),
-    };
-    let dictionary = std::fs::read_to_string(&dict_path)
+    let dictionary = dictionary_text(&reference)
         .map(|t| parse_sam_dictionary(&t))
         .unwrap_or_default();
     match dictionary.first().and_then(|s| s.assembly.clone()) {

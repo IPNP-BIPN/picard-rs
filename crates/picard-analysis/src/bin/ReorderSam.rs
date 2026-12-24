@@ -21,10 +21,12 @@ use htsjdk_bam::record::BamRecord;
 use htsjdk_bam::text_parse::ValidationStringency;
 use picard_analysis::args::{arg, flag};
 use picard_analysis::bam_stream::{AsRead, Input};
+use picard_analysis::metrics_cli::thrown;
 use picard_analysis::reorder_sam::{reorder_header, reorder_record, stays, Options};
 use picard_analysis::rewrite::Put;
 use picard_analysis::sort_sam::{sorting_args, Sorting};
-use picard_analysis::stream_output::Output;
+use picard_analysis::stream_output::{check_file_is_readable, check_file_is_writable, Output};
+use picard_analysis::vcf_io::log_error;
 
 /// The text of a SAM or BAM input's header, for a dictionary read from one. Its records are read
 /// through and checked as the whole text was, and none is kept.
@@ -40,7 +42,7 @@ fn read_as_sam(path: &str) -> Result<String, Box<dyn std::error::Error>> {
 /// `SAMSequenceDictionaryExtractor.extractDictionary`: a FASTA's dictionary is the `.dict` file
 /// beside it, and any other file is read for its own header.
 fn read_dictionary(path: &str) -> Result<String, Box<dyn std::error::Error>> {
-    for suffix in [".fasta", ".fa"] {
+    for suffix in [".fasta", ".fasta.gz", ".fa", ".fa.gz"] {
         if let Some(stem) = path.strip_suffix(suffix) {
             let beside = format!("{stem}.dict");
             if std::path::Path::new(&beside).exists() {
@@ -80,12 +82,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         allow_contig_length_discordance: flag(&args, "ALLOW_CONTIG_LENGTH_DISCORDANCE=", false),
     };
 
+    for file in [&input, &dictionary] {
+        check_file_is_readable(file).unwrap_or_else(|e| thrown(&e));
+    }
+    check_file_is_writable(&output).unwrap_or_else(|e| thrown(&e));
     let opened = Input::open_with(&input, ValidationStringency::Lenient)?;
     let streamed = opened.streams();
     let (header, records) = opened.into_parts();
     let dict = read_dictionary(&dictionary)?;
     let (out_header, new_index, sort) =
-        reorder_header(header, &dict, &options).map_err(|e| format!("{e:?}"))?;
+        reorder_header(header, &dict, &options).unwrap_or_else(|e| {
+            // `log.error(Throwable)`: a line with no message, then the exception's own.
+            log_error("ReorderSam", &format!("\npicard.PicardException: {e}"));
+            std::process::exit(1)
+        });
     // `SAMFileWriterFactory.makeWriter` decides by the output's name: `.sam` is text, a CRAM name
     // is CRAM, anything else is a BAM, including the `output.txt` the arrays pass.
     let mut out = Output::create(&output, &out_header, false)?;

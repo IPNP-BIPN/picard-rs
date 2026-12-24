@@ -15,6 +15,8 @@
 
 use std::io::Read;
 
+mod common;
+
 use picard_analysis::find_mendelian_violations::{
     accumulate, collect, is_mendelian_violation, render, Genotype, Metrics, Options, Outcome, Sex,
     Site, Trio, Violation,
@@ -153,6 +155,20 @@ fn a_violation_is_named_as_well_as_counted() {
         .map(|(_, violation)| violation)
         .collect();
     assert_eq!(violations, vec![Violation::HomRefHomVarHom]);
+}
+
+/// `FindMendelianViolationsTest.testFindMedelianViolations`: chrX:155701382 of
+/// `CEUTrio_plus_FAKE.vcf`, whose father is not called. Picard leaves it out of `FAKE.vcf`, though
+/// a son has his X from his mother (MendelianViolationDetector.java:126).
+#[test]
+fn a_parent_that_is_not_called_takes_the_trio_out_even_where_the_child_is_haploid() {
+    let judged = |father: &str| {
+        let site = site("chrX", genotype(father), genotype("0/0"), genotype("1/1"));
+        collect(&[site], &trio(Sex::Male), &Options::default()).1
+    };
+    assert_eq!(judged("./."), vec![]);
+    let kinds: Vec<Violation> = judged("0/0").into_iter().map(|(_, kind)| kind).collect();
+    assert_eq!(kinds, vec![Violation::HaploidDenovo]);
 }
 
 /// The floor that a de-novo call is judged by is the likelihood, not the quality.
@@ -382,4 +398,46 @@ fn an_allele_may_come_from_either_parent() {
     // And a child homozygous for either allele has one that came from nowhere.
     assert!(is_mendelian_violation(&mother, &father, &genotype("0/0")));
     assert!(is_mendelian_violation(&mother, &father, &genotype("1/1")));
+}
+
+/// The rows are in the order of `mergeMetrics`' `HashMap`, not the pedigree's
+/// (MendelianViolationDetector.java:349): Picard's own, for the two trios of
+/// `FindMendelianViolationsTest.testFindMedelianViolations`.
+#[test]
+fn the_trios_are_written_in_the_hash_map_s_order() {
+    let dir = std::env::temp_dir().join(format!("picard-rs-trios-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = |name: &str, text: &str| {
+        let path = dir.join(name);
+        std::fs::write(&path, text).unwrap();
+        path.display().to_string()
+    };
+    let vcf = file(
+        "in.vcf",
+        "##fileformat=VCFv4.2\n##contig=<ID=1,length=1000>\n\
+         #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tFAKE\tNA12878\tNA12891\tNA12892\n",
+    );
+    file("in.vcf.idx", ""); // looked for, not read
+    let trios = file(
+        "in.ped",
+        "FAKE FAKE NA12891 NA12892 1 0\nNA12878 NA12878 NA12891 NA12892 2 0\n",
+    );
+    let output = dir.join("out.txt");
+    let ran = common::run(
+        env!("CARGO_BIN_EXE_FindMendelianViolations"),
+        &[
+            format!("I={vcf}"),
+            format!("PED={trios}"),
+            format!("O={}", output.display()),
+        ],
+    );
+    assert_eq!(ran.code, 0, "{}", ran.said);
+    let written = std::fs::read_to_string(&output).unwrap();
+    let families: Vec<&str> = written
+        .lines()
+        .filter(|line| line.contains("NA12892\tNA12891"))
+        .filter_map(|line| line.split('\t').next())
+        .collect();
+    assert_eq!(families, ["NA12878", "FAKE"]);
+    std::fs::remove_dir_all(&dir).ok();
 }

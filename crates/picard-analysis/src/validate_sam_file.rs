@@ -42,8 +42,8 @@
 //! reference/position checks, `INVALID_INSERT_SIZE`, the mapped read's empty-dictionary /
 //! missing-reference-name checks, and `isValidReferenceIndexAndPosition`), the `duplicate`
 //! sort order, the secondary base calls (`E2`/`U2`) and duplicate/`CG` tag checks, the header parser's own
-//! validation errors (`HEADER_RECORD_MISSING_REQUIRED_TAG`, `MISSING_VERSION_NUMBER` when `VN` is
-//! absent), BAM/CRAM input, and the quality-format detector.
+//! validation errors (`HEADER_RECORD_MISSING_REQUIRED_TAG`), BAM/CRAM input, and the quality-format
+//! detector.
 //!
 //! The quality-format detector is safe to defer here: `ValidateSamFile` calls
 //! `generateBestGuess(SAM, Standard)`, the expected-quality branch with `checkExpected = false`,
@@ -264,16 +264,11 @@ impl Findings<'_> {
 
 /// `SamFileValidator.validateHeader`, restricted to the reference-free checks in scope.
 fn validate_header(header: &SamHeader, rep: &mut Report) {
-    // Version: getVersion() is the @HD VN attribute. (A missing VN is a parser-level error here and
-    // is deferred; if present it must be one of the acceptable versions.)
+    // Version: getVersion() is the @HD VN attribute, which `new SAMFileHeader()` sets to the current
+    // version, so a header with no @HD line, or an empty file, has an acceptable one and
+    // MISSING_VERSION_NUMBER is never reported.
     match header.attributes.get("VN") {
-        None => rep.add(
-            ERROR,
-            "MISSING_VERSION_NUMBER",
-            None,
-            None,
-            "Header has no version number",
-        ),
+        None => {}
         Some(v) if !ACCEPTABLE_VERSIONS.contains(&v) => rep.add(
             ERROR,
             "INVALID_VERSION_NUMBER",

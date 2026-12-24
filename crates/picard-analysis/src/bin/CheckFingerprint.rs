@@ -18,6 +18,7 @@ use picard_analysis::fingerprint::{
     Fingerprint, HaplotypeMap, MatchResults, Probs, SamOptions, SharedRandom,
 };
 use picard_analysis::metrics_cli::{refuse_validation, thrown, Args};
+use picard_analysis::stream_output::{check_file_is_readable, check_file_is_writable};
 use picard_analysis::theoretical_sensitivity::JavaRandom;
 use picard_analysis::vcf_io::{header_dictionary, is_same_sequence, Sequence, VcfReader};
 
@@ -190,6 +191,12 @@ fn main() {
         );
     }
 
+    picard_analysis::crosscheck_run::refuse_cram_without_reference(
+        TOOL,
+        args.get("REFERENCE_SEQUENCE"),
+        &[std::slice::from_ref(&input)],
+    );
+
     let (detail_path, summary_path) = match args.get("OUTPUT") {
         Some(prefix) => (
             format!("{prefix}.fingerprinting_detail_metrics"),
@@ -201,6 +208,12 @@ fn main() {
         ),
     };
 
+    for file in [&input, &map_path, &genotypes] {
+        check_file_is_readable(file).unwrap_or_else(|e| thrown(&e));
+    }
+    for file in [&detail_path, &summary_path] {
+        check_file_is_writable(file).unwrap_or_else(|e| thrown(&e));
+    }
     let map = HaplotypeMap::load(&map_path).unwrap_or_else(|e| thrown(&e));
 
     // `doWork` asserts the INPUT's dictionary against the GENOTYPES', then against the map's, each

@@ -9,6 +9,19 @@
     "actually observe. A tool whose accepted rows all produce one output has an array",
     "that covers its arguments without testing them."
   ],
+  "normalisations": {
+    "bgzf-content": "decode",
+    "start-time": "mask",
+    "line-prefixes": "mask",
+    "error-log-time": "mask",
+    "run-frame": "mask",
+    "stderr-frame": "mask",
+    "hashset-order": "mask",
+    "bam-index-content": "decode",
+    "tribble-time": "mask",
+    "pdf-pages": "mask",
+    "fdlibm-math": "mask"
+  },
   "tools": {
     "AccumulateQualityYieldMetrics": {
       "rows": 6,
@@ -16,6 +29,7 @@
       "rejected": 0,
       "distinct_outputs": 2,
       "distinct_rejections": 0,
+      "normalised": [],
       "matched": 6,
       "t": 2,
       "share": 1.0
@@ -24,8 +38,11 @@
       "rows": 15,
       "accepted": 12,
       "rejected": 3,
-      "distinct_outputs": 4,
+      "distinct_outputs": 12,
       "distinct_rejections": 1,
+      "normalised": [
+        "start-time"
+      ],
       "matched": 15,
       "t": 2,
       "share": 1.0
@@ -36,6 +53,9 @@
       "rejected": 3,
       "distinct_outputs": 6,
       "distinct_rejections": 1,
+      "normalised": [
+        "bgzf-content"
+      ],
       "matched": 13,
       "t": 2,
       "share": 1.0
@@ -46,6 +66,9 @@
       "rejected": 0,
       "distinct_outputs": 4,
       "distinct_rejections": 0,
+      "normalised": [
+        "bgzf-content"
+      ],
       "matched": 9,
       "t": 2,
       "share": 1.0
@@ -56,6 +79,10 @@
       "rejected": 8,
       "distinct_outputs": 13,
       "distinct_rejections": 5,
+      "normalised": [
+        "bgzf-content",
+        "error-log-time"
+      ],
       "matched": 21,
       "t": 2,
       "share": 1.0
@@ -66,6 +93,7 @@
       "rejected": 4,
       "distinct_outputs": 14,
       "distinct_rejections": 1,
+      "normalised": [],
       "matched": 18,
       "t": 2,
       "share": 1.0
@@ -76,6 +104,7 @@
       "rejected": 6,
       "distinct_outputs": 1,
       "distinct_rejections": 2,
+      "normalised": [],
       "matched": 9,
       "t": 2,
       "share": 1.0
@@ -86,6 +115,9 @@
       "rejected": 10,
       "distinct_outputs": 6,
       "distinct_rejections": 5,
+      "normalised": [
+        "bgzf-content"
+      ],
       "matched": 17,
       "t": 2,
       "share": 1.0
@@ -96,6 +128,7 @@
       "rejected": 0,
       "distinct_outputs": 4,
       "distinct_rejections": 0,
+      "normalised": [],
       "matched": 10,
       "t": 2,
       "share": 1.0
@@ -106,6 +139,7 @@
       "rejected": 6,
       "distinct_outputs": 2,
       "distinct_rejections": 2,
+      "normalised": [],
       "matched": 10,
       "t": 2,
       "share": 1.0
@@ -116,6 +150,7 @@
       "rejected": 9,
       "distinct_outputs": 3,
       "distinct_rejections": 2,
+      "normalised": [],
       "matched": 18,
       "t": 2,
       "share": 1.0
@@ -124,8 +159,11 @@
       "rows": 19,
       "accepted": 19,
       "rejected": 0,
-      "distinct_outputs": 12,
+      "distinct_outputs": 19,
       "distinct_rejections": 0,
+      "normalised": [
+        "start-time"
+      ],
       "matched": 19,
       "t": 2,
       "share": 1.0
@@ -136,6 +174,7 @@
       "rejected": 0,
       "distinct_outputs": 2,
       "distinct_rejections": 0,
+      "normalised": [],
       "matched": 6,
       "t": 2,
       "share": 1.0
@@ -146,6 +185,7 @@
       "rejected": 9,
       "distinct_outputs": 1,
       "distinct_rejections": 4,
+      "normalised": [],
       "matched": 13,
       "t": 2,
       "share": 1.0
@@ -156,6 +196,9 @@
       "rejected": 11,
       "distinct_outputs": 8,
       "distinct_rejections": 10,
+      "normalised": [
+        "start-time"
+      ],
       "matched": 19,
       "t": 2,
       "share": 1.0
@@ -166,6 +209,10 @@
       "rejected": 11,
       "distinct_outputs": 1,
       "distinct_rejections": 7,
+      "normalised": [
+        "error-log-time",
+        "stderr-frame"
+      ],
       "matched": 17,
       "t": 2,
       "share": 1.0
@@ -176,6 +223,9 @@
       "rejected": 6,
       "distinct_outputs": 2,
       "distinct_rejections": 1,
+      "normalised": [
+        "stderr-frame"
+      ],
       "matched": 12,
       "t": 2,
       "share": 1.0
@@ -186,6 +236,9 @@
       "rejected": 0,
       "distinct_outputs": 2,
       "distinct_rejections": 0,
+      "normalised": [
+        "bgzf-content"
+      ],
       "matched": 9,
       "t": 2,
       "share": 1.0
@@ -194,8 +247,11 @@
       "rows": 10,
       "accepted": 10,
       "rejected": 0,
-      "distinct_outputs": 5,
+      "distinct_outputs": 10,
       "distinct_rejections": 0,
+      "normalised": [
+        "start-time"
+      ],
       "matched": 10,
       "t": 2,
       "share": 1.0
@@ -204,8 +260,12 @@
       "rows": 20,
       "accepted": 20,
       "rejected": 0,
-      "distinct_outputs": 17,
+      "distinct_outputs": 20,
       "distinct_rejections": 0,
+      "normalised": [
+        "hashset-order",
+        "start-time"
+      ],
       "matched": 20,
       "t": 2,
       "share": 1.0
@@ -214,8 +274,12 @@
       "rows": 11,
       "accepted": 6,
       "rejected": 5,
-      "distinct_outputs": 3,
+      "distinct_outputs": 6,
       "distinct_rejections": 2,
+      "normalised": [
+        "error-log-time",
+        "start-time"
+      ],
       "matched": 11,
       "t": 2,
       "share": 1.0
@@ -224,8 +288,12 @@
       "rows": 12,
       "accepted": 9,
       "rejected": 3,
-      "distinct_outputs": 3,
+      "distinct_outputs": 9,
       "distinct_rejections": 2,
+      "normalised": [
+        "error-log-time",
+        "start-time"
+      ],
       "matched": 12,
       "t": 2,
       "share": 1.0
@@ -234,8 +302,12 @@
       "rows": 9,
       "accepted": 6,
       "rejected": 3,
-      "distinct_outputs": 4,
+      "distinct_outputs": 6,
       "distinct_rejections": 2,
+      "normalised": [
+        "error-log-time",
+        "start-time"
+      ],
       "matched": 9,
       "t": 2,
       "share": 1.0
@@ -244,8 +316,13 @@
       "rows": 27,
       "accepted": 22,
       "rejected": 5,
-      "distinct_outputs": 13,
+      "distinct_outputs": 22,
       "distinct_rejections": 3,
+      "normalised": [
+        "error-log-time",
+        "hashset-order",
+        "start-time"
+      ],
       "matched": 27,
       "t": 2,
       "share": 1.0
@@ -254,8 +331,12 @@
       "rows": 12,
       "accepted": 8,
       "rejected": 4,
-      "distinct_outputs": 4,
+      "distinct_outputs": 8,
       "distinct_rejections": 1,
+      "normalised": [
+        "error-log-time",
+        "start-time"
+      ],
       "matched": 12,
       "t": 2,
       "share": 1.0
@@ -264,8 +345,12 @@
       "rows": 17,
       "accepted": 10,
       "rejected": 7,
-      "distinct_outputs": 9,
+      "distinct_outputs": 10,
       "distinct_rejections": 3,
+      "normalised": [
+        "error-log-time",
+        "start-time"
+      ],
       "matched": 17,
       "t": 2,
       "share": 1.0
@@ -274,8 +359,11 @@
       "rows": 14,
       "accepted": 10,
       "rejected": 4,
-      "distinct_outputs": 8,
+      "distinct_outputs": 10,
       "distinct_rejections": 2,
+      "normalised": [
+        "start-time"
+      ],
       "matched": 14,
       "t": 2,
       "share": 1.0
@@ -284,8 +372,12 @@
       "rows": 14,
       "accepted": 8,
       "rejected": 6,
-      "distinct_outputs": 5,
+      "distinct_outputs": 8,
       "distinct_rejections": 4,
+      "normalised": [
+        "error-log-time",
+        "start-time"
+      ],
       "matched": 14,
       "t": 2,
       "share": 1.0
@@ -294,8 +386,11 @@
       "rows": 14,
       "accepted": 13,
       "rejected": 1,
-      "distinct_outputs": 11,
+      "distinct_outputs": 13,
       "distinct_rejections": 1,
+      "normalised": [
+        "start-time"
+      ],
       "matched": 14,
       "t": 2,
       "share": 1.0
@@ -304,8 +399,13 @@
       "rows": 22,
       "accepted": 12,
       "rejected": 10,
-      "distinct_outputs": 10,
+      "distinct_outputs": 12,
       "distinct_rejections": 3,
+      "normalised": [
+        "error-log-time",
+        "hashset-order",
+        "start-time"
+      ],
       "matched": 22,
       "t": 2,
       "share": 1.0
@@ -314,8 +414,11 @@
       "rows": 15,
       "accepted": 9,
       "rejected": 6,
-      "distinct_outputs": 6,
+      "distinct_outputs": 9,
       "distinct_rejections": 1,
+      "normalised": [
+        "start-time"
+      ],
       "matched": 15,
       "t": 2,
       "share": 1.0
@@ -324,8 +427,13 @@
       "rows": 16,
       "accepted": 9,
       "rejected": 7,
-      "distinct_outputs": 8,
+      "distinct_outputs": 9,
       "distinct_rejections": 3,
+      "normalised": [
+        "error-log-time",
+        "hashset-order",
+        "start-time"
+      ],
       "matched": 16,
       "t": 2,
       "share": 1.0
@@ -334,8 +442,12 @@
       "rows": 18,
       "accepted": 9,
       "rejected": 9,
-      "distinct_outputs": 8,
+      "distinct_outputs": 9,
       "distinct_rejections": 5,
+      "normalised": [
+        "error-log-time",
+        "start-time"
+      ],
       "matched": 18,
       "t": 2,
       "share": 1.0
@@ -344,8 +456,11 @@
       "rows": 10,
       "accepted": 10,
       "rejected": 0,
-      "distinct_outputs": 5,
+      "distinct_outputs": 10,
       "distinct_rejections": 0,
+      "normalised": [
+        "start-time"
+      ],
       "matched": 10,
       "t": 2,
       "share": 1.0
@@ -356,6 +471,9 @@
       "rejected": 4,
       "distinct_outputs": 8,
       "distinct_rejections": 2,
+      "normalised": [
+        "start-time"
+      ],
       "matched": 12,
       "t": 2,
       "share": 1.0
@@ -364,8 +482,12 @@
       "rows": 12,
       "accepted": 8,
       "rejected": 4,
-      "distinct_outputs": 7,
+      "distinct_outputs": 8,
       "distinct_rejections": 2,
+      "normalised": [
+        "error-log-time",
+        "start-time"
+      ],
       "matched": 12,
       "t": 2,
       "share": 1.0
@@ -374,8 +496,12 @@
       "rows": 22,
       "accepted": 16,
       "rejected": 6,
-      "distinct_outputs": 14,
+      "distinct_outputs": 16,
       "distinct_rejections": 3,
+      "normalised": [
+        "error-log-time",
+        "start-time"
+      ],
       "matched": 22,
       "t": 2,
       "share": 1.0
@@ -384,8 +510,13 @@
       "rows": 27,
       "accepted": 18,
       "rejected": 9,
-      "distinct_outputs": 14,
+      "distinct_outputs": 18,
       "distinct_rejections": 4,
+      "normalised": [
+        "error-log-time",
+        "hashset-order",
+        "start-time"
+      ],
       "matched": 27,
       "t": 2,
       "share": 1.0
@@ -394,8 +525,13 @@
       "rows": 19,
       "accepted": 10,
       "rejected": 9,
-      "distinct_outputs": 9,
+      "distinct_outputs": 10,
       "distinct_rejections": 4,
+      "normalised": [
+        "error-log-time",
+        "hashset-order",
+        "start-time"
+      ],
       "matched": 19,
       "t": 2,
       "share": 1.0
@@ -404,8 +540,12 @@
       "rows": 28,
       "accepted": 12,
       "rejected": 16,
-      "distinct_outputs": 11,
+      "distinct_outputs": 12,
       "distinct_rejections": 6,
+      "normalised": [
+        "error-log-time",
+        "start-time"
+      ],
       "matched": 28,
       "t": 2,
       "share": 1.0
@@ -414,8 +554,12 @@
       "rows": 19,
       "accepted": 10,
       "rejected": 9,
-      "distinct_outputs": 9,
+      "distinct_outputs": 10,
       "distinct_rejections": 4,
+      "normalised": [
+        "error-log-time",
+        "start-time"
+      ],
       "matched": 19,
       "t": 2,
       "share": 1.0
@@ -424,8 +568,12 @@
       "rows": 18,
       "accepted": 14,
       "rejected": 4,
-      "distinct_outputs": 10,
+      "distinct_outputs": 14,
       "distinct_rejections": 2,
+      "normalised": [
+        "error-log-time",
+        "start-time"
+      ],
       "matched": 18,
       "t": 2,
       "share": 1.0
@@ -434,8 +582,11 @@
       "rows": 10,
       "accepted": 10,
       "rejected": 0,
-      "distinct_outputs": 6,
+      "distinct_outputs": 10,
       "distinct_rejections": 0,
+      "normalised": [
+        "start-time"
+      ],
       "matched": 10,
       "t": 2,
       "share": 1.0
@@ -446,6 +597,10 @@
       "rejected": 8,
       "distinct_outputs": 2,
       "distinct_rejections": 2,
+      "normalised": [
+        "error-log-time",
+        "start-time"
+      ],
       "matched": 10,
       "t": 2,
       "share": 1.0
@@ -454,8 +609,12 @@
       "rows": 22,
       "accepted": 16,
       "rejected": 6,
-      "distinct_outputs": 14,
+      "distinct_outputs": 16,
       "distinct_rejections": 3,
+      "normalised": [
+        "error-log-time",
+        "start-time"
+      ],
       "matched": 22,
       "t": 2,
       "share": 1.0
@@ -466,6 +625,10 @@
       "rejected": 5,
       "distinct_outputs": 18,
       "distinct_rejections": 1,
+      "normalised": [
+        "error-log-time",
+        "start-time"
+      ],
       "matched": 23,
       "t": 2,
       "share": 1.0
@@ -476,6 +639,9 @@
       "rejected": 6,
       "distinct_outputs": 3,
       "distinct_rejections": 2,
+      "normalised": [
+        "error-log-time"
+      ],
       "matched": 15,
       "t": 2,
       "share": 1.0
@@ -486,6 +652,9 @@
       "rejected": 6,
       "distinct_outputs": 1,
       "distinct_rejections": 2,
+      "normalised": [
+        "error-log-time"
+      ],
       "matched": 10,
       "t": 2,
       "share": 1.0
@@ -496,6 +665,9 @@
       "rejected": 26,
       "distinct_outputs": 3,
       "distinct_rejections": 10,
+      "normalised": [
+        "start-time"
+      ],
       "matched": 32,
       "t": 2,
       "share": 1.0
@@ -504,8 +676,11 @@
       "rows": 11,
       "accepted": 7,
       "rejected": 4,
-      "distinct_outputs": 3,
-      "distinct_rejections": 3,
+      "distinct_outputs": 7,
+      "distinct_rejections": 4,
+      "normalised": [
+        "start-time"
+      ],
       "matched": 11,
       "t": 2,
       "share": 1.0
@@ -516,6 +691,7 @@
       "rejected": 3,
       "distinct_outputs": 3,
       "distinct_rejections": 1,
+      "normalised": [],
       "matched": 12,
       "t": 2,
       "share": 1.0
@@ -524,8 +700,11 @@
       "rows": 13,
       "accepted": 5,
       "rejected": 8,
-      "distinct_outputs": 3,
+      "distinct_outputs": 5,
       "distinct_rejections": 5,
+      "normalised": [
+        "start-time"
+      ],
       "matched": 13,
       "t": 2,
       "share": 1.0
@@ -534,8 +713,11 @@
       "rows": 9,
       "accepted": 6,
       "rejected": 3,
-      "distinct_outputs": 2,
+      "distinct_outputs": 6,
       "distinct_rejections": 1,
+      "normalised": [
+        "start-time"
+      ],
       "matched": 9,
       "t": 2,
       "share": 1.0
@@ -546,6 +728,9 @@
       "rejected": 9,
       "distinct_outputs": 2,
       "distinct_rejections": 5,
+      "normalised": [
+        "line-prefixes"
+      ],
       "matched": 13,
       "t": 2,
       "share": 1.0
@@ -556,6 +741,7 @@
       "rejected": 2,
       "distinct_outputs": 6,
       "distinct_rejections": 1,
+      "normalised": [],
       "matched": 10,
       "t": 2,
       "share": 1.0
@@ -564,8 +750,11 @@
       "rows": 9,
       "accepted": 6,
       "rejected": 3,
-      "distinct_outputs": 2,
+      "distinct_outputs": 6,
       "distinct_rejections": 1,
+      "normalised": [
+        "start-time"
+      ],
       "matched": 9,
       "t": 2,
       "share": 1.0
@@ -574,8 +763,12 @@
       "rows": 24,
       "accepted": 9,
       "rejected": 15,
-      "distinct_outputs": 8,
+      "distinct_outputs": 9,
       "distinct_rejections": 14,
+      "normalised": [
+        "error-log-time",
+        "start-time"
+      ],
       "matched": 24,
       "t": 2,
       "share": 1.0
@@ -584,8 +777,12 @@
       "rows": 20,
       "accepted": 7,
       "rejected": 13,
-      "distinct_outputs": 6,
+      "distinct_outputs": 7,
       "distinct_rejections": 7,
+      "normalised": [
+        "error-log-time",
+        "start-time"
+      ],
       "matched": 20,
       "t": 2,
       "share": 1.0
@@ -594,8 +791,12 @@
       "rows": 13,
       "accepted": 13,
       "rejected": 0,
-      "distinct_outputs": 8,
+      "distinct_outputs": 13,
       "distinct_rejections": 0,
+      "normalised": [
+        "bgzf-content",
+        "start-time"
+      ],
       "matched": 13,
       "t": 2,
       "share": 1.0
@@ -604,8 +805,11 @@
       "rows": 14,
       "accepted": 14,
       "rejected": 0,
-      "distinct_outputs": 9,
+      "distinct_outputs": 14,
       "distinct_rejections": 0,
+      "normalised": [
+        "start-time"
+      ],
       "matched": 14,
       "t": 2,
       "share": 1.0
@@ -616,6 +820,9 @@
       "rejected": 0,
       "distinct_outputs": 12,
       "distinct_rejections": 0,
+      "normalised": [
+        "line-prefixes"
+      ],
       "matched": 15,
       "t": 2,
       "share": 1.0
@@ -624,8 +831,12 @@
       "rows": 30,
       "accepted": 17,
       "rejected": 13,
-      "distinct_outputs": 16,
+      "distinct_outputs": 17,
       "distinct_rejections": 5,
+      "normalised": [
+        "bgzf-content",
+        "start-time"
+      ],
       "matched": 30,
       "t": 2,
       "share": 1.0
@@ -636,6 +847,7 @@
       "rejected": 0,
       "distinct_outputs": 4,
       "distinct_rejections": 0,
+      "normalised": [],
       "matched": 7,
       "t": 2,
       "share": 1.0
@@ -646,6 +858,10 @@
       "rejected": 14,
       "distinct_outputs": 7,
       "distinct_rejections": 4,
+      "normalised": [
+        "bgzf-content",
+        "error-log-time"
+      ],
       "matched": 21,
       "t": 2,
       "share": 1.0
@@ -656,6 +872,7 @@
       "rejected": 0,
       "distinct_outputs": 4,
       "distinct_rejections": 0,
+      "normalised": [],
       "matched": 10,
       "t": 2,
       "share": 1.0
@@ -666,6 +883,10 @@
       "rejected": 21,
       "distinct_outputs": 4,
       "distinct_rejections": 18,
+      "normalised": [
+        "bgzf-content",
+        "error-log-time"
+      ],
       "matched": 26,
       "t": 2,
       "share": 1.0
@@ -676,6 +897,9 @@
       "rejected": 7,
       "distinct_outputs": 12,
       "distinct_rejections": 3,
+      "normalised": [
+        "bgzf-content"
+      ],
       "matched": 20,
       "t": 2,
       "share": 1.0
@@ -684,8 +908,12 @@
       "rows": 12,
       "accepted": 5,
       "rejected": 7,
-      "distinct_outputs": 2,
+      "distinct_outputs": 5,
       "distinct_rejections": 3,
+      "normalised": [
+        "error-log-time",
+        "start-time"
+      ],
       "matched": 12,
       "t": 2,
       "share": 1.0
@@ -696,6 +924,10 @@
       "rejected": 5,
       "distinct_outputs": 4,
       "distinct_rejections": 3,
+      "normalised": [
+        "bgzf-content",
+        "error-log-time"
+      ],
       "matched": 12,
       "t": 2,
       "share": 1.0
@@ -706,6 +938,10 @@
       "rejected": 12,
       "distinct_outputs": 9,
       "distinct_rejections": 5,
+      "normalised": [
+        "bgzf-content",
+        "error-log-time"
+      ],
       "matched": 21,
       "t": 2,
       "share": 1.0
@@ -716,6 +952,9 @@
       "rejected": 0,
       "distinct_outputs": 2,
       "distinct_rejections": 0,
+      "normalised": [
+        "bgzf-content"
+      ],
       "matched": 9,
       "t": 2,
       "share": 1.0
@@ -726,6 +965,10 @@
       "rejected": 17,
       "distinct_outputs": 7,
       "distinct_rejections": 7,
+      "normalised": [
+        "bgzf-content",
+        "error-log-time"
+      ],
       "matched": 33,
       "t": 2,
       "share": 1.0
@@ -734,8 +977,13 @@
       "rows": 12,
       "accepted": 8,
       "rejected": 4,
-      "distinct_outputs": 6,
+      "distinct_outputs": 8,
       "distinct_rejections": 1,
+      "normalised": [
+        "bgzf-content",
+        "error-log-time",
+        "start-time"
+      ],
       "matched": 12,
       "t": 2,
       "share": 1.0
@@ -746,6 +994,9 @@
       "rejected": 5,
       "distinct_outputs": 9,
       "distinct_rejections": 1,
+      "normalised": [
+        "line-prefixes"
+      ],
       "matched": 18,
       "t": 2,
       "share": 1.0
@@ -756,6 +1007,9 @@
       "rejected": 0,
       "distinct_outputs": 11,
       "distinct_rejections": 0,
+      "normalised": [
+        "line-prefixes"
+      ],
       "matched": 13,
       "t": 2,
       "share": 1.0
@@ -766,6 +1020,11 @@
       "rejected": 17,
       "distinct_outputs": 10,
       "distinct_rejections": 8,
+      "normalised": [
+        "bgzf-content",
+        "error-log-time",
+        "start-time"
+      ],
       "matched": 30,
       "t": 2,
       "share": 1.0
@@ -776,6 +1035,11 @@
       "rejected": 17,
       "distinct_outputs": 12,
       "distinct_rejections": 9,
+      "normalised": [
+        "bgzf-content",
+        "error-log-time",
+        "start-time"
+      ],
       "matched": 31,
       "t": 2,
       "share": 1.0
@@ -786,6 +1050,7 @@
       "rejected": 0,
       "distinct_outputs": 5,
       "distinct_rejections": 0,
+      "normalised": [],
       "matched": 8,
       "t": 2,
       "share": 1.0
@@ -794,8 +1059,9 @@
       "rows": 34,
       "accepted": 16,
       "rejected": 18,
-      "distinct_outputs": 12,
+      "distinct_outputs": 16,
       "distinct_rejections": 8,
+      "normalised": [],
       "matched": 34,
       "t": 2,
       "share": 1.0
@@ -806,6 +1072,7 @@
       "rejected": 3,
       "distinct_outputs": 3,
       "distinct_rejections": 1,
+      "normalised": [],
       "matched": 8,
       "t": 2,
       "share": 1.0
@@ -816,6 +1083,7 @@
       "rejected": 4,
       "distinct_outputs": 5,
       "distinct_rejections": 1,
+      "normalised": [],
       "matched": 10,
       "t": 2,
       "share": 1.0
@@ -826,6 +1094,10 @@
       "rejected": 1,
       "distinct_outputs": 16,
       "distinct_rejections": 1,
+      "normalised": [
+        "bgzf-content",
+        "error-log-time"
+      ],
       "matched": 17,
       "t": 2,
       "share": 1.0
@@ -836,6 +1108,9 @@
       "rejected": 4,
       "distinct_outputs": 5,
       "distinct_rejections": 2,
+      "normalised": [
+        "bgzf-content"
+      ],
       "matched": 12,
       "t": 2,
       "share": 1.0
@@ -846,6 +1121,7 @@
       "rejected": 3,
       "distinct_outputs": 1,
       "distinct_rejections": 1,
+      "normalised": [],
       "matched": 6,
       "t": 2,
       "share": 1.0
@@ -854,8 +1130,13 @@
       "rows": 47,
       "accepted": 21,
       "rejected": 26,
-      "distinct_outputs": 19,
+      "distinct_outputs": 21,
       "distinct_rejections": 9,
+      "normalised": [
+        "bgzf-content",
+        "error-log-time",
+        "start-time"
+      ],
       "matched": 47,
       "t": 2,
       "share": 1.0
@@ -864,8 +1145,13 @@
       "rows": 30,
       "accepted": 6,
       "rejected": 24,
-      "distinct_outputs": 5,
+      "distinct_outputs": 6,
       "distinct_rejections": 3,
+      "normalised": [
+        "bgzf-content",
+        "error-log-time",
+        "start-time"
+      ],
       "matched": 30,
       "t": 2,
       "share": 1.0
@@ -874,8 +1160,13 @@
       "rows": 28,
       "accepted": 16,
       "rejected": 12,
-      "distinct_outputs": 4,
+      "distinct_outputs": 16,
       "distinct_rejections": 2,
+      "normalised": [
+        "bgzf-content",
+        "error-log-time",
+        "start-time"
+      ],
       "matched": 28,
       "t": 2,
       "share": 1.0
@@ -884,8 +1175,12 @@
       "rows": 12,
       "accepted": 9,
       "rejected": 3,
-      "distinct_outputs": 3,
+      "distinct_outputs": 9,
       "distinct_rejections": 2,
+      "normalised": [
+        "error-log-time",
+        "start-time"
+      ],
       "matched": 12,
       "t": 2,
       "share": 1.0
@@ -896,6 +1191,10 @@
       "rejected": 15,
       "distinct_outputs": 21,
       "distinct_rejections": 5,
+      "normalised": [
+        "bgzf-content",
+        "error-log-time"
+      ],
       "matched": 38,
       "t": 2,
       "share": 1.0
@@ -906,6 +1205,7 @@
       "rejected": 0,
       "distinct_outputs": 8,
       "distinct_rejections": 0,
+      "normalised": [],
       "matched": 19,
       "t": 2,
       "share": 1.0
@@ -916,6 +1216,9 @@
       "rejected": 17,
       "distinct_outputs": 1,
       "distinct_rejections": 3,
+      "normalised": [
+        "bgzf-content"
+      ],
       "matched": 18,
       "t": 2,
       "share": 1.0
@@ -926,6 +1229,9 @@
       "rejected": 11,
       "distinct_outputs": 13,
       "distinct_rejections": 5,
+      "normalised": [
+        "bgzf-content"
+      ],
       "matched": 28,
       "t": 2,
       "share": 1.0
@@ -936,6 +1242,7 @@
       "rejected": 0,
       "distinct_outputs": 2,
       "distinct_rejections": 0,
+      "normalised": [],
       "matched": 7,
       "t": 2,
       "share": 1.0
@@ -946,6 +1253,7 @@
       "rejected": 0,
       "distinct_outputs": 5,
       "distinct_rejections": 0,
+      "normalised": [],
       "matched": 8,
       "t": 2,
       "share": 1.0
@@ -954,8 +1262,11 @@
       "rows": 12,
       "accepted": 12,
       "rejected": 0,
-      "distinct_outputs": 4,
+      "distinct_outputs": 12,
       "distinct_rejections": 0,
+      "normalised": [
+        "bgzf-content"
+      ],
       "matched": 12,
       "t": 2,
       "share": 1.0
@@ -964,8 +1275,12 @@
       "rows": 15,
       "accepted": 10,
       "rejected": 5,
-      "distinct_outputs": 3,
+      "distinct_outputs": 10,
       "distinct_rejections": 2,
+      "normalised": [
+        "error-log-time",
+        "start-time"
+      ],
       "matched": 15,
       "t": 2,
       "share": 1.0
@@ -976,6 +1291,9 @@
       "rejected": 6,
       "distinct_outputs": 7,
       "distinct_rejections": 3,
+      "normalised": [
+        "bgzf-content"
+      ],
       "matched": 14,
       "t": 2,
       "share": 1.0
@@ -986,6 +1304,9 @@
       "rejected": 0,
       "distinct_outputs": 2,
       "distinct_rejections": 0,
+      "normalised": [
+        "bgzf-content"
+      ],
       "matched": 10,
       "t": 2,
       "share": 1.0
@@ -996,6 +1317,9 @@
       "rejected": 8,
       "distinct_outputs": 1,
       "distinct_rejections": 3,
+      "normalised": [
+        "bgzf-content"
+      ],
       "matched": 10,
       "t": 2,
       "share": 1.0
@@ -1006,6 +1330,10 @@
       "rejected": 2,
       "distinct_outputs": 5,
       "distinct_rejections": 1,
+      "normalised": [
+        "bgzf-content",
+        "error-log-time"
+      ],
       "matched": 15,
       "t": 2,
       "share": 1.0
@@ -1016,6 +1344,10 @@
       "rejected": 5,
       "distinct_outputs": 14,
       "distinct_rejections": 3,
+      "normalised": [
+        "bgzf-content",
+        "error-log-time"
+      ],
       "matched": 21,
       "t": 2,
       "share": 1.0
@@ -1026,6 +1358,10 @@
       "rejected": 2,
       "distinct_outputs": 2,
       "distinct_rejections": 1,
+      "normalised": [
+        "bgzf-content",
+        "error-log-time"
+      ],
       "matched": 9,
       "t": 2,
       "share": 1.0
@@ -1036,6 +1372,7 @@
       "rejected": 16,
       "distinct_outputs": 3,
       "distinct_rejections": 7,
+      "normalised": [],
       "matched": 19,
       "t": 2,
       "share": 1.0
@@ -1046,6 +1383,9 @@
       "rejected": 16,
       "distinct_outputs": 2,
       "distinct_rejections": 6,
+      "normalised": [
+        "bgzf-content"
+      ],
       "matched": 18,
       "t": 2,
       "share": 1.0
@@ -1056,6 +1396,7 @@
       "rejected": 0,
       "distinct_outputs": 6,
       "distinct_rejections": 0,
+      "normalised": [],
       "matched": 10,
       "t": 2,
       "share": 1.0
@@ -1066,6 +1407,9 @@
       "rejected": 3,
       "distinct_outputs": 4,
       "distinct_rejections": 1,
+      "normalised": [
+        "bgzf-content"
+      ],
       "matched": 11,
       "t": 2,
       "share": 1.0
@@ -1076,6 +1420,9 @@
       "rejected": 3,
       "distinct_outputs": 4,
       "distinct_rejections": 1,
+      "normalised": [
+        "bgzf-content"
+      ],
       "matched": 11,
       "t": 2,
       "share": 1.0
@@ -1084,8 +1431,13 @@
       "rows": 35,
       "accepted": 9,
       "rejected": 26,
-      "distinct_outputs": 7,
+      "distinct_outputs": 9,
       "distinct_rejections": 3,
+      "normalised": [
+        "bgzf-content",
+        "error-log-time",
+        "start-time"
+      ],
       "matched": 35,
       "t": 2,
       "share": 1.0
@@ -1096,6 +1448,10 @@
       "rejected": 9,
       "distinct_outputs": 4,
       "distinct_rejections": 3,
+      "normalised": [
+        "bgzf-content",
+        "error-log-time"
+      ],
       "matched": 14,
       "t": 2,
       "share": 1.0
@@ -1106,6 +1462,10 @@
       "rejected": 3,
       "distinct_outputs": 2,
       "distinct_rejections": 2,
+      "normalised": [
+        "bgzf-content",
+        "error-log-time"
+      ],
       "matched": 10,
       "t": 2,
       "share": 1.0
@@ -1116,6 +1476,9 @@
       "rejected": 5,
       "distinct_outputs": 5,
       "distinct_rejections": 2,
+      "normalised": [
+        "bgzf-content"
+      ],
       "matched": 12,
       "t": 2,
       "share": 1.0
@@ -1126,6 +1489,9 @@
       "rejected": 0,
       "distinct_outputs": 3,
       "distinct_rejections": 0,
+      "normalised": [
+        "bgzf-content"
+      ],
       "matched": 9,
       "t": 2,
       "share": 1.0
@@ -1136,6 +1502,9 @@
       "rejected": 1,
       "distinct_outputs": 9,
       "distinct_rejections": 1,
+      "normalised": [
+        "bgzf-content"
+      ],
       "matched": 13,
       "t": 2,
       "share": 1.0
@@ -1146,6 +1515,9 @@
       "rejected": 13,
       "distinct_outputs": 12,
       "distinct_rejections": 9,
+      "normalised": [
+        "bgzf-content"
+      ],
       "matched": 25,
       "t": 2,
       "share": 1.0
@@ -1154,8 +1526,13 @@
       "rows": 26,
       "accepted": 16,
       "rejected": 10,
-      "distinct_outputs": 13,
+      "distinct_outputs": 16,
       "distinct_rejections": 6,
+      "normalised": [
+        "bgzf-content",
+        "error-log-time",
+        "start-time"
+      ],
       "matched": 26,
       "t": 2,
       "share": 1.0
@@ -1166,6 +1543,9 @@
       "rejected": 6,
       "distinct_outputs": 5,
       "distinct_rejections": 4,
+      "normalised": [
+        "bgzf-content"
+      ],
       "matched": 17,
       "t": 2,
       "share": 1.0
@@ -1176,6 +1556,7 @@
       "rejected": 7,
       "distinct_outputs": 1,
       "distinct_rejections": 7,
+      "normalised": [],
       "matched": 15,
       "t": 2,
       "share": 1.0
@@ -1186,6 +1567,9 @@
       "rejected": 9,
       "distinct_outputs": 6,
       "distinct_rejections": 5,
+      "normalised": [
+        "bgzf-content"
+      ],
       "matched": 16,
       "t": 2,
       "share": 1.0
@@ -1196,6 +1580,7 @@
       "rejected": 3,
       "distinct_outputs": 7,
       "distinct_rejections": 1,
+      "normalised": [],
       "matched": 15,
       "t": 2,
       "share": 1.0
@@ -1206,6 +1591,7 @@
       "rejected": 3,
       "distinct_outputs": 6,
       "distinct_rejections": 1,
+      "normalised": [],
       "matched": 11,
       "t": 2,
       "share": 1.0
@@ -1216,6 +1602,7 @@
       "rejected": 9,
       "distinct_outputs": 4,
       "distinct_rejections": 1,
+      "normalised": [],
       "matched": 14,
       "t": 2,
       "share": 1.0

@@ -135,6 +135,37 @@ fn barcodes(dump: &mut Dump, case: &str, rows: &[[&str; 3]], extra: &[&str]) {
     }
 }
 
+/// `ExtractIlluminaBarcodesTest.testNonWritableOutputFile`: what Picard logs and returns, here for
+/// a tile whose file is a directory (ExtractIlluminaBarcodes.java:388 and :216).
+#[test]
+fn a_tile_that_cannot_be_written_ends_the_run_without_metrics() {
+    let dir = std::env::temp_dir().join(format!("picard-rs-eib-{}", std::process::id()));
+    let basecalls = write_run(&dir.join("run"), 4);
+    let metrics = dir.join("metrics.txt");
+    std::fs::create_dir(basecalls.join("s_1_1101_barcode.txt")).unwrap();
+    let ran = run(
+        env!("CARGO_BIN_EXE_ExtractIlluminaBarcodes"),
+        &[
+            format!("BASECALLS_DIR={}", basecalls.display()),
+            "LANE=1".to_string(),
+            "READ_STRUCTURE=2T2B".to_string(),
+            "BARCODE=AG".to_string(),
+            format!("METRICS_FILE={}", metrics.display()),
+        ],
+    );
+    assert_eq!(ran.code, 4, "{}", ran.said);
+    for line in [
+        "\tExtractIlluminaBarcodes\tError processing tile 1101\nhtsjdk.samtools.SAMException: \
+         Error opening file for writing: file:///",
+        "\tExtractIlluminaBarcodes\tAbandoning metrics calculation because one or more \
+         PerTileBarcodeExtractors failed.\n",
+    ] {
+        assert!(ran.said.contains(line), "{}", ran.said);
+    }
+    assert!(!metrics.exists());
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 /// Every barcode case of the golden, run through the binary.
 #[test]
 fn the_barcodes_are_the_goldens() {

@@ -23,8 +23,8 @@ use htsjdk_bam::cigar::Op;
 use htsjdk_bam::tag::{Tag, TagValue};
 use htsjdk_metrics::file::{MetricBean, MetricsFile, Value};
 use picard_analysis::collect_sam_error_metrics::{
-    aggregation_suffix, suffixes, Aggregation, Attribute, Calculator, Locus, Options,
-    PileupBuilder, Read, Stratifier, Table, DEFAULT_ERROR_METRICS,
+    suffixes, terms, Aggregation, Attribute, Calculator, Locus, Options, PileupBuilder, Read,
+    Stratifier, Table, DEFAULT_ERROR_METRICS,
 };
 use picard_analysis::fasta_records::Reference;
 use picard_analysis::metrics_cli::{
@@ -150,9 +150,22 @@ fn file_of(table: &Table) -> MetricsFile {
     file
 }
 
+/// `MAX_DIRECTIVES`: the 32 stratifiers, and one.
+const MAX_DIRECTIVES: usize = 33;
+
 /// One directive, `ERROR(:STRATIFIER)*`, as the calculator and the stratifiers it names.
 fn parse_directive(directive: &str) -> (Calculator, Vec<Stratifier>) {
-    let mut terms = directive.split(':').map(str::trim);
+    if terms(directive).count() > MAX_DIRECTIVES {
+        thrown(&format!(
+            "java.lang.IllegalArgumentException: Cannot parse more than the number of different \
+             stratifiers plus one ({MAX_DIRECTIVES}) terms in a single directive. (What are you \
+             trying to do?)"
+        ));
+    }
+    if directive == ":" {
+        thrown("java.lang.IllegalArgumentException: Found no directives at all. Cannot process.");
+    }
+    let mut terms = terms(directive);
     let calculator = terms.next().unwrap_or("");
     let stratifiers = terms
         .map(|name| {
@@ -288,23 +301,18 @@ fn main() {
 
     // initializeAggregationState: the aggregators, before a file is read.
     let directives = args.collection("ERROR_METRICS", &DEFAULT_ERROR_METRICS);
-    // Every directive is parsed and its suffix claimed in order, so a duplicate is found before
-    // any stratifier this port does not bin is asked for; only a run that survives that and still
-    // names one cannot be answered.
-    for directive in &directives {
-        if aggregation_suffix(directive).is_none() {
-            parse_directive(directive);
-        }
+    let mut aggregators = Vec::new();
+    let mut written = Vec::new();
+    // Each is parsed and claims its suffix before the next is looked at.
+    for (i, directive) in directives.iter().enumerate() {
+        aggregators.push(parse_directive(directive));
+        written = suffixes(&directives[..=i]).unwrap_or_else(|refusal| {
+            thrown(&format!(
+                "java.lang.IllegalArgumentException: {}",
+                refusal.message()
+            ))
+        });
     }
-    let written = match suffixes(&directives) {
-        Ok(written) => written,
-        Err(refusal) => thrown(&format!(
-            "java.lang.IllegalArgumentException: {}",
-            refusal.message()
-        )),
-    };
-    let aggregators: Vec<(Calculator, Vec<Stratifier>)> =
-        directives.iter().map(|d| parse_directive(d)).collect();
 
     // processData: the reader, the reference walker, then the variant source.
     // Checked whole as before, then decoded a record at a time as the walk takes them.
@@ -323,6 +331,8 @@ fn main() {
                      \"this.vcfFileReader\" is null",
                 );
             }
+            // Its header is read first.
+            picard_analysis::vcf_io::VcfReader::open(path).unwrap_or_else(|e| thrown(&e));
             thrown(&format!(
                 "htsjdk.tribble.TribbleException: An index is required, but none found with \
                  file ending .idx, for input source: file://{path}"

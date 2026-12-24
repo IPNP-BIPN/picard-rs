@@ -14,7 +14,11 @@ pub const ACCEPTABLE_FUDGE_FACTOR: f64 = 0.2;
 pub const PG_PROGRAM_NAME: &str = "PositionBasedDownsampleSam";
 /// `customCommandLineValidation`, on a fraction outside the unit interval.
 pub fn fraction_out_of_range_message(fraction: f64) -> String {
-    format!("FRACTION must be a value between 0 and 1, found: {fraction}")
+    // The `Double` prints through `Double.toString`: `0.0`, not `0`.
+    format!(
+        "FRACTION must be a value between 0 and 1, found: {}",
+        jmath::to_string::double_to_string(fraction)
+    )
 }
 
 /// One read's place on the flowcell, which the read-name parser fills in.

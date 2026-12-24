@@ -14,14 +14,17 @@ use htsjdk_bam::tag::Tag;
 use picard_analysis::args::arg;
 use picard_analysis::bam_edit::TagEdit;
 use picard_analysis::bam_pieces::{Lending, Reading};
-use picard_analysis::bam_stream::{AsRead, Input, Records};
+use picard_analysis::bam_stream::{AsRead, Input, Kept, Records};
 use picard_analysis::duplicate_set::{
     mark_place, mark_places, set_coordinate, Groups, PlaceSpool, SetMarking,
 };
 use picard_analysis::mark_duplicates::{Options, Record, ScoringStrategy, TaggingPolicy, Tally};
 use picard_analysis::mate_cigar_duplicates::{mate_cigar_or_refusal, Refusal};
-use picard_analysis::rewrite::{Pen, Put};
+use picard_analysis::rewrite::Pen;
+use picard_analysis::sort_sam::runs::{Sorted, SortingCollection};
+use picard_analysis::sort_sam::{sorting_args, SortOrder, Sorting};
 use picard_analysis::stream_output::Output;
+use picard_analysis::umi_aware::{Answer, Writing};
 use picard_analysis::window::{self, At, Judge, Open, Placed};
 
 const DUPLICATE_READ: u16 = 0x400;
@@ -44,6 +47,8 @@ struct OnePass<'a> {
     options: &'a Options,
     /// What is changed of every record.
     edits: &'a [TagEdit],
+    writing: &'a Writing,
+    sorting: &'a SortingCollection,
     reach: i32,
 }
 
@@ -52,6 +57,10 @@ struct OnePart<'a> {
     placed: Placed<Record>,
     marking: SetMarking,
     tally: Tally,
+    writing: Writing,
+    read: Kept,
+    /// The unplaced reads, which are all at one position.
+    unplaced: SortingCollection,
 }
 
 impl<'a> Judge for OnePass<'a> {
@@ -66,6 +75,9 @@ impl<'a> Judge for OnePass<'a> {
             placed: Placed::new(self.reach),
             marking: SetMarking::default(),
             tally: Tally::simple(),
+            writing: self.writing.clone(),
+            read: Kept::default(),
+            unplaced: self.sorting.share(),
         }
     }
 
@@ -73,6 +85,8 @@ impl<'a> Judge for OnePass<'a> {
         part.placed.begin(number);
         while let Some(read) = records.next_encoded() {
             let start = (read.record.reference_index, read.record.alignment_start);
+            // The unplaced ones are written as if none had a position.
+            (start.0 >= 0 || start.1 == 0).then_some(())?;
             let marked = part.placed.next(start)?;
             read_marked(&part.groups, self.barcode_tag, &read, marked);
             mate_cigar_or_refusal(read.number as usize, marked, self.contigs).ok()?;
@@ -111,18 +125,32 @@ impl<'a> Judge for OnePass<'a> {
 
     fn put(
         &self,
-        _: &mut OnePart<'a>,
+        part: &mut OnePart<'a>,
         records: &mut Reading,
         duplicates: Vec<bool>,
         out: &mut Pen,
     ) -> Option<()> {
         for duplicate in duplicates {
             let mut read = records.next_encoded()?;
-            if put_marked(&mut read, duplicate, self.options) {
-                out.put_edited(&mut read, self.edits).ok()?;
+            if read.record.reference_index >= 0 {
+                // shortcut: records the writer's comparator calls equal keep the file's order, not
+                // their sets', order them by set if two such records are ever seen to differ.
+                let answer = Answer {
+                    duplicate,
+                    molecular_identifier: None,
+                    umi_removed: false,
+                    written: Default::default(),
+                };
+                read.keep(&mut part.read);
+                part.writing.put(&mut part.read, answer, out).ok()?;
+            } else if put_marked(&mut read, duplicate, self.options) {
+                let sorting = part.unplaced.numbered(read.number);
+                let added = sorting.add_edited(read.bytes()?, read.record, self.edits);
+                added.ok()?.then_some(())?;
             }
         }
-        Some(())
+        // All the records at a position are in one piece.
+        part.writing.flush(out).ok()
     }
 }
 
@@ -324,22 +352,39 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let groups = Groups::of(&header);
     let barcode_tag = options.barcode_tag.as_ref();
     let barcode_tag = barcode_tag.map(|tag| Tag::new(tag.as_bytes().try_into().unwrap_or(b"RX")));
-    let written = window::write_sorted(records, &mut out, |reach| OnePass {
+    // The writer is not presorted: it breaks a tie in position on the flags the marking just set.
+    let writing = Writing {
+        sorted: true,
+        remove_duplicates: options.remove_duplicates,
+        umi_tag: Tag::new(b"RX"),
+        molecular_identifier_tag: None,
+        no_program: no_program.is_some(),
+        tied: Vec::new(),
+        spare: Vec::new(),
+    };
+    let (most, dir) = sorting_args(&args)?;
+    let sorting = SortingCollection::new(SortOrder::Coordinate, most, dir);
+    let written = window::write_sorted(records.by_place(), &mut out, |reach| OnePass {
         groups: &groups,
         barcode_tag,
         contigs: &contigs,
         options: &options,
         edits: no_program.as_slice(),
+        writing: &writing,
+        sorting: &sorting,
         reach,
     })?;
     let records = match written {
         Ok(parts) => {
-            out.finish_create_index()?;
             let (mut marking, mut tally) = (SetMarking::default(), Tally::simple());
+            let mut unplaced = Vec::new();
             for part in parts {
                 marking.track(part.marking);
                 tally.merge(part.tally);
+                unplaced.push(part.unplaced);
             }
+            out.write_sorted(Sorted::of(SortOrder::Coordinate, unplaced)?)?;
+            out.finish_create_index()?;
             return Ok(write_metrics(metrics_file, &header, tally, &marking)?);
         }
         Err(records) => records,
@@ -394,7 +439,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let records = open(Some(streamed))?.1.keeping_tags(&[]);
     let new = SecondPass(Tally::simple(), groups, Record::default());
-    let poured = out.pour(records.without_sequences(), true, new, |pass, read, out| {
+    let sorting = Sorting::new(
+        SortOrder::Coordinate,
+        &output,
+        &out_header,
+        sorting_args(&args)?,
+    );
+    let (sorted, poured) = sorting.pour(records.without_sequences(), new, |pass, read, out| {
         let SecondPass(tally, groups, counted) = pass;
         counted.library.clone_from(groups.library_of(read).1);
         counted.flags = read.record.flags;
@@ -410,6 +461,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut tallies = poured.into_iter().map(|SecondPass(tally, ..)| tally);
     let mut tally = tallies.next().expect("one part at least");
     tallies.for_each(|part| tally.merge(part));
+    sorted.write_to(&mut out)?;
     out.finish_create_index()?;
     Ok(write_metrics(metrics_file, &header, tally, &marking)?)
 }

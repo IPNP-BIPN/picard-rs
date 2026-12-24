@@ -663,12 +663,21 @@ pub const DEFAULT_ERROR_METRICS: [&str; 26] = [
     "INDEL_ERROR",
 ];
 
+/// The terms of a directive as `ParsingUtils.split` cuts them: a colon that opens it is skipped.
+pub fn terms(directive: &str) -> impl Iterator<Item = &str> {
+    directive
+        .strip_prefix(':')
+        .unwrap_or(directive)
+        .split(':')
+        .map(str::trim)
+}
+
 /// The file suffix one directive writes.
 ///
 /// Several stratifiers are folded into one from the left, and each fold joins with `_and_`, so
 /// `ERROR:READ_ORDINALITY:CYCLE` writes `error_by_read_ordinality_and_cycle`.
 pub fn aggregation_suffix(directive: &str) -> Option<String> {
-    let mut terms = directive.split(':').map(str::trim);
+    let mut terms = terms(directive);
     let calculator = Calculator::parse(terms.next()?)?;
     let stratifiers: Option<Vec<&str>> = terms.map(stratifier_suffix).collect();
     let stratifiers = stratifiers?;

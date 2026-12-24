@@ -48,6 +48,9 @@ use picard_analysis::genotype_concordance::{
     HOM_VAR_TRUTH_STATES, NO_CALL_STRING, OUTPUT_VCF_CALL_SAMPLE_NAME, OUTPUT_VCF_FILE_EXTENSION,
     OUTPUT_VCF_TRUTH_SAMPLE_NAME, TRUTH_DECLARATION_ORDER, VAR_CALL_STATES, VAR_TRUTH_STATES,
 };
+use picard_analysis::header_line_set::in_hash_set_order;
+use picard_analysis::metrics_cli::{refuse_validation, thrown};
+use picard_analysis::stream_output::check_file_is_readable;
 use picard_analysis::vcf_io::{die, VcfReader};
 
 /// `VariantContext.Type`, as far as the counter cares.
@@ -471,9 +474,8 @@ struct OutputVcf {
 
 impl OutputVcf {
     /// `getVariantContextWriter`: the header lines of both inputs through a `HashSet`, plus the
-    /// `CONC_ST` line, over the two fixed sample names. The set's hash order is never seen, because
-    /// `VCFWriter.writeHeader` writes `getMetaDataInSortedOrder()`, which sorts and drops the lines
-    /// the two files share.
+    /// `CONC_ST` line, over the two fixed sample names. `VCFWriter.writeHeader` writes
+    /// `getMetaDataInSortedOrder()`, which sorts and drops the lines the two files share.
     fn new(
         output: &str,
         truth: &VcfHeader,
@@ -490,7 +492,7 @@ impl OutputVcf {
             CONTINGENCY_STATE_DESCRIPTION,
         ));
         let header = VcfHeader {
-            lines,
+            lines: in_hash_set_order(lines, 0),
             samples: vec![
                 OUTPUT_VCF_CALL_SAMPLE_NAME.to_string(),
                 OUTPUT_VCF_TRUTH_SAMPLE_NAME.to_string(),
@@ -629,9 +631,10 @@ impl OutputVcf {
         Ok(())
     }
 
-    /// `close()`: the index is finalised at the position the last line ended, then the stream is
-    /// closed with its empty terminating block, and the `.tbi` is written beside it.
+    /// `IndexingVariantContextWriter.close()`: the stream is closed first, so the last line ends at
+    /// the address of the block after its own, and the `.tbi` is written beside the file.
     fn close(mut self) -> Result<(), Box<dyn std::error::Error>> {
+        self.bgzf.flush()?;
         let end = self.bgzf.file_pointer()? as i64;
         self.bgzf.into_inner()?;
         let index = self
@@ -731,6 +734,34 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if !matches!(stringency.as_str(), "STRICT" | "LENIENT" | "SILENT") {
             return Err(format!("unknown VALIDATION_STRINGENCY: {stringency}").into());
         }
+    }
+
+    // `customCommandLineValidation`.
+    let using_intervals = arg(&args, "INTERVALS=").is_some();
+    let sides = [("TRUTH", &truth_vcf), ("CALL", &call_vcf)];
+    for (_, vcf) in sides {
+        check_file_is_readable(vcf).unwrap_or_else(|e| thrown(&e));
+    }
+    let mut errors = Vec::new();
+    for (side, vcf) in sides {
+        let indexed =
+            ["idx", "tbi"].map(|kind| std::path::Path::new(&format!("{vcf}.{kind}")).exists());
+        if (using_intervals || flag("USE_VCF_INDEX=", false)) && indexed == [false, false] {
+            errors.push(format!(
+                "The index file was not found for the {side} VCF.  Note that if intervals are \
+                 specified, the VCF files must be indexed."
+            ));
+        }
+    }
+    if missing_sites_hom_ref && !using_intervals {
+        errors.push(
+            "You cannot use the MISSING_HOM option without also supplying an interval list over \
+             which missing sites are considered confident homozygous reference calls."
+                .to_string(),
+        );
+    }
+    if !errors.is_empty() {
+        refuse_validation("GenotypeConcordance", &errors);
     }
 
     let truth_reader = VcfReader::open(&truth_vcf).unwrap_or_else(|e| die(&e));

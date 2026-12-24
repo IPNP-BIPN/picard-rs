@@ -13,6 +13,8 @@ use picard_analysis::add_comments_to_bam::{
     add_comments_to_bam, add_comments_to_bam_file, AddCommentsError,
 };
 use picard_analysis::args::arg;
+use picard_analysis::metrics_cli::thrown;
+use picard_analysis::stream_output::{check_file_is_readable, check_file_is_writable};
 use std::io::Read;
 
 fn refuse(message: &str) -> ! {
@@ -35,7 +37,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         })
         .collect();
 
-    // `INPUT.getAbsolutePath().endsWith(".sam")`, after the readability check.
+    check_file_is_readable(&input)
+        .and_then(|()| check_file_is_writable(&output))
+        .unwrap_or_else(|e| thrown(&e));
+    // `INPUT.getAbsolutePath().endsWith(".sam")`, after both checks.
     let mut head = Vec::new();
     std::fs::File::open(&input).and_then(|f| f.take(4).read_to_end(&mut head))?;
     if input.ends_with(".sam") {
@@ -85,7 +90,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }),
     };
     match copied {
-        Ok(()) => Ok(()),
+        Ok(()) => {
+            picard_analysis::stream_output::write_side_files(&output, &format!("{output}.bai"))
+        }
         Err(AddCommentsError::NewlineInComment) => refuse("Comments can not contain a new line"),
         Err(AddCommentsError::Reheader(ReheaderError::Write(e))) => Err(e.into()),
         Err(other) => Err(format!("{other:?}").into()),

@@ -21,7 +21,7 @@ use picard_analysis::fingerprint::reference_path;
 use picard_analysis::metrics_cli::{thrown, Args};
 use picard_analysis::vcf_io::{
     allele_indices, chromosome_counts, cut, die, fields, header_dictionary, is_compressed_vcf,
-    raw_columns, unroll_paths, with_info, Record, VcfReader, VcfWriter,
+    raw_columns, unroll_paths, with_info, Record, VcfReader, VcfWriter, VCF_LIST,
 };
 
 /// `sampleSpecificHeaders` at 3.4.0.
@@ -234,7 +234,8 @@ fn main() {
     picard_analysis::argument_check::check("CombineGenotypingArrayVcfs");
     picard_analysis::output::install();
     let args = Args::from_env(&[("I", "INPUT"), ("O", "OUTPUT")]);
-    let inputs = unroll_paths(&args.collection("INPUT", &[])).unwrap_or_else(|e| thrown(&e));
+    let inputs =
+        unroll_paths(&args.collection("INPUT", &[]), &VCF_LIST).unwrap_or_else(|e| thrown(&e));
     let output = args.required("OUTPUT");
     // The constructor sets `CREATE_INDEX = true`, so that is the default here.
     let create_index = args.bool("CREATE_INDEX", true);

@@ -116,7 +116,7 @@ impl std::fmt::Display for ValidationError {
 /// text's, or the binary one when the text has none) and the read group IDs.
 pub struct Validator {
     sequences: Vec<(String, i32)>,
-    /// The place in the header of the first of each ID.
+    /// The place in the header of the last of each ID, which is the one the header maps it to.
     read_groups: foldhash::HashMap<String, u32>,
     record_number: i64,
     stringency: Stringency,
@@ -135,7 +135,7 @@ impl Validator {
         };
         let mut read_groups = foldhash::HashMap::default();
         for (group, place) in header.read_groups.iter().zip(0..) {
-            read_groups.entry(group.id.clone()).or_insert(place);
+            read_groups.insert(group.id.clone(), place);
         }
         Validator {
             sequences,

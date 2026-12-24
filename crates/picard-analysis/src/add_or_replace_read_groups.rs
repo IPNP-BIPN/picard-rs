@@ -19,6 +19,8 @@ use htsjdk_bam::sam_file::{read_sam, write_sam};
 use htsjdk_bam::tag::{Tag, TagValue};
 use htsjdk_bam::text_parse::ParseError;
 
+use crate::command_line::{days_from_civil, java_integer, java_iso8601};
+
 /// The read-group fields: `RGID` (default `"1"`) and the four required attributes.
 #[derive(Debug, Clone)]
 pub struct Options {
@@ -59,70 +61,64 @@ fn build_read_group(opts: &Options) -> ReadGroup {
     rg
 }
 
-/// `new Iso8601Date(String).toString()` in a JVM whose zone is UTC, which is the oracle's: htsjdk's
-/// `DateParser` reads `YYYY-MM-DD`, optionally followed by `THH:MM[:SS]` and a zone (`Z`, `+HH:MM`
-/// or `+HHMM`; none means UTC), and the date is written back as `yyyy-MM-dd'T'HH:mm:ssZ` in UTC.
-/// `None` for a shape this does not read.
+/// `new Iso8601Date(String).toString()`: what htsjdk's `DateParser` reads, `YYYY[-MM[-DD[Thh:mm[:ss
+/// [.f]][zone]]]]` with a zone of `Z`, `+hh:mm`, `+hhmm` or `+hh` (UTC when there is none),
+/// written as `yyyy-MM-dd'T'HH:mm:ssZ` in the default zone. `None` where it throws. A field past its
+/// range carries into the next one, as a lenient `Calendar` does, and what follows a whole date is
+/// not looked at.
 pub fn iso8601(text: &str) -> Option<String> {
-    let num = |s: &str| -> Option<i64> {
-        (!s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())).then(|| s.parse().ok())?
-    };
-    let (date, rest) = text.split_at(text.len().min(10));
-    let mut parts = date.split('-');
-    let (y, mo, d) = (
-        num(parts.next()?)?,
-        num(parts.next()?)?,
-        num(parts.next()?)?,
-    );
-    let (mut secs, mut offset) = (0i64, 0i64);
-    if let Some(time) = rest.strip_prefix('T') {
-        let zone_at = time.find(['Z', '+', '-']).unwrap_or(time.len());
-        let (clock, zone) = time.split_at(zone_at);
-        let fields: Vec<i64> = clock.split(':').map(num).collect::<Option<_>>()?;
-        if !(2..=3).contains(&fields.len()) {
+    let number = |token: &str| java_integer(token).and_then(|n| i32::try_from(n).ok());
+    // The text cut at each of `-T:.+Z`, which are tokens too.
+    let mut tokens = Vec::new();
+    let mut rest = text;
+    while !rest.is_empty() {
+        let cut = rest.find(['-', 'T', ':', '.', '+', 'Z']);
+        let (token, after) = rest.split_at(cut.map_or(rest.len(), |at| at.max(1)));
+        tokens.push(token);
+        rest = after;
+    }
+    let mut tokens = tokens.into_iter();
+    let mut fields = [1970, 1, 1, 0, 0];
+    for (at, separator) in ["", "-", "-", "T", ":"].into_iter().enumerate() {
+        if at > 0 && tokens.next().is_some_and(|token| token != separator) {
             return None;
         }
-        secs = fields[0] * 3600 + fields[1] * 60 + fields.get(2).copied().unwrap_or(0);
-        if let Some(sign) = zone.chars().next().filter(|c| *c != 'Z') {
-            let digits: String = zone[1..].chars().filter(|c| *c != ':').collect();
-            if digits.len() != 4 {
-                return None;
-            }
-            let minutes = num(&digits[..2])? * 60 + num(&digits[2..])?;
-            offset = if sign == '-' {
-                -minutes * 60
-            } else {
-                minutes * 60
-            };
-        }
-    } else if !rest.is_empty() {
-        return None;
+        let Some(token) = tokens.next() else {
+            break;
+        };
+        fields[at] = number(token)?;
     }
-    // Days from the civil date (Howard Hinnant's algorithm), then back after the shift to UTC.
-    let (yy, mm) = if mo <= 2 {
-        (y - 1, mo + 9)
-    } else {
-        (y, mo - 3)
-    };
-    let era = yy.div_euclid(400);
-    let yoe = yy - era * 400;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + (153 * mm + 2) / 5 + d - 1;
-    let total = (era * 146097 + doe) * 86400 + secs - offset;
-    let (days, sod) = (total.div_euclid(86400), total.rem_euclid(86400));
-    let era = days.div_euclid(146097);
-    let doe = days - era * 146097;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = era * 400 + yoe + i64::from(month <= 2);
-    Some(format!(
-        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}+0000",
-        sod / 3600,
-        sod % 3600 / 60,
-        sod % 60
-    ))
+    let (mut second, mut offset) = (0, 0);
+    let mut token = tokens.next();
+    if token == Some(":") {
+        second = number(tokens.next()?)?;
+        token = tokens.next();
+        if token == Some(".") {
+            // Milliseconds, padded or cut to three digits, which `Iso8601Date` drops once they
+            // have read as a number.
+            let fraction = format!("{:0<3}", tokens.next()?);
+            number(&fraction.chars().take(3).collect::<String>())?;
+            token = tokens.next();
+        }
+    }
+    match token {
+        None | Some("Z") => {}
+        Some(sign @ ("+" | "-")) => {
+            let hours = number(tokens.next()?)?;
+            let minutes = match (tokens.next(), tokens.next()) {
+                (None, _) | (Some(":"), None) if hours >= 100 => hours / 100 * 60 + hours % 100,
+                (None, _) | (Some(":"), None) => hours * 60,
+                (Some(":"), Some(minutes)) => hours * 60 + number(minutes)?,
+                _ => return None,
+            };
+            offset = if sign == "+" { minutes } else { -minutes };
+        }
+        Some(_) => return None,
+    }
+    let [year, month, day, hour, minute] = fields.map(i64::from);
+    let days = days_from_civil(year, month, day);
+    let minutes = (days * 24 + hour) * 60 + minute - i64::from(offset);
+    Some(java_iso8601(minutes * 60 + i64::from(second)))
 }
 
 fn replace_read_groups(header: &mut SamHeader, opts: &Options) {

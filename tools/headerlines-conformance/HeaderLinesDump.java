@@ -36,6 +36,7 @@
  *     version\t<Tool>\t<getVersion()>
  *     argv\t<Tool>/<case>\t<the arguments, one per line>
  *     cl\t<Tool>/<case>\t<getCommandLine() after parseArguments, or FAILED>
+ *     posix\t<Tool>/<case>\t<the same for the same values typed `--NAME value`, by Barclay's parser>
  *     input\t<file>\t<the input file's text>
  *     run\t<run>\t<the arguments, one per line>
  *     exit\t<run>\t<instanceMain's return>
@@ -47,7 +48,9 @@
  */
 
 import htsjdk.samtools.*;
+import org.broadinstitute.barclay.argparser.CommandLineArgumentParser;
 import org.broadinstitute.barclay.argparser.CommandLineParser;
+import org.broadinstitute.barclay.argparser.NamedArgumentDefinition;
 import picard.cmdline.CommandLineProgram;
 import picard.cmdline.PicardCommandLine;
 
@@ -168,17 +171,48 @@ public class HeaderLinesDump {
 
     /** Parse, never run: the line `parseArgs` stores, or FAILED when the parser refuses. */
     static String commandLine(final String name, final List<String> argv) throws Exception {
-        final CommandLineProgram program = tool(name);
-        final String[] args = argv.toArray(new String[0]);
-        final CommandLineParser parser = program.getCommandLineParserForArgs(args);
+        final CommandLineParser parser = tool(name).getCommandLineParserForArgs(argv.toArray(new String[0]));
+        return commandLine(name, argv, parser, "optionDefinitions", "field", "parent");
+    }
+
+    /**
+     * The same assignments typed `--NAME value`, which Barclay's own parser reads and records. The
+     * parser is chosen by a static that the first legacy command line of a JVM sets for good, so it
+     * is set back around the one call; and names are the field's here, not in any case.
+     */
+    static String posixLine(final String name, final List<String> argv) throws Exception {
+        final Field legacy = CommandLineProgram.class.getDeclaredField("useLegacyParser");
+        legacy.setAccessible(true);
+        legacy.set(null, false);
+        try {
+            final CommandLineArgumentParser parser =
+                    (CommandLineArgumentParser) tool(name).getCommandLineParserForArgs(new String[0]);
+            final Map<String, String> names = new HashMap<>();
+            for (final NamedArgumentDefinition d : parser.getNamedArgumentDefinitions()) {
+                d.getArgumentAliases().forEach(a -> names.put(a.toUpperCase(Locale.ROOT), d.getLongName()));
+            }
+            final List<String> args = new ArrayList<>();
+            for (final String word : argv) {
+                final String[] pair = word.split("=", 2);
+                if (pair.length == 2) args.add("--" + names.get(pair[0].toUpperCase(Locale.ROOT)));
+                args.add(pair[pair.length - 1]);
+            }
+            return commandLine(name, args, parser, "namedArgumentDefinitions", "underlyingField", "containingObject");
+        } finally {
+            legacy.set(null, true);
+        }
+    }
+
+    static String commandLine(final String name, final List<String> argv, final CommandLineParser parser,
+                              final String definitions, final String fieldOf, final String parentOf) throws Exception {
         // Every Picard run is a fresh JVM, and this is one JVM for all of them: a default that is
         // a shared static object (AdapterUtility.DEFAULT_ADAPTER_SEQUENCE, which the legacy parser
         // appends to) or a static field (CollectArraysVariantCallingMetrics.CALL_RATE_PF_THRESHOLD)
         // would carry one parse's values into the next. Both are put back after the parse.
         final List<Runnable> restore = new ArrayList<>();
-        for (final Object def : (List<?>) read(parser, "optionDefinitions")) {
-            final Field field = (Field) read(def, "field");
-            final Object parent = read(def, "parent");
+        for (final Object def : (List<?>) read(parser, definitions)) {
+            final Field field = (Field) read(def, fieldOf);
+            final Object parent = read(def, parentOf);
             field.setAccessible(true);
             final Object value = field.get(parent);
             if (value instanceof Collection<?> c) {
@@ -204,7 +238,7 @@ public class HeaderLinesDump {
             }
         }
         try {
-            return parseOnce(name, argv, parser, args);
+            return parseOnce(name, argv, parser, argv.toArray(new String[0]));
         } finally {
             restore.forEach(Runnable::run);
         }
@@ -375,6 +409,7 @@ public class HeaderLinesDump {
         for (final Map.Entry<String, List<String>> c : cases.entrySet()) {
             emit("argv", name + "/" + c.getKey(), String.join("\n", c.getValue()));
             emit("cl", name + "/" + c.getKey(), commandLine(name, c.getValue()));
+            emit("posix", name + "/" + c.getKey(), posixLine(name, c.getValue()));
         }
     }
 

@@ -40,6 +40,9 @@ import re
 import sys
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import run_array  # noqa: E402
+
 # `<tool>: rows=16 accepted by the reference=12 rejected=4 distinct outputs=3 distinct rejections=2`
 SUMMARY = re.compile(
     r"^(?P<tool>\w+): rows=(?P<rows>\d+) accepted by the reference=(?P<accepted>\d+) "
@@ -48,6 +51,8 @@ SUMMARY = re.compile(
 )
 # `  port matches the reference on 12/16 rows (75% of the pairwise surface)`
 PORT = re.compile(r"^\s*port matches the reference on (?P<matched>\d+)/(?P<rows>\d+) rows")
+# `  normalised: metrics-header,run-frame`, the declared rewrites that changed something.
+NORMALISED = re.compile(r"^\s*normalised: (?P<rules>\S+)\s*$")
 # `# <tool> t=2 rows=16 from <file>`, the corpus header, for the strength.
 STRENGTH = re.compile(r"^# (?P<tool>\w+) t=(?P<t>\d+) rows=\d+")
 
@@ -71,6 +76,10 @@ def parse(text):
         port = PORT.match(line)
         if port and current:
             measured[current]["matched"] = int(port.group("matched"))
+        normalised = NORMALISED.match(line)
+        if normalised and current:
+            rules = normalised.group("rules")
+            measured[current]["normalised"] = [] if rules == "none" else rules.split(",")
     return measured
 
 
@@ -141,6 +150,9 @@ def main(argv):
             "actually observe. A tool whose accepted rows all produce one output has an array",
             "that covers its arguments without testing them.",
         ],
+        # What each rule in a tool's `normalised` is, so a reader of the vendored copy can tell a
+        # mask from a decode without this repository's runner.
+        "normalisations": {rule: kind for rule, (kind, _) in run_array.NORMALISATIONS.items()},
         "tools": dict(sorted(tools.items())),
     }
 

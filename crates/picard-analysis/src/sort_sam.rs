@@ -375,11 +375,13 @@ pub fn sorting_args(args: &[String]) -> Result<(usize, PathBuf), String> {
             .map_err(|_| format!("MAX_RECORDS_IN_RAM is not an integer: {value}"))?,
         None => DEFAULT_MAX_RECORDS_IN_RAM,
     };
-    // shortcut: the first TMP_DIR only, where htsjdk picks the one with the most free space.
-    let tmp_dir = crate::args::arg(args, "TMP_DIR=")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
-    Ok((max_records_in_ram, tmp_dir))
+    Ok((max_records_in_ram, tmp_dir(args)))
+}
+
+/// `TMP_DIR`, or the system's.
+// shortcut: the first TMP_DIR only, where htsjdk picks the one with the most free space.
+pub fn tmp_dir(args: &[String]) -> PathBuf {
+    crate::args::arg(args, "TMP_DIR=").map_or_else(std::env::temp_dir, PathBuf::from)
 }
 
 impl SortingCollection {

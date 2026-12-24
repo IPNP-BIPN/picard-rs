@@ -165,20 +165,14 @@ pub fn refuse_chart_without_r(tool: &str, chart_requested: bool) {
     }
 }
 
-/// `customCommandLineValidation`'s messages: the usage, then one message per line.
-///
-/// The usage is the tool's whole one, as Picard prints it: the embedded `barclay_unknown` probe's
-/// text, which is the same usage followed by one more blank line and its own message.
+/// `customCommandLineValidation`'s messages: the whole usage of the parser that read the line, then
+/// one message per line.
 pub fn refuse_validation(tool: &str, messages: &[String]) -> ! {
-    let usage = crate::argument_check::probe(tool, "barclay_unknown")
-        .and_then(|answer| {
-            let (usage, _) = answer
-                .stderr
-                .rsplit_once("PICARD_RS_PROBE is not a recognized option")?;
-            Some(usage.strip_suffix('\n').unwrap_or(usage).to_string())
-        })
-        .unwrap_or_else(|| format!("USAGE: {tool} [arguments]\n\n"));
-    eprint!("{usage}");
+    if crate::args::line().is_some_and(|line| !line.barclay) {
+        eprint!("{}", crate::legacy::usage(tool));
+    } else {
+        eprint!("{}", crate::argument_check::usage(tool));
+    }
     for message in messages {
         eprintln!("{message}");
     }
@@ -187,8 +181,9 @@ pub fn refuse_validation(tool: &str, messages: &[String]) -> ! {
 
 /// The whole input, decoded.
 pub fn read_input(path: &str) -> (SamHeader, Vec<BamRecord>) {
+    crate::stream_output::check_file_is_readable(path).unwrap_or_else(|e| thrown(&e));
     let mut raw = Vec::new();
-    if let Err(e) = std::fs::File::open(path).and_then(|mut f| f.read_to_end(&mut raw)) {
+    if let Err(e) = crate::bam_stream::open_file(path).and_then(|mut f| f.read_to_end(&mut raw)) {
         fail(&format!("{e}"));
     }
     let raw = crate::cram_input::uncram(raw);
@@ -261,10 +256,16 @@ pub fn check_reference_dictionary(input: &str, header: &SamHeader, reference: Op
     }
 }
 
-/// `AbstractFastaSequenceFile.findSequenceDictionary` then `loadDictionary`: the `.dict` that
-/// replaces the FASTA extension, else the one appended to the whole name; `None` when neither
-/// exists or it has no `@SQ`.
+/// `loadDictionary` of [`dictionary_text`]; `None` when there is none or it has no `@SQ`.
 fn reference_dictionary(reference: &str) -> Option<Vec<htsjdk_bam::header::SequenceRecord>> {
+    let text = dictionary_text(reference).ok()?;
+    let (header, _) = read_sam(&text).unwrap_or_else(|e| fail(&format!("{e:?}")));
+    (!header.sequences.is_empty()).then_some(header.sequences)
+}
+
+/// `AbstractFastaSequenceFile.findSequenceDictionary`: the `.dict` that replaces the FASTA
+/// extension, which may end in `.gz`, else the one appended to the whole name.
+pub fn dictionary_text(reference: &str) -> std::io::Result<String> {
     const FASTA: [&str; 10] = [
         ".fasta.gz",
         ".fasta",
@@ -280,11 +281,8 @@ fn reference_dictionary(reference: &str) -> Option<Vec<htsjdk_bam::header::Seque
     let stem = FASTA
         .iter()
         .find_map(|extension| reference.strip_suffix(extension));
-    let text = stem
-        .and_then(|stem| std::fs::read_to_string(format!("{stem}.dict")).ok())
-        .or_else(|| std::fs::read_to_string(format!("{reference}.dict")).ok())?;
-    let (header, _) = read_sam(&text).unwrap_or_else(|e| fail(&format!("{e:?}")));
-    (!header.sequences.is_empty()).then_some(header.sequences)
+    stem.and_then(|stem| std::fs::read_to_string(format!("{stem}.dict")).ok())
+        .map_or_else(|| std::fs::read_to_string(format!("{reference}.dict")), Ok)
 }
 
 /// `File.getAbsolutePath()`.
@@ -334,11 +332,12 @@ pub fn read_group<'h>(
     })
 }
 
-/// The place in `groups`, a header's, of the first called `id`.
+/// The place in `groups`, a header's, of the last called `id`, which is the one the header maps the
+/// id to.
 pub fn group_place(groups: &[htsjdk_bam::header::ReadGroup], id: &str) -> Option<usize> {
     // The ids of a file mostly begin alike and are as long: their ends tell most apart.
     let end = id.as_bytes().last();
-    (groups.iter()).position(|group| group.id.as_bytes().last() == end && group.id == id)
+    (groups.iter()).rposition(|group| group.id.as_bytes().last() == end && group.id == id)
 }
 
 /// `SAMRecord.getOriginalBaseQualities()`: the `OQ` string, FASTQ-decoded.

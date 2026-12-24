@@ -10,6 +10,8 @@
 //!    with a non-null default; values as their type prints them (`+0042` is `42`, `0.250` is
 //!    `0.25`, `TRUE` is `true`, `dir//x/` is `dir/x`); a collection as `[a, b]`, appended to its
 //!    default elements, and emptied by `null`;
+//!  * **the same lines typed `--NAME value`**, which Barclay's own parser reads and records in its
+//!    own form;
 //!  * **the `@PG` records of a real run** of the seven tools that stamp one, on a header that
 //!    already holds colliding ids and a chain: the ids `PgIdGenerator` hands out, one record per
 //!    program id `MarkDuplicates` saw on the reads in `HashSet` order, one per unchained header id
@@ -28,7 +30,8 @@ use std::io::Read;
 use std::path::Path;
 use std::process::Command;
 
-use picard_analysis::command_line::{legacy_command_line, tool_options};
+use picard_analysis::command_line::{recorded, tool_options};
+use picard_analysis::{argument_check, barclay, legacy};
 
 fn corpus() -> String {
     let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/header_lines.txt.gz");
@@ -78,42 +81,63 @@ fn rows(text: &str, kind: &str) -> Vec<(String, String)> {
 /// EstimateLibraryComplexity's unset `MAX_RECORDS_IN_RAM` is the reference's heap over a record
 /// size: the dump ran with `-Xmx2g` and the port assumes the JVM's default heap, so the number is
 /// compared by its shape here and by its formula in `command_line`'s unit test.
-fn heap_masked(tool: &str, line: &str) -> String {
-    if tool != "EstimateLibraryComplexity" {
-        return line.to_string();
-    }
-    let Some((set, defaults)) = line.split_once("    ") else {
+fn heap_masked(line: &str) -> String {
+    let name = "MAX_RECORDS_IN_RAM";
+    let Some(at) = line
+        .rfind(name)
+        .filter(|_| line.starts_with("EstimateLibraryComplexity "))
+    else {
         return line.to_string();
     };
-    let defaults: Vec<String> = defaults
-        .split(' ')
-        .map(|pair| match pair.strip_prefix("MAX_RECORDS_IN_RAM=") {
-            Some(n) if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) => {
-                "MAX_RECORDS_IN_RAM=<heap>".to_string()
-            }
-            _ => pair.to_string(),
-        })
-        .collect();
-    format!("{set}    {}", defaults.join(" "))
+    let (before, rest) = line.split_at(at + name.len() + 1);
+    format!(
+        "{before}<heap>{}",
+        rest.trim_start_matches(|c: char| c.is_ascii_digit())
+    )
 }
 
-#[test]
-fn every_command_line_is_the_one_picard_records() {
+/// A `NAME=value` word as `--NAME value`, under Barclay's own name; any other word as it is.
+fn in_the_new_syntax(tool: &str, word: String) -> Vec<String> {
+    let Some((name, value)) = word.split_once('=') else {
+        return vec![word];
+    };
+    let named = argument_check::rows("named", tool);
+    let option = named
+        .iter()
+        .find(|f| [f[3], f[5]].iter().any(|n| n.eq_ignore_ascii_case(name)))
+        .unwrap_or_else(|| panic!("{tool} has no {name}"));
+    vec![format!("--{}", option[5]), value.to_string()]
+}
+
+/// Every line of `kind` the reference recorded, against the one the port records of the same
+/// words, typed as `NAME=value` or in the new syntax. A line the reference refused holds `FAILED`
+/// and is left out of the `compared` ones.
+fn compare_lines(kind: &str, compared: usize) {
     let text = corpus();
     let argvs: BTreeMap<String, String> = rows(&text, "argv").into_iter().collect();
-    let lines = rows(&text, "cl");
-    assert_eq!(lines.len(), 216, "four command lines for each of 54 tools");
+    let mut lines = rows(&text, kind);
+    lines.retain(|(_, expected)| expected != "FAILED");
+    assert_eq!(lines.len(), compared, "{kind} lines the reference recorded");
     let mut failures = Vec::new();
     for (case, expected) in &lines {
-        assert_ne!(
-            expected, "FAILED",
-            "{case}: the reference refused its own command line"
-        );
         let tool = case.split('/').next().unwrap();
         let options = tool_options(tool).unwrap_or_else(|| panic!("{tool} has an option table"));
-        let args: Vec<String> = argvs[case].split('\n').map(str::to_string).collect();
-        let got = legacy_command_line(options, &args);
-        let (got, expected) = (heap_masked(tool, &got), heap_masked(tool, expected));
+        let words = argvs[case].lines().map(str::to_string);
+        let parsed = if kind == "posix" {
+            let words: Vec<String> = words
+                .flat_map(|word| in_the_new_syntax(tool, word))
+                .collect();
+            barclay::read(tool, &words, &mut String::new())
+                .and_then(|parsed| barclay::validate(tool, &parsed).map(|()| parsed))
+        } else {
+            legacy::read(tool, &words.collect::<Vec<_>>())
+                .and_then(|parsed| legacy::validate(tool, &parsed).map(|()| parsed))
+        };
+        let got = match parsed {
+            Ok(parsed) => heap_masked(&recorded(options, &parsed, kind == "posix")),
+            Err(stop) => format!("{stop:?}"),
+        };
+        let expected = heap_masked(expected);
         if got != expected {
             failures.push(format!("{case}\n  picard: {expected}\n  port:   {got}"));
         }
@@ -125,6 +149,18 @@ fn every_command_line_is_the_one_picard_records() {
         lines.len(),
         failures.join("\n")
     );
+}
+
+#[test]
+fn every_command_line_is_the_one_picard_records() {
+    // Four command lines for each of 54 tools, none refused.
+    compare_lines("cl", 216);
+}
+
+#[test]
+fn every_command_line_typed_in_the_new_syntax_is_the_one_picard_records() {
+    // The same command lines, less the 69 its parser refuses.
+    compare_lines("posix", 147);
 }
 
 /// The binary that ports a tool, built alongside this test.

@@ -31,6 +31,7 @@ use picard_analysis::metrics_cli::normalized_absolute;
 use picard_analysis::vcf_io::{
     add_other_meta_data_line, assert_same_dictionary, die, header_dictionary, is_compressed_vcf,
     java_compare, log_error, thrown, unroll_paths, Record, VcfReader, VcfWriter, WriteError,
+    VCF_LIST,
 };
 
 /// One input as `assertSameSamplesAndValidOrdering` opens it: its header and its first record. The
@@ -362,7 +363,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             return Err(format!("unknown VALIDATION_STRINGENCY: {stringency}").into());
         }
     }
-    let paths = unroll_paths(&inputs).unwrap_or_else(|exception| die(&exception));
+    let paths = unroll_paths(&inputs, &VCF_LIST).unwrap_or_else(|exception| die(&exception));
 
     // `VCFFileReader.getSequenceDictionary(unrolledPaths.get(0))`, outside the `try`.
     let first = scan(&paths[0]).unwrap_or_else(|exception| die(&exception));

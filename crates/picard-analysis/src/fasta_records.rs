@@ -77,7 +77,8 @@ pub fn each_line<E: From<FastaError>>(
 /// The error a whole-file `read_to_string` of `path` gave, which came before any parse error:
 /// read again only once the streamed parse has failed.
 pub fn unreadable(path: &str) -> Option<std::io::Error> {
-    std::fs::read_to_string(path).err()
+    let whole = crate::fastq_to_sam::open_fastq(path).and_then(io::read_to_string);
+    whole.err()
 }
 
 /// The place of each of `names`, which may be a million: the first one of a name that is there twice.

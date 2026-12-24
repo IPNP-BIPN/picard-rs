@@ -33,6 +33,7 @@ use picard_analysis::bam_to_bfq::{
     encode_base_and_quality, gzip_writer, MAX_SEED_REGION_NOCALL_FIXES,
 };
 use picard_analysis::metrics_cli::{absolute, open_input, refuse_validation, sort_order, thrown};
+use picard_analysis::stream_output::{check_file_is_readable, check_file_is_writable};
 
 const SEED_REGION_LENGTH: usize = 28;
 
@@ -177,29 +178,6 @@ fn first_of_pair(record: &BamRecord) -> bool {
     record.flags & 0x40 != 0
 }
 
-/// `IOUtil.assertFileIsWritable`, which `getOutputFile` runs before the file is opened.
-fn assert_file_is_writable(path: &str) {
-    let file = std::path::Path::new(path);
-    let absolute = std::path::absolute(file).unwrap_or_else(|_| file.to_path_buf());
-    let shown = absolute.display();
-    let refuse = |reason: &str| thrown(&format!("htsjdk.samtools.SAMException: {reason}"));
-    if !file.exists() {
-        match absolute.parent() {
-            Some(parent) if !parent.exists() => refuse(&format!(
-                "Cannot write file: {shown}. Neither file nor parent directory exist."
-            )),
-            Some(parent) if !parent.is_dir() => refuse(&format!(
-                "Cannot write file: {shown}. File does not exist and parent is not a directory."
-            )),
-            _ => {}
-        }
-    } else if file.is_dir() {
-        refuse(&format!(
-            "Cannot write file because it is a directory: {shown}"
-        ));
-    }
-}
-
 /// One `.bfq` being written: a gzip stream, which `BinaryCodec` writes little-endian into.
 struct Codec {
     writer: flate2::write::GzEncoder<std::io::BufWriter<File>>,
@@ -207,7 +185,8 @@ struct Codec {
 
 impl Codec {
     fn open(path: &str) -> Codec {
-        assert_file_is_writable(path);
+        // `getOutputFile` checks it before it is opened.
+        check_file_is_writable(path).unwrap_or_else(|e| thrown(&e));
         let file = File::create(path).unwrap_or_else(|e| {
             thrown(&format!(
                 "htsjdk.samtools.SAMException: Error opening file for writing: file://{path}: {e}"
@@ -513,12 +492,7 @@ fn main() {
     output_prefix.push_str(&output_file_prefix);
     output_prefix.push('.');
 
-    if !std::path::Path::new(&input).is_file() {
-        thrown(&format!(
-            "htsjdk.samtools.SAMException: Cannot read non-existent file: file://{}",
-            absolute(&input)
-        ));
-    }
+    check_file_is_readable(&input).unwrap_or_else(|e| thrown(&e));
     let opened = open_input(&input);
     let streamed = opened.streams();
     let lent = |records: Records| records.keeping_tags(&[b"XN", b"XT"]).lend();

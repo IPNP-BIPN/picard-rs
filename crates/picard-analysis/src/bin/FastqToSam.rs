@@ -7,8 +7,8 @@
 //! * `QUALITY_FORMAT`, when given, is a CLAIM about the file, and `QualityEncodingDetector`
 //!   checks it against the first 10000 records; left out, the detector picks the format, as it
 //!   does for a regular file only (a pipe must name one);
-//! * `USE_SEQUENTIAL_FASTQS` reads the FASTQ's NAME rather than its content: the file must end in
-//!   `_001` and one of five extensions so that the next file in the series can be found. The
+//! * `USE_SEQUENTIAL_FASTQS` reads the FASTQ's NAME before its content: the file must end in
+//!   `_001` and one of five extensions so that the next files in the series can be found. The
 //!   corpus's `reads_1.fastq` does not, and the refusal quotes the whole list it expected.
 
 use picard_analysis::add_or_replace_read_groups::iso8601;
@@ -18,9 +18,27 @@ use picard_analysis::fastq_to_sam::{
     determine_quality_format, fastq_records, full_header, read_fastq, FastqSource, FullOptions,
     ReadAhead, MAX_RECORDS_TO_ITERATE,
 };
+use picard_analysis::metrics_cli::refuse_validation;
 use picard_analysis::rewrite::Put;
 use picard_analysis::sort_sam::{sorting_args, SortOrder, Sorting};
-use picard_analysis::stream_output::Output;
+use picard_analysis::stream_output::{check_file_is_readable, Output};
+
+/// `getSequentialFileList`, less the file itself: the readable ones numbered on from it.
+fn next_in_sequence(fastq: &str) -> Result<Vec<String>, String> {
+    let (stem, extension) = [".fastq", ".fastq.gz", ".fq", ".fq.gz", ".bfq"]
+        .into_iter()
+        .find_map(|e| Some((fastq.strip_suffix(e)?.strip_suffix("_001")?, e)))
+        .ok_or_else(|| {
+            format!(
+                "picard.PicardException: Could not parse the FASTQ extension (expected '_001' + \
+                 '[FASTQ, FASTQ_GZ, FQ, FQ_GZ, BFQ]'): {fastq}"
+            )
+        })?;
+    Ok((2..)
+        .map(|number| format!("{stem}_{number:03}{extension}"))
+        .take_while(|path| check_file_is_readable(path).is_ok())
+        .collect())
+}
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     picard_analysis::argument_check::check("FastqToSam");
@@ -51,12 +69,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let max_q = int("MAX_Q=", 93)?;
     // `customCommandLineValidation`, one message and the first that applies.
     if min_q < 0 {
-        eprintln!("MIN_Q must be >= 0");
-        std::process::exit(1);
+        refuse_validation("FastqToSam", &["MIN_Q must be >= 0".to_string()]);
     }
     if max_q > 93 {
-        eprintln!("MAX_Q must be <= 93");
-        std::process::exit(1);
+        refuse_validation("FastqToSam", &["MAX_Q must be <= 93".to_string()]);
     }
     let second = arg(&args, "FASTQ2=");
     let format = arg(&args, "QUALITY_FORMAT=");
@@ -70,10 +86,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         |path: &str| std::fs::metadata(path).is_ok_and(|m| !m.file_type().is_file() && !m.is_dir());
     let regular = !other(&fastq) && !second.as_deref().is_some_and(other);
     if format.is_none() && !regular {
-        eprintln!(
-            "QUALITY_FORMAT must be specified when either of FASTQ or FASTQ2 is not a regular file"
-        );
-        std::process::exit(1);
+        let message =
+            "QUALITY_FORMAT must be specified when either of FASTQ or FASTQ2 is not a regular file";
+        refuse_validation("FastqToSam", &[message.to_string()]);
     }
     let skip_blank_lines = flag("ALLOW_AND_IGNORE_EMPTY_LINES=", false);
     // A regular file is read again for each pass, a run of records at a time, and only the head
@@ -125,30 +140,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // An empty input never reads a quality, so the format it is converted with does not matter.
     let format = format.unwrap_or_else(|| "Standard".to_string());
 
-    // `getSequentialFileList`, which reads the NAME rather than the content. It is checked
-    // AFTER the quality format, which is why a row that gets both wrong is refused for the
-    // quality and not for the name.
+    // The names are checked AFTER the quality format, which is why a row that gets both wrong is
+    // refused for the quality and not for the name.
+    let mut sources = vec![(first_source, second_source)];
     if flag("USE_SEQUENTIAL_FASTQS=", false) {
-        let name = fastq
-            .rsplit('/')
-            .next()
-            .unwrap_or(&fastq)
-            .to_ascii_uppercase();
-        let sequential = [
-            "_001.FASTQ",
-            "_001.FASTQ.GZ",
-            "_001.FQ",
-            "_001.FQ.GZ",
-            "_001.BFQ",
-        ]
-        .iter()
-        .any(|suffix| name.ends_with(suffix));
-        if !sequential {
-            eprintln!(
-                "Exception in thread \"main\" picard.PicardException: Could not parse the FASTQ \
-                 extension (expected '_001' + '[FASTQ, FASTQ_GZ, FQ, FQ_GZ, BFQ]'): {fastq}"
-            );
-            std::process::exit(1);
+        let next = |path: &str| next_in_sequence(path).unwrap_or_else(|t| refuse(t));
+        let firsts = next(&fastq);
+        let seconds = second.as_deref().map(next);
+        if let Some(seconds) = seconds.as_ref().filter(|s| s.len() != firsts.len()) {
+            refuse(format!(
+                "picard.PicardException: Found {} files for FASTQ and {} files for FASTQ2.",
+                firsts.len() + 1,
+                seconds.len() + 1
+            ));
+        }
+        for (at, first) in firsts.iter().enumerate() {
+            let second = seconds.as_ref().map(|seconds| source(&seconds[at]));
+            sources.push((source(first)?, second.transpose()?));
         }
     }
 
@@ -189,9 +197,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // FASTQ's order; either way a refused record leaves no output. The files are read on every core
     // if there is nothing in them to refuse.
     let header = full_header(&options);
-    let records = fastq_records(&first_source, second_source.as_ref(), &options)
-        .unwrap_or_else(|thrown| refuse(thrown));
-    let shared = Shared::open(&first_source, second_source.as_ref(), &options);
+    // Every file is opened before the first record is made.
+    let records = sources
+        .iter()
+        .map(|(first, second)| fastq_records(first, second.as_ref(), &options))
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap_or_else(|thrown| refuse(thrown))
+        .into_iter()
+        .flatten();
+    let shared = match &sources[..] {
+        [(first, second)] => Shared::open(first, second.as_ref(), &options),
+        _ => None,
+    };
     if options.sort_order == "queryname" {
         let mut sorting =
             Sorting::new(SortOrder::Queryname, &output, &header, sorting_args(&args)?);

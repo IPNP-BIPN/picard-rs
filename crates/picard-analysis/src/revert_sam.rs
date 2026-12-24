@@ -523,6 +523,21 @@ pub fn revert_header(header: &SamHeader, options: &Options) -> SamHeader {
     out_header
 }
 
+/// Whether the hard clips that `RESTORE_HARDCLIPS` asks back of `rec` are in tags that are not text,
+/// which `getStringAttribute` throws at and `revertSamRecord` warns of (RevertSam.java:437-466).
+pub fn hard_clips_unreadable(rec: &BamRecord, options: &Options) -> bool {
+    let held = |name: &[u8; 2]| rec.tags.get(Tag::new(name));
+    options.restore_hardclips
+        && options.remove_alignment_information
+        && rec.flags & (SECONDARY_ALIGNMENT | SUPPLEMENTARY_ALIGNMENT) == 0
+        && match (held(b"XB"), held(b"XQ")) {
+            (Some(bases), Some(qualities)) => {
+                !matches!((bases, qualities), (TagValue::Str(_), TagValue::Str(_)))
+            }
+            _ => false,
+        }
+}
+
 /// "Weed out non-primary and supplemental read as we don't want duplicates in the reverted
 /// file": the drop happens before the revert, so a secondary record never reaches the output
 /// however the flags would have been cleared. Then the record is reverted.

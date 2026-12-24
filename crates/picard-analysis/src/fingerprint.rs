@@ -32,23 +32,10 @@ use crate::java_hash_map::string_hash_code;
 /// `MathUtil.MAX_PROB_BELOW_ONE`.
 pub const MAX_PROB_BELOW_ONE: f64 = 0.9999999999999999;
 
-/// The order a default `java.util.HashMap` iterates entries put in this order under these hashes:
-/// by bucket of the final table (16 doubling past three quarters full), insertion order within a
-/// bucket, which `resize` preserves. Keys are assumed distinct; no treeification.
+/// The order a default `java.util.HashMap` iterates entries put in this order under these hashes.
+/// Keys are assumed distinct.
 pub fn java_hash_order<T>(items: Vec<(i32, T)>) -> Vec<T> {
-    let mut capacity = 16usize;
-    while items.len() > capacity * 3 / 4 {
-        capacity *= 2;
-    }
-    let mut keyed: Vec<(usize, T)> = items
-        .into_iter()
-        .map(|(hash, item)| {
-            let h = hash as u32;
-            (((h ^ (h >> 16)) as usize) & (capacity - 1), item)
-        })
-        .collect();
-    keyed.sort_by_key(|(bucket, _)| *bucket);
-    keyed.into_iter().map(|(_, item)| item).collect()
+    crate::java_hash_table::order_of_puts(items, 16)
 }
 
 /// `Objects.hashCode` of an optional string.
@@ -1113,9 +1100,10 @@ fn java_split_dot(s: &str) -> Vec<&str> {
 /// another name (`PICARD_RS_PATH_MAP`, `host=reference;...`) given that name back, because the
 /// reference hashes the path and the iteration order of its tables follows.
 pub fn reference_path(path: &str) -> String {
-    let absolute = std::path::absolute(path)
-        .map(|p| p.display().to_string())
-        .unwrap_or_else(|_| path.to_string());
+    // Java's absolute path keeps a `.` component, which `std::path::absolute` drops.
+    let joined = crate::metrics_cli::absolute(path);
+    let components: Vec<&str> = joined.split('/').filter(|c| !c.is_empty()).collect();
+    let absolute = format!("/{}", components.join("/"));
     if let Ok(map) = std::env::var("PICARD_RS_PATH_MAP") {
         for pair in map.split(';') {
             if let Some((host, reference)) = pair.split_once('=') {
@@ -2083,6 +2071,11 @@ pub fn fingerprint_sam_input(
             piles[at].push(Observed { read, ..base });
         }
     }
+    // Fingerprints are keyed by their details: a later read group with equal details replaces the
+    // earlier one's fingerprint, so the reads of either go to the later one.
+    let canonical: Vec<usize> = (0..groups.len())
+        .map(|i| groups.iter().rposition(|g| g.1 == groups[i].1).unwrap_or(i))
+        .collect();
     for pile in &mut piles {
         pile.sort_by_key(|base| base.read);
     }
@@ -2127,7 +2120,7 @@ pub fn fingerprint_sam_input(
             found = true;
             if !std::mem::replace(&mut used[name_of[read] as usize], true) {
                 let at = match rg {
-                    Some(at) => at as usize,
+                    Some(at) => canonical[at as usize],
                     None => groups
                         .iter()
                         .position(|(g, _, _)| g.is_none())
@@ -2257,6 +2250,35 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn a_read_group_without_evidence_matches_itself_by_a_plain_zero() {
+        // The five blocks of CrosscheckFingerprintsTest#testCramBamComparison's map, and a read
+        // group that shows no base on any, capped as the tool caps it. `calculateMatchResults`
+        // (FingerprintChecker.java:879) adds and takes off the same evidence, and arm64 Java
+        // prints the three LODs as `0`. What is left is the rounding of `Math.log10`: with another
+        // one than fdlibm's (htsjdk-rs decision 0052) two of them fall below zero and print as `-0`.
+        let path = std::env::temp_dir().join(format!("fp-empty-{}.txt", std::process::id()));
+        std::fs::write(
+            &path,
+            "@HD\tVN:1.5\n@SQ\tSN:1\tLN:1000\n@SQ\tSN:3\tLN:1000\n@SQ\tSN:4\tLN:1000\n\
+             @SQ\tSN:5\tLN:1000\n@SQ\tSN:7\tLN:1000\n1\t251\trs7555566\tA\tG\t0.223794\n\
+             3\t251\trs17272796\tC\tT\t0.623026\n4\t251\trs6834736\tC\tG\t0.512884\n\
+             5\t251\trs2862058\tA\tG\t0.349127\n7\t251\trs314605\tC\tT\t0.786367\n",
+        )
+        .unwrap();
+        let map = HaplotypeMap::load(path.to_str().unwrap()).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let mut fp = Fingerprint::new(None, None, None);
+        for block in 0..map.blocks.len() {
+            fp.add(&map, Probs::sequence(&map, block).capped(-3.0));
+        }
+        assert_eq!(fp.blocks.len(), 5);
+        let m = calculate_match_results(&map, &fp, &fp, 0.5, false, true);
+        for lod in [m.lod, m.lod_tn, m.lod_nt] {
+            assert!(lod.is_sign_positive() && lod < 1e-9, "{lod:e}");
         }
     }
 

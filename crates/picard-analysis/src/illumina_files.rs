@@ -1,48 +1,123 @@
-//! The tile metrics file of an Illumina run directory, and the read structure that cuts its cycles.
+//! The metrics files of an Illumina run directory, and the read structure that cuts its cycles.
 //!
-//! A `TileMetricsOut.bin` is a version byte, a record size, and then that many bytes per record: a
-//! lane, a tile and a metric code as unsigned shorts, and a float, all little-endian. The
-//! basecall, filter and locs files are read by `illumina_reader`.
+//! A `TileMetricsOut.bin` is a version byte, a record size, and then that many bytes per record. A
+//! version-two record is a lane, a tile and a metric code as unsigned shorts, and a float, all
+//! little-endian. The basecall, filter and locs files are read by `illumina_reader`.
 //!
-//! Ported from `picard.illumina.parser.readers.TileMetricsOutReader` and
-//! `picard.illumina.parser.ReadStructure` in Picard 3.4.0.
+//! Ported from `picard.illumina.parser.readers.TileMetricsOutReader`,
+//! `picard.illumina.parser.readers.EmpiricalPhasingMetricsOutReader` and
+//! `picard.illumina.parser.ReadStructure` in Picard 3.5.0.
 
-/// One record of a tile metrics file.
+/// One record of a tile metrics file. A version-three one has no code but a type, `t` for the
+/// tile's cluster count and `r` for one of its reads.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TileMetric {
     pub lane: u16,
-    pub tile: u16,
+    pub tile: i32,
     pub code: u16,
+    pub kind: u8,
     pub value: f32,
 }
 
-/// `TileMetricsOutReader` at version two: a version byte, a record size, and ten bytes a record.
-/// Java refuses any other record size; a 0 here would never advance.
-pub fn parse_tile_metrics(bytes: &[u8]) -> Option<Vec<TileMetric>> {
-    if bytes.len() < 2 || bytes[0] != 2 || bytes[1] != 10 {
-        return None;
-    }
-    let record = bytes[1] as usize;
-    let mut metrics = Vec::new();
-    let mut at = 2;
-    while at + record <= bytes.len() {
-        metrics.push(TileMetric {
-            lane: read_u16(bytes, at)?,
-            tile: read_u16(bytes, at + 2)?,
-            code: read_u16(bytes, at + 4)?,
-            value: read_f32(bytes, at + 6)?,
-        });
-        at += record;
-    }
-    Some(metrics)
+/// A tile metrics file. Version three gives the density once, in the header.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TileMetrics {
+    pub version: u8,
+    pub density: f32,
+    pub records: Vec<TileMetric>,
 }
 
-fn read_u16(bytes: &[u8], at: usize) -> Option<u16> {
-    Some(u16::from_le_bytes(bytes.get(at..at + 2)?.try_into().ok()?))
+/// `MMapBackedIteratorFactory.checkFactoryVars`, for the file at `path`.
+fn check_header(path: &str, bytes: &[u8], header: usize) -> Result<(), String> {
+    if header > bytes.len() {
+        return Err(format!(
+            "picard.PicardException: Header size({header}) is greater than file size({}) for file {}",
+            bytes.len(),
+            crate::fingerprint::reference_path(path)
+        ));
+    }
+    Ok(())
 }
 
-fn read_f32(bytes: &[u8], at: usize) -> Option<f32> {
-    Some(f32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?))
+/// `TileMetricsOutReader` over a whole file: the refusal is the exception it throws. A version-three
+/// record ends in four bytes it does not read.
+pub fn parse_tile_metrics(path: &str, bytes: &[u8]) -> Result<TileMetrics, String> {
+    check_header(path, bytes, 1)?;
+    let version = bytes[0];
+    let (header, size) = match version {
+        2 => (2, 10),
+        3 => (6, 15),
+        _ => {
+            return Err(
+                "java.lang.NullPointerException: Cannot read field \"headerSize\" because \
+                 \"this.version\" is null"
+                    .to_string(),
+            )
+        }
+    };
+    check_header(path, bytes, header)?;
+    if usize::from(bytes[1]) != size {
+        return Err(format!(
+            "picard.PicardException: TileMetricsOutReader expects the record size to be {size}.  \
+             Actual Record Size in Header({})",
+            bytes[1]
+        ));
+    }
+    let records = bytes[header..].chunks_exact(size).map(|record| {
+        let short = |at| u16::from_le_bytes([record[at], record[at + 1]]);
+        if version == 2 {
+            TileMetric {
+                lane: short(0),
+                tile: i32::from(short(2)),
+                code: short(4),
+                kind: 0,
+                value: f32::from_bits(int(record, 6)),
+            }
+        } else {
+            TileMetric {
+                lane: short(0),
+                tile: int(record, 2) as i32,
+                code: 0,
+                kind: record[6],
+                value: f32::from_bits(int(record, 7)),
+            }
+        }
+    });
+    Ok(TileMetrics {
+        version,
+        density: match version {
+            3 => f32::from_bits(int(bytes, 2)),
+            _ => 0.0,
+        },
+        records: records.collect(),
+    })
+}
+
+/// One tile's weights in a cycle's `EmpiricalPhasingMetricsOut.bin`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PhasingMetric {
+    pub lane: u16,
+    pub tile: i32,
+    pub phasing: f32,
+    pub prephasing: f32,
+}
+
+/// `EmpiricalPhasingMetricsOutReader`: a header of two bytes, which it does not check, then a lane,
+/// a tile, a cycle and the two weights.
+pub fn parse_phasing_metrics(path: &str, bytes: &[u8]) -> Result<Vec<PhasingMetric>, String> {
+    check_header(path, bytes, 2)?;
+    let records = bytes[2..].as_chunks::<16>().0.iter();
+    let records = records.map(|record| PhasingMetric {
+        lane: u16::from_le_bytes([record[0], record[1]]),
+        tile: int(record, 2) as i32,
+        phasing: f32::from_bits(int(record, 8)),
+        prephasing: f32::from_bits(int(record, 12)),
+    });
+    Ok(records.collect())
+}
+
+fn int(bytes: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
 }
 
 /// One segment of a read structure: how many cycles, and what they are for.
@@ -65,10 +140,23 @@ pub enum SegmentKind {
     Skip,
 }
 
+/// `ReadDescriptor.toString`: `8B`.
+impl std::fmt::Display for Segment {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        let letter = match self.kind {
+            SegmentKind::Template => 'T',
+            SegmentKind::Barcode => 'B',
+            SegmentKind::MolecularIndex => 'M',
+            SegmentKind::Skip => 'S',
+        };
+        write!(f, "{}{letter}", self.cycles)
+    }
+}
+
 /// `ReadStructure`: `4T`, `2T2B`, `4T8B4T`, and so on.
 ///
 /// The letters are the reference's: `T`, `B`, `M` and `S`. A structure with a letter it does not
-/// know, or a segment with no count, is not a structure.
+/// know, a small one among them, or a segment with no count or a count of 0, is not a structure.
 pub fn parse_read_structure(text: &str) -> Option<Vec<Segment>> {
     let mut segments = Vec::new();
     let mut digits = String::new();
@@ -77,15 +165,16 @@ pub fn parse_read_structure(text: &str) -> Option<Vec<Segment>> {
             digits.push(character);
             continue;
         }
-        let kind = match character.to_ascii_uppercase() {
+        let kind = match character {
             'T' => SegmentKind::Template,
             'B' => SegmentKind::Barcode,
             'M' => SegmentKind::MolecularIndex,
             'S' => SegmentKind::Skip,
             _ => return None,
         };
-        let cycles = digits.parse().ok()?;
+        let cycles = digits.parse::<i32>().ok().filter(|cycles| *cycles > 0)?;
         digits.clear();
+        let cycles = cycles as usize;
         segments.push(Segment { cycles, kind });
     }
     if !digits.is_empty() || segments.is_empty() {
@@ -114,15 +203,37 @@ pub fn segment_cycles(structure: &[Segment]) -> Vec<Vec<usize>> {
 mod tile_metrics_record_size {
     use super::parse_tile_metrics;
 
-    /// A record size of 0 would never advance; Java refuses anything but 10.
+    /// A record size of 0 would never advance; Java refuses anything but 10, and at version three
+    /// but 15 (TileMetricsOutReader.java:57).
     #[test]
-    fn only_ten_byte_records_are_read() {
+    fn only_a_version_s_own_records_are_read() {
         let mut bytes = vec![2u8, 10];
         bytes.extend_from_slice(&[1, 0, 2, 0, 100, 0, 0, 0, 128, 63]);
-        assert_eq!(parse_tile_metrics(&bytes).expect("ten").len(), 1);
-        bytes[1] = 0;
-        assert!(parse_tile_metrics(&bytes).is_none());
-        bytes[1] = 6;
-        assert!(parse_tile_metrics(&bytes).is_none());
+        let parse = |bytes: &[u8]| parse_tile_metrics("/run/TileMetricsOut.bin", bytes);
+        assert_eq!(parse(&bytes).expect("ten").records.len(), 1);
+        for size in [0, 6, 15] {
+            bytes[1] = size;
+            assert_eq!(
+                parse(&bytes).unwrap_err(),
+                format!(
+                    "picard.PicardException: TileMetricsOutReader expects the record size to be \
+                     10.  Actual Record Size in Header({size})"
+                )
+            );
+        }
+        // The head of a NovaSeq run's file in Picard's tests: a density, and tiles of no lane.
+        let mut bytes = vec![3u8, 15, 0x26, 0xdf, 0xb0, 0x3f];
+        bytes.extend_from_slice(&[0; 15]);
+        bytes.extend_from_slice(&[
+            1, 0, 0x35, 8, 0, 0, b't', 0, 0xc0, 0x79, 0x4a, 0x5c, 0x45, 0x2c, 0x4a,
+        ]);
+        let read = parse(&bytes).expect("fifteen");
+        assert_eq!((read.version, read.density), (3, 1.38181));
+        assert_eq!((read.records[1].lane, read.records[1].tile), (1, 2101));
+        assert_eq!(
+            (read.records[1].kind, read.records[1].value),
+            (b't', 4091904.0)
+        );
+        assert!(parse(&bytes[..5]).is_err());
     }
 }

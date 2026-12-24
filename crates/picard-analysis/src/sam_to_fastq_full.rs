@@ -25,6 +25,7 @@ use std::os::unix::fs::FileExt;
 
 use crate::bam_pieces::{Relay, Work};
 use crate::bam_stream::{cores, AsRead, Records};
+use crate::cram_output::{write_digest, Digest};
 
 const READ_PAIRED: u16 = 0x1;
 const READ_NEGATIVE_STRAND: u16 = 0x10;
@@ -52,7 +53,7 @@ pub struct Options {
     pub unpaired_fastq: Option<String>,
     pub output_per_rg: bool,
     pub compress_outputs_per_rg: bool,
-    pub rg_tag: String,
+    pub rg_tag: Option<String>,
     pub output_dir: Option<String>,
     pub re_reverse: bool,
     pub interleave: bool,
@@ -80,7 +81,7 @@ impl Options {
             unpaired_fastq: None,
             output_per_rg: false,
             compress_outputs_per_rg: false,
-            rg_tag: "PU".to_string(),
+            rg_tag: Some("PU".to_string()),
             output_dir: None,
             re_reverse: true,
             interleave: false,
@@ -140,10 +141,14 @@ impl Options {
         if self.output_per_rg != self.output_dir.is_some() {
             errors.push("If OUTPUT_PER_RG is true, then OUTPUT_DIR should be set. If ".to_string());
         }
-        if self.output_per_rg
-            && !(self.rg_tag.eq_ignore_ascii_case("PU") || self.rg_tag.eq_ignore_ascii_case("ID"))
-        {
-            errors.push("RG_TAG must be: PU or ID".to_string());
+        if self.output_per_rg {
+            match self.rg_tag.as_deref() {
+                None => {
+                    errors.push("If OUTPUT_PER_RG is true, then RG_TAG should be set.".to_string())
+                }
+                Some(tag) if tag.eq_ignore_ascii_case("PU") || tag.eq_ignore_ascii_case("ID") => {}
+                Some(_) => errors.push("RG_TAG must be: PU or ID".to_string()),
+            }
         }
         errors
     }
@@ -158,7 +163,7 @@ pub struct Outputs {
 
 enum Sink {
     Text(BufWriter<File>),
-    Gzip(Box<BgzfWriter<BufWriter<File>>>),
+    Gzip(Box<BgzfWriter<BufWriter<File>>>, Digest),
     Failed(io::Error),
 }
 
@@ -169,7 +174,7 @@ impl Outputs {
                 crate::stream_output::track(&path);
                 let file = BufWriter::with_capacity(1 << 18, file);
                 if path.ends_with(".gz") {
-                    Sink::Gzip(Box::new(crate::output::bgzf_writer(file)))
+                    Sink::Gzip(Box::new(crate::output::bgzf_writer(file)), Digest::asked())
                 } else {
                     Sink::Text(file)
                 }
@@ -184,7 +189,10 @@ impl Outputs {
         let sink = &mut self.files[index].1;
         let written = match sink {
             Sink::Text(out) => out.write_all(text),
-            Sink::Gzip(out) => out.write_all(text),
+            Sink::Gzip(out, digest) => {
+                digest.update(text);
+                out.write_all(text)
+            }
             Sink::Failed(_) => Ok(()),
         };
         if let Err(e) = written {
@@ -225,11 +233,14 @@ impl Outputs {
                 continue;
             }
             let closed = match sink {
-                Sink::Text(out) => out.into_inner().map_err(|e| e.into_error()).map(drop),
-                Sink::Gzip(out) => out
+                Sink::Text(out) => out
+                    .into_inner()
+                    .map_err(|e| e.into_error())
+                    .and_then(|_| write_digest(&path)),
+                Sink::Gzip(out, digest) => out
                     .into_inner()
                     .and_then(|out| out.into_inner().map_err(|e| e.into_error()))
-                    .map(drop),
+                    .and_then(|_| digest.write_beside(&path)),
                 Sink::Failed(e) => Err(e),
             };
             if let Err(e) = closed {
@@ -547,17 +558,17 @@ fn push_tag_blocks(
 
 /// The name of the file of a read group's first or second ends.
 fn rg_file(group: &ReadGroup, opts: &Options, suffix: &str) -> Result<String, String> {
-    let name = if opts.rg_tag.eq_ignore_ascii_case("PU") {
+    let rg_tag = opts.rg_tag.as_deref().unwrap_or("null");
+    let name = if rg_tag.eq_ignore_ascii_case("PU") {
         group.attributes.get("PU").map(str::to_string)
-    } else if opts.rg_tag.eq_ignore_ascii_case("ID") {
+    } else if rg_tag.eq_ignore_ascii_case("ID") {
         Some(group.id.clone())
     } else {
         None
     };
     let name = name.ok_or_else(|| {
         format!(
-            "picard.PicardException: The selected RG_TAG: {} is not present in the header.",
-            opts.rg_tag
+            "picard.PicardException: The selected RG_TAG: {rg_tag} is not present in the header."
         )
     })?;
     let extension = if opts.compress_outputs_per_rg {
@@ -939,17 +950,15 @@ fn write_in_pieces(records: Records, layout: &Layout, out: &mut Outputs) -> Resu
         })
 }
 
-/// `doWork`, from the writers to the `MATE_NOT_FOUND` check. `strict` is whether
-/// `VALIDATION_STRINGENCY` is `STRICT`, which is the only stringency that turns reads left without
-/// a mate into a failure, and only once everything has been written.
+/// `doWork`, up to the closing of the writers: the reads left without their mate, or what is
+/// thrown.
 pub fn run(
     header: &SamHeader,
     records: Records,
     opts: &Options,
-    strict: bool,
-) -> (Outputs, Result<(), String>) {
+) -> (Outputs, Result<usize, String>) {
     let mut out = Outputs::default();
-    let result = run_into(header, records, opts, strict, &mut out);
+    let result = run_into(header, records, opts, &mut out);
     (out, result)
 }
 
@@ -957,10 +966,10 @@ fn run_into(
     header: &SamHeader,
     records: Records,
     opts: &Options,
-    strict: bool,
     out: &mut Outputs,
-) -> Result<(), String> {
+) -> Result<usize, String> {
     let groups = &header.read_groups;
+    let rg_tag = opts.rg_tag.as_deref().unwrap_or("null");
     // `generateWriters`: the key `None` is the reads without a read group.
     let mut writers: Vec<(Option<usize>, Writers)> = Vec::new();
     if !opts.output_per_rg {
@@ -1040,7 +1049,7 @@ fn run_into(
         } else {
             for (index, group) in groups.iter().enumerate() {
                 // `getPlatformUnit() + "_"`: a missing PU is the string "null".
-                let prefix = if opts.rg_tag.eq_ignore_ascii_case("PU") {
+                let prefix = if rg_tag.eq_ignore_ascii_case("PU") {
                     format!("{}_", group.attributes.get("PU").unwrap_or("null"))
                 } else {
                     format!("{}_", group.id)
@@ -1080,31 +1089,16 @@ fn run_into(
         writers,
         tag_writers,
     };
-    let waiting = match write_in_pieces(records.keeping_tags(keep.leak()), &layout, out) {
-        Ok(waiting) => waiting,
-        Err(records) => write_in_turn(records, &layout, out)?,
-    };
-    if waiting != 0 && strict {
-        return Err(format!(
-            "htsjdk.samtools.SAMFormatException: SAM validation error: ERROR::MATE_NOT_FOUND:Found {waiting} unpaired mates"
-        ));
-    }
-    Ok(())
+    write_in_pieces(records.keeping_tags(keep.leak()), &layout, out)
+        .or_else(|records| write_in_turn(records, &layout, out))
 }
 
 /// The runnable binary, for both tools: `NAME=value` arguments in, the files and the exit code
 /// out. `with_tags` is `SamToFastqWithTags`.
 pub fn main_with(with_tags: bool) -> ! {
     let args: Vec<String> = crate::args::process().into_iter().collect();
-    let one = |key: &str| -> Option<String> {
-        args.iter()
-            .find_map(|a| a.strip_prefix(&format!("{key}=")).map(str::to_string))
-    };
-    let all = |key: &str| -> Vec<String> {
-        args.iter()
-            .filter_map(|a| a.strip_prefix(&format!("{key}=")).map(str::to_string))
-            .collect()
-    };
+    let one = |key: &str| crate::args::arg(&args, &format!("{key}="));
+    let all = |key: &str| crate::args::collection(&args, &[&format!("{key}=")]);
     let flag = |key: &str, default: bool| one(key).map_or(default, |v| crate::args::is_true(&v));
     let int = |key: &str| one(key).and_then(|v| v.parse::<i32>().ok());
     let Some(input) = one("INPUT").or_else(|| one("I")) else {
@@ -1117,8 +1111,8 @@ pub fn main_with(with_tags: bool) -> ! {
     opts.unpaired_fastq = one("UNPAIRED_FASTQ").or_else(|| one("FU"));
     opts.output_per_rg = flag("OUTPUT_PER_RG", false);
     opts.compress_outputs_per_rg = flag("COMPRESS_OUTPUTS_PER_RG", false);
-    if let Some(tag) = one("RG_TAG") {
-        opts.rg_tag = tag;
+    if args.iter().any(|word| word.starts_with("RG_TAG=")) {
+        opts.rg_tag = one("RG_TAG");
     }
     opts.output_dir = one("OUTPUT_DIR");
     opts.re_reverse = flag("RE_REVERSE", true);
@@ -1157,13 +1151,14 @@ pub fn main_with(with_tags: bool) -> ! {
         eprintln!("unknown VALIDATION_STRINGENCY: {stringency}");
         std::process::exit(1);
     }
-    // Barclay prints the usage and then every failure, one per line.
     let errors = opts.validate();
     if !errors.is_empty() {
-        for error in errors {
-            eprintln!("{error}");
-        }
-        std::process::exit(1);
+        let tool = if with_tags {
+            "SamToFastqWithTags"
+        } else {
+            "SamToFastq"
+        };
+        crate::metrics_cli::refuse_validation(tool, &errors);
     }
 
     let (header, records) = match crate::bam_stream::Input::open(&input) {
@@ -1173,20 +1168,27 @@ pub fn main_with(with_tags: bool) -> ! {
             std::process::exit(1);
         }
     };
-    let (outputs, result) = run(&header, records, &opts, stringency == "STRICT");
-    // The reference throws out of writers it never closes.
-    if let Err(thrown) = &result {
-        outputs.abandon_unclosed();
-        eprintln!("Exception in thread \"main\" {thrown}");
-        std::process::exit(1);
-    }
+    let (outputs, result) = run(&header, records, &opts);
+    let waiting = match result {
+        Ok(waiting) => waiting,
+        Err(thrown) => {
+            // The reference throws out of writers it never closes.
+            outputs.abandon_unclosed();
+            crate::metrics_cli::thrown(&thrown)
+        }
+    };
     if let Err(failed) = outputs.finish() {
         eprintln!("{failed}");
         std::process::exit(1);
     }
-    if let Err(thrown) = result {
-        eprintln!("Exception in thread \"main\" {thrown}");
-        std::process::exit(1);
+    // `SAMUtils.processValidationError`, once every writer is closed.
+    let error = format!("ERROR::MATE_NOT_FOUND:Found {waiting} unpaired mates");
+    match stringency.as_str() {
+        "STRICT" if waiting != 0 => crate::metrics_cli::thrown(&format!(
+            "htsjdk.samtools.SAMFormatException: SAM validation error: {error}"
+        )),
+        "LENIENT" if waiting != 0 => eprintln!("Ignoring SAM validation error: {error}"),
+        _ => {}
     }
     std::process::exit(0);
 }
@@ -1224,8 +1226,8 @@ mod tests {
             ("a", 141),
             ("c", 141),
         ]);
-        let (out, result) = run(&header, records, &opts, true);
-        result.unwrap();
+        let (out, result) = run(&header, records, &opts);
+        assert_eq!(result, Ok(0));
         out.finish().unwrap();
         let first = std::fs::read_to_string(dir.join("1.fq")).unwrap();
         let names: Vec<&str> = first.lines().step_by(4).collect();
@@ -1235,10 +1237,8 @@ mod tests {
             (&[("a", 77), ("b", 77), ("b", 141)], 1),
         ] {
             let (header, records) = sam(input);
-            let (_, result) = run(&header, records, &opts, true);
-            assert!(result
-                .unwrap_err()
-                .ends_with(&format!("Found {unpaired} unpaired mates")));
+            let (_, result) = run(&header, records, &opts);
+            assert_eq!(result, Ok(unpaired));
         }
         std::fs::remove_dir_all(&dir).ok();
     }

@@ -698,7 +698,13 @@ pub fn mark_sets(
 
         let groups = join_umis(&normalized, options.max_edit_distance_to_join)?;
 
-        let library = &*records[representative].library;
+        // `getReadGroup().getLibrary()`, not the marking's fallback: a read group with no LB keys
+        // its metrics by null, which the file writes as an empty LIBRARY.
+        // shortcut: a read group whose LB is literally "Unknown Library" is keyed as one with none.
+        let library = match &*records[representative].library {
+            "Unknown Library" => "",
+            library => library,
+        };
         if !metrics_index.contains_key(library) {
             metrics.push(UmiMetrics::new(library));
             metrics_index.insert(library.to_string(), metrics.len() - 1);

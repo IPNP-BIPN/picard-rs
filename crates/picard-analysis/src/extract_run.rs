@@ -16,7 +16,7 @@ use crate::fingerprint::{
     fingerprint_sam_file, reference_path, Evidence, HaplotypeMap, Probs, SamOptions, SharedRandom,
     Snp,
 };
-use crate::metrics_cli::{thrown, Args};
+use crate::metrics_cli::{dictionary_text, thrown, Args};
 use crate::theoretical_sensitivity::JavaRandom;
 use crate::vcf_io::{log_error, parse_sam_dictionary, set_sequence_dictionary, Record};
 use htsjdk_bam::fasta::FastaError;
@@ -208,11 +208,7 @@ pub fn run(args: &Args, extract_contamination: bool, locus_max_reads: i64) {
         FastaError::Io(e) => thrown(&format!("{e}")),
         e => thrown(&format!("{e:?}")),
     });
-    let dict_path = match reference.rsplit_once('.') {
-        Some((stem, _)) => format!("{stem}.dict"),
-        None => format!("{reference}.dict"),
-    };
-    let dictionary = std::fs::read_to_string(&dict_path)
+    let dictionary = dictionary_text(&reference)
         .map(|t| parse_sam_dictionary(&t))
         .unwrap_or_default();
     let mut header = VcfHeader::new();

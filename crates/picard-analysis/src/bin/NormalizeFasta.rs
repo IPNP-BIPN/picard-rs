@@ -23,6 +23,7 @@ use std::io::Write;
 
 use picard_analysis::args::{arg, flag};
 use picard_analysis::fasta_records::{each_line, unreadable};
+use picard_analysis::fastq_to_sam::open_fastq;
 use picard_analysis::normalize_fasta::{normalize_fasta_to, NormalizeError, Options};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -51,15 +52,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // A refusal writes no file, as the whole-file parse did, so every record is checked first.
     let truncate = opts.truncate_names_at_whitespace;
-    each_line(std::fs::File::open(&input)?, truncate, |_| Ok(())).map_err(
-        |error: NormalizeError| match unreadable(&input) {
+    each_line(open_fastq(&input)?, truncate, |_| Ok(())).map_err(|error: NormalizeError| {
+        match unreadable(&input) {
             Some(io) => Box::<dyn std::error::Error>::from(io),
             None => format!("{error:?}").into(),
-        },
-    )?;
+        }
+    })?;
     let mut out = std::io::BufWriter::new(std::fs::File::create(&output)?);
-    normalize_fasta_to(std::fs::File::open(&input)?, &opts, &mut out)
-        .map_err(|e| format!("{e:?}"))?;
+    normalize_fasta_to(open_fastq(&input)?, &opts, &mut out).map_err(|e| format!("{e:?}"))?;
     out.flush()?;
     Ok(())
 }

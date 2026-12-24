@@ -22,11 +22,12 @@ use picard_analysis::args::arg;
 use picard_analysis::bam_edit::TagEdit;
 use picard_analysis::bam_stream::{cores, AsRead, Input, Records};
 use picard_analysis::gather_ends::gather;
+use picard_analysis::mark_duplicates::flow::{is_known_fragment, FlowArguments};
 use picard_analysis::mark_duplicates::{
     barcode_key, base_quality_score, Flags, Gathering, Options, ReadEndsBuilder, Record,
     ScoringStrategy, Span, Spill, TaggingPolicy, Tally,
 };
-use picard_analysis::metrics_cli::string_tag;
+use picard_analysis::metrics_cli::{string_tag, thrown};
 use picard_analysis::rewrite::Thrown;
 use picard_analysis::stream_output::Output;
 use std::sync::Arc;
@@ -232,6 +233,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         assume_mate_cigar: false,
     };
     let duplex = flag("DUPLEX_UMI=", false);
+    let number = |key: &str, default: i32| arg(&args, key).map_or(Ok(default), |v| v.parse());
+    let flow = if flag("FLOW_MODE=", false) {
+        Some(FlowArguments {
+            end_quality: arg(&args, "FLOW_DUP_STRATEGY=").as_deref()
+                == Some("FLOW_END_QUALITY_STRATEGY"),
+            use_end_in_unpaired_reads: flag("FLOW_USE_END_IN_UNPAIRED_READS=", false),
+            use_unpaired_clipped_end: flag("FLOW_USE_UNPAIRED_CLIPPED_END=", false),
+            unpaired_end_uncertainty: number("FLOW_UNPAIRED_END_UNCERTAINTY=", 0)?,
+            unpaired_start_uncertainty: number("FLOW_UNPAIRED_START_UNCERTAINTY=", 0)?,
+            skip_first_n_flows: number("FLOW_SKIP_FIRST_N_FLOWS=", 0)?,
+            q_is_known_end: flag("FLOW_Q_IS_KNOWN_END=", false),
+            effective_quality_threshold: number("FLOW_EFFECTIVE_QUALITY_THRESHOLD=", 15)?,
+        })
+    } else {
+        None
+    };
 
     if let Some(stringency) = arg(&args, "VALIDATION_STRINGENCY=") {
         if !matches!(stringency.as_str(), "STRICT" | "LENIENT" | "SILENT") {
@@ -259,7 +276,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if let [input] = inputs.as_slice() {
                 let opened = match streamed {
                     // The marking looks at no other tag, unless it is told of a barcode's.
-                    None if !options.uses_barcodes() => Input::open(input)?.keeping_tags(&[b"PG"]),
+                    None if !options.uses_barcodes() && flow.is_none() => {
+                        Input::open(input)?.keeping_tags(&[b"PG"])
+                    }
                     None => Input::open(input)?,
                     Some(streamed) => Input::reopen(input, streamed)?,
                 };
@@ -296,6 +315,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             assumed.as_deref().unwrap_or("null")
         );
         std::process::exit(1);
+    }
+    if let Some(flow) = &flow {
+        flow.check().unwrap_or_else(|e| thrown(&e));
     }
 
     // The read group's library, which is what a duplicate set is cut by, and the group's index in
@@ -393,10 +415,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .unwrap_or_else(std::env::temp_dir);
     let tag_duplicate_set_members = flag("TAG_DUPLICATE_SET_MEMBERS=", false);
     let gathering = || {
-        let ends = Gathering::new(&options).on(cores()).spilling(Spill {
+        let mut ends = Gathering::new(&options).on(cores()).spilling(Spill {
             max_in_ram,
             tmp_dir: tmp_dir.clone(),
         });
+        if let Some(flow) = &flow {
+            ends = ends.flowing(flow);
+        }
         match tag_duplicate_set_members {
             true => ends,
             false => ends.without_set_members(),
@@ -404,8 +429,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let ends = gathering();
     // Under queryname the index of a read is that of another, and a molecular identifier can be one
-    // that ends the run, at the first such read.
-    let gathered = if header_order == "queryname" || options.uses_barcodes() {
+    // that ends the run, at the first such read, as a read that `FLOW_MODE` refuses does.
+    let gathered = if header_order == "queryname" || options.uses_barcodes() || flow.is_some() {
         Err(records)
     } else {
         gather(records, &ends, true, |read, marked| {
@@ -447,7 +472,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     );
                     std::process::exit(1);
                 }
-                ends.push(&marked)?;
+                match &flow {
+                    Some(flow) if !marked.unmapped() && !marked.secondary_or_supplementary() => {
+                        if marked.paired() && !marked.mate_unmapped() {
+                            thrown(&format!(
+                                "java.lang.IllegalArgumentException: FLOW_MODE does not support \
+                                 paired reads. offending read: {}",
+                                picard_analysis::view_sam::sam_string(&header, record)
+                            ));
+                        }
+                        let read = flow.ends(&header, record);
+                        ends.push_flow(&marked, read.unwrap_or_else(|e| thrown(&e)))?;
+                    }
+                    _ => ends.push(&marked)?,
+                }
             }
             ends.decide()?
         }
@@ -491,22 +529,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let all_sets = std::mem::take(&mut decisions.all_sets);
     let optical_sets = std::mem::take(&mut decisions.optical_sets);
     let non_optical_sets = std::mem::take(&mut decisions.non_optical_sets);
+    let libraries: Vec<String> = libraries
+        .iter()
+        .map(|library| library.to_string())
+        .collect();
     let new = SecondPass {
         flags: Flags::new(decisions, header_order == "queryname"),
-        tally: Tally::default(),
+        tally: match flow {
+            Some(_) => Tally::flow(&libraries),
+            None => Tally::default(),
+        },
         marked: Record::default(),
         edits: Vec::new(),
         previous: None,
     };
     let (_, records, _) = open(Some(streamed))?;
     // What the pass reads of a record, but for a barcode's tags: `DT` where it is left as it is.
-    let records = match options.uses_barcodes() {
+    let records = match options.uses_barcodes() || flow.is_some() {
         true => records,
         false => records.keeping_tags(&[b"PG", b"DT"]),
     };
     // Under queryname the records before one count too, and one that cannot be given a molecular
-    // identifier ends the run.
-    let in_any_order = header_order != "queryname" && molecular_identifier_tag.is_none();
+    // identifier, or whose reasons to be clipped cannot be read, ends the run.
+    let in_any_order =
+        header_order != "queryname" && molecular_identifier_tag.is_none() && flow.is_none();
     let records = records.without_sequences();
     let poured = writer.pour(records, in_any_order, new, |pass, read, writer| {
         let SecondPass {
@@ -524,6 +570,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             marked.secondary_or_supplementary() || marked.unmapped(),
         );
         let (duplicate_type, kept) = tally.add(marked, &options, duplicate, optical);
+        if flow.is_some() {
+            let known = is_known_fragment(record).unwrap_or_else(|e| thrown(&e));
+            tally.add_flow(marked, known, duplicate);
+        }
         // `UmiUtil.setMolecularIdentifier`, reached for every record before the ones that are
         // removed are skipped, so a record that cannot be given one stops the run wherever it is.
         let molecular_identifier = match &molecular_identifier_tag {
@@ -627,17 +677,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let text = picard_analysis::mark_duplicates::duplication_metrics_text(
             &picard_analysis::command_line::default_headers("MarkDuplicates"),
             &tally.finish(Some(&optical_pairs)),
-            &header
-                .read_groups
-                .iter()
-                .map(|group| {
-                    group
-                        .attributes
-                        .get("LB")
-                        .unwrap_or("Unknown Library")
-                        .to_string()
-                })
-                .collect::<Vec<_>>(),
+            &libraries,
             &all_sets,
             &optical_sets,
             &non_optical_sets,

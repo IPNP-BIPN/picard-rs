@@ -14,8 +14,11 @@
 use std::io::Write;
 
 use htsjdk_metrics::file::MetricsFile;
-use picard_analysis::barcode_extractor::{finalize, parse_input_file, Distance, Extractor, Metric};
+use picard_analysis::barcode_extractor::{
+    column_of, finalize, parse_input_file, Distance, Extractor, Metric,
+};
 use picard_analysis::basecalls_converter::{unexpected, ClusterData, Converter, Options};
+use picard_analysis::cram_output::Digest;
 use picard_analysis::fingerprint::{host_path, java_hash_order, reference_path};
 use picard_analysis::illumina_files::{parse_read_structure, SegmentKind};
 use picard_analysis::java_hash_map::string_hash_code;
@@ -86,39 +89,52 @@ struct FastqWriter {
     molecular: Vec<Out>,
 }
 
+struct Out {
+    path: String,
+    sink: Sink,
+    digest: Digest,
+}
+
 /// A FASTQ file, plain or BGZF (`BlockCompressedOutputStream`, which ends with its empty block).
-enum Out {
+enum Sink {
     Plain(std::io::BufWriter<std::fs::File>),
     Bgzf(Box<htsjdk_bgzf::BgzfWriter<std::fs::File>>),
 }
 
 impl Out {
     fn write_all(&mut self, bytes: &[u8]) -> std::io::Result<()> {
-        match self {
-            Out::Plain(w) => w.write_all(bytes),
-            Out::Bgzf(w) => w.write_all(bytes),
+        self.digest.update(bytes);
+        match &mut self.sink {
+            Sink::Plain(w) => w.write_all(bytes),
+            Sink::Bgzf(w) => w.write_all(bytes),
         }
     }
 
-    fn close(&mut self) -> std::io::Result<()> {
-        match self {
-            Out::Plain(w) => w.flush(),
-            Out::Bgzf(w) => w.finish(),
-        }
+    fn close(mut self) -> std::io::Result<()> {
+        match &mut self.sink {
+            Sink::Plain(w) => w.flush(),
+            Sink::Bgzf(w) => w.finish(),
+        }?;
+        self.digest.write_beside(&self.path)
     }
 }
 
 fn open(path: &std::path::Path, compress: bool) -> Out {
+    let name = path.display().to_string();
     let file = std::fs::File::create(path).unwrap_or_else(|e| {
         thrown(&format!(
             "htsjdk.samtools.util.RuntimeIOException: Error opening file: file://{}: {e}",
-            reference_path(&path.display().to_string())
+            reference_path(&name)
         ))
     });
-    if compress {
-        Out::Bgzf(Box::new(picard_analysis::output::bgzf_writer(file)))
-    } else {
-        Out::Plain(std::io::BufWriter::new(file))
+    Out {
+        path: name,
+        sink: if compress {
+            Sink::Bgzf(Box::new(picard_analysis::output::bgzf_writer(file)))
+        } else {
+            Sink::Plain(std::io::BufWriter::new(file))
+        },
+        digest: Digest::asked(),
     }
 }
 
@@ -425,7 +441,7 @@ fn main() {
                 missing.join(", ")
             ));
         }
-        let column = |name: &str| header.iter().position(|h| *h == name);
+        let column = |name: &str| column_of(&header, name);
         let rows: Vec<Vec<&str>> = lines
             .filter(|l| !l.is_empty())
             .map(|l| l.split('\t').collect())
@@ -546,19 +562,13 @@ fn main() {
             }
         }
     }
-    for (_, w) in writers.iter_mut() {
-        for out in w
-            .template
-            .iter_mut()
-            .chain(w.sample.iter_mut())
-            .chain(w.molecular.iter_mut())
-        {
+    for (_, w) in writers {
+        for out in w.template.into_iter().chain(w.sample).chain(w.molecular) {
             if let Err(e) = out.close() {
                 thrown(&format!("htsjdk.samtools.util.RuntimeIOException: {e}"));
             }
         }
     }
-    drop(writers);
     // `METRICS_FILE != null && MATCH_BARCODES_INLINE`, demultiplexing or not: the no-match metric is
     // made with the barcode extractor, which only a demultiplexing run builds, so without one
     // reading it is a NullPointerException.

@@ -121,8 +121,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     // The levels are APPENDED to the default rather than replacing it, the way Picard's parser
-    // treats a collection argument, so a row asking for LIBRARY asks for all reads as well.
-    let levels = every(&args, "METRIC_ACCUMULATION_LEVEL=");
+    // treats a collection argument, so a row asking for LIBRARY asks for all reads as well. `null`
+    // takes the default away.
+    let mut levels = every(&args, "METRIC_ACCUMULATION_LEVEL=");
+    levels.insert(0, "ALL_READS".to_string());
+    if let Some(at) = levels.iter().rposition(|level| level == "null") {
+        levels.drain(..=at);
+    }
     for level in &levels {
         if !matches!(
             level.as_str(),
@@ -173,7 +178,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .collectors
         .metrics_file(&picard_analysis::command_line::default_headers(
             "CollectAlignmentSummaryMetrics",
-        ))?;
+        ))
+        .unwrap_or_else(|e| picard_analysis::metrics_cli::thrown(e));
     t = phase("decode_and_collect", t);
 
     std::fs::write(&output, file.write())?;

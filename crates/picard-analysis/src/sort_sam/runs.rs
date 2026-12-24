@@ -390,7 +390,7 @@ impl SortingCollection {
 
     /// An empty one for one of as many threads as there are cores, to be put together again by
     /// [`Sorted::of`].
-    pub(crate) fn share(&self) -> SortingCollection {
+    pub fn share(&self) -> SortingCollection {
         let threads = cores();
         let (spilled, _) = self.idle.as_ref().expect("nothing has been added");
         let dir = spilled.dir.clone();
@@ -420,7 +420,7 @@ impl SortingCollection {
     }
 
     /// The next record added is the one with this number: equal ones are in the order of theirs.
-    pub(crate) fn numbered(&mut self, number: u64) -> &mut Self {
+    pub fn numbered(&mut self, number: u64) -> &mut Self {
         self.number = number;
         self
     }
@@ -778,7 +778,7 @@ pub struct Sorted {
 
 impl Sorted {
     /// The records of all of `sorts`.
-    pub(crate) fn of(order: SortOrder, sorts: Vec<SortingCollection>) -> io::Result<Sorted> {
+    pub fn of(order: SortOrder, sorts: Vec<SortingCollection>) -> io::Result<Sorted> {
         let held: usize = sorts.iter().map(|sort| sort.batch.stored.len()).sum();
         let in_ram = held <= IN_RAM && !sorts.iter().any(SortingCollection::has_spilled);
         let runs = sorts.into_par_iter().map(|sort| sort.into_runs(in_ram));

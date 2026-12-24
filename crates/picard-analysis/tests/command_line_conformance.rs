@@ -2,8 +2,8 @@
 //! argument the tool does not declare, and answer `-h`, `--help` and `--version`.
 //!
 //! Goldens from `tools/commandline-conformance/`: `CommandLineDump.java` records what each probe
-//! command line printed on each stream and exited with, and `CommandLineDeclarationsDump.java` the
-//! names each of the two parsers accepts.
+//! command line printed on each stream and exited with, and `CommandLineDeclarationsDump.java` what
+//! each of the two parsers declares. How the two read a line is `command_line_words_conformance`.
 //!
 //! The binaries print the probe golden's texts with the user's words put in, so the first test is
 //! the one that matters: for every tool and every probe, the port's answer to the probe's own
@@ -13,7 +13,8 @@
 use std::io::Read;
 use std::path::Path;
 
-use picard_analysis::argument_check::{answer, declared, missing, probe_args, unescape, Answer};
+use picard_analysis::argument_check::{probe_args, read, rows, unescape, Answer, Given, Parsed};
+use picard_analysis::barclay::validate;
 
 fn gunzip(name: &str) -> String {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -25,6 +26,40 @@ fn gunzip(name: &str) -> String {
         .read_to_string(&mut text)
         .expect("golden is gzip");
     text
+}
+
+/// The text with the time of its log lines set to the golden's.
+fn without_clock(log: &str) -> String {
+    let time = regex::Regex::new(r"(?m)^(INFO|WARNING|ERROR)\t[-0-9]{10} [:0-9]{8}\t").unwrap();
+    let log = time.replace_all(log, "$1\t1970-01-01 00:00:00\t");
+    log.into_owned()
+}
+
+/// `CommandLineProgram.instanceMain` logs it before it parses the line, whether or not the tool then
+/// runs (CommandLineProgram.java:189-207).
+#[test]
+fn a_line_in_the_old_syntax_is_noted_before_the_tool_runs() {
+    let logged = |words: &[&str]| {
+        let (words, mut log): (Vec<_>, _) =
+            (words.iter().map(|w| w.to_string()).collect(), String::new());
+        read("BamIndexStats", &words, &mut log).expect("the tool runs");
+        without_clock(&log)
+    };
+    assert_eq!(
+        logged(&["INPUT=a.bam", "QUIET=true"]),
+        "INFO\t1970-01-01 00:00:00\tBamIndexStats\t\n\n\
+         ********** NOTE: Picard's command line syntax is changing.\n\
+         **********\n\
+         ********** For more information, please see:\n\
+         ********** \n\
+         https://github.com/broadinstitute/picard/wiki/Command-Line-Syntax-Transition-For-Users-(Pre-Transition)\n\
+         **********\n\
+         ********** The command line looks like this in the new syntax:\n\
+         **********\n\
+         **********    BamIndexStats -INPUT a.bam -QUIET true\n\
+         **********\n\n\n"
+    );
+    assert_eq!(logged(&["--INPUT", "a.bam"]), "");
 }
 
 #[test]
@@ -44,7 +79,9 @@ fn every_probe_is_answered_as_the_reference_answered_it() {
             !words.is_empty(),
             "a probe this test does not know: {probe}"
         );
-        let port = answer(tool, &words).unwrap_or_else(|| panic!("{tool} {probe}: not refused"));
+        let mut port = read(tool, &words, &mut String::new())
+            .expect_err(&format!("{tool} {probe} is not refused"));
+        port.stderr = without_clock(&port.stderr);
         assert_eq!(port.exit, expected.exit, "{tool} {probe}: exit");
         assert_eq!(port.stdout, expected.stdout, "{tool} {probe}: stdout");
         if port.stderr != expected.stderr {
@@ -69,8 +106,8 @@ fn every_probe_is_answered_as_the_reference_answered_it() {
         compared += 1;
     }
     // 121 tools, ten probes each, less the two bare-word probes of CompareSAMs, which takes
-    // positional words.
-    assert_eq!(compared, 121 * 10 - 2);
+    // positional words and has one of its own, and the hidden help of the six tools that hide some.
+    assert_eq!(compared, 121 * 10 - 2 + 1 + 6);
 }
 
 /// The binary each tool runs as, from the covering arrays' manifest.
@@ -108,7 +145,7 @@ fn every_binary_checks_its_command_line_as_its_own_tool() {
             "{port} must check its command line before anything else"
         );
         assert!(
-            declared(own).is_some(),
+            !rows("named", own).is_empty(),
             "{own} is in the declarations golden"
         );
     }
@@ -139,171 +176,47 @@ fn no_covering_array_row_is_refused() {
         names.extend(held.captures_iter(&array).map(|c| c[1].to_string()));
         names.sort();
         names.dedup();
-        // The runner hands a port `NAME=value`, the dashes stripped; the positional pseudo-argument
-        // goes last as bare words, which only CompareSAMs has.
-        let args: Vec<String> = names
-            .iter()
-            .filter(|n| !n.starts_with("--[NA"))
-            .map(|n| format!("{}=x", n.trim_start_matches('-')))
-            .collect();
-        // `x` stands for any value, which the option's type may refuse: only the name is checked.
-        for arg in &args {
-            let refused = answer(&own, std::slice::from_ref(arg));
+        // Typed in the new syntax, as the arrays are; `x` stands for any value, which the option's
+        // type may refuse. The positional pseudo-argument stands for bare words.
+        let names: Vec<&String> = names.iter().filter(|n| !n.starts_with("--[NA")).collect();
+        for name in &names {
+            let words = [name.to_string(), "x".to_string()];
+            let refused = read(&own, &words, &mut String::new()).err();
             assert!(
-                refused.is_none_or(|a| !a.stderr.contains("ERROR: Unrecognized option")),
-                "{tool}: {arg}"
+                refused.is_none_or(|a| !a.stderr.contains("is not a recognized option")),
+                "{tool}: {name}"
             );
         }
         // Every argument the array names, given at once, leaves nothing Barclay requires unset.
-        let mut all = args.clone();
-        if tool == "CompareSAMs" {
-            all.extend(["a.bam".to_string(), "b.bam".to_string()]);
-        }
         // Mutex partners given together are refused, which is not what this asks.
-        let refused = missing(&own, &all).filter(|a| !a.stderr.contains("in conjunction with"));
-        assert!(refused.is_none(), "{tool}: {:?}", refused.map(|a| a.stderr));
-    }
-}
-
-/// What Picard 3.5.0 printed last for each of these command lines given as `--NAME value`,
-/// checked against the reference.
-#[test]
-fn a_required_argument_left_unset_is_refused_as_barclay_refuses_it() {
-    let cases = [
-        (
-            "ViewSam",
-            "INPUT=in.sam HEADER_ONLY=true",
-            Some("Argument ALIGNMENT_STATUS was missing: Argument 'ALIGNMENT_STATUS' is required"),
-        ),
-        (
-            "ViewSam",
-            "VERBOSITY=INFO",
-            Some("Argument INPUT was missing: Argument 'INPUT' is required"),
-        ),
-        (
-            "CollectHsMetrics",
-            "I=in.sam",
-            Some("Argument BAIT_INTERVALS was missing: Argument 'BAIT_INTERVALS' is required"),
-        ),
-        (
-            "SamToFastq",
-            "INPUT=in.sam",
-            Some("Argument FASTQ was missing: Argument 'FASTQ' is required unless one of {[OUTPUT_PER_RG, COMPRESS_OUTPUTS_PER_RG, OUTPUT_DIR]} are provided"),
-        ),
-        ("SamToFastq", "INPUT=in.sam OUTPUT_DIR=d OUTPUT_PER_RG=true", None),
-        (
-            "CompareSAMs",
-            "OUTPUT=x",
-            Some("Argument Positional Argument was missing: At least 2 positional arguments must be specified."),
-        ),
-        (
-            "CompareMetrics",
-            "OUTPUT=x",
-            Some("Argument INPUT was missing: Argument 'INPUT' is required"),
-        ),
-    ];
-    for (tool, line, expected) in cases {
-        let args: Vec<String> = line.split(' ').map(str::to_string).collect();
-        let got = missing(tool, &args);
-        match expected {
-            None => assert!(got.is_none(), "{tool} {line}"),
-            Some(message) => {
-                let got = got.unwrap_or_else(|| panic!("{tool} {line}: not refused"));
-                assert_eq!(got.exit, 1, "{tool} {line}");
-                assert!(
-                    got.stderr.trim_end().ends_with(message),
-                    "{tool} {line}: {}",
-                    got.stderr
-                );
-            }
-        }
-    }
-}
-
-/// What Picard 3.5.0 printed for each of these command lines, checked against the reference.
-#[test]
-fn a_value_the_legacy_parser_refuses_is_refused_with_its_message() {
-    let cases = [
-        (
-            "CollectQualityYieldMetrics",
-            "I=in.sam O=m1.txt O=m2.txt",
-            "ERROR: Option 'O' cannot be specified more than once.",
-        ),
-        (
-            "CollectQualityYieldMetrics",
-            "I=in.sam OUTPUT=m1.txt o=m2.txt",
-            "ERROR: Option 'O' cannot be specified more than once.",
-        ),
-        (
-            "CollectQualityYieldMetrics",
-            "I=in.sam O=m1.txt I=x.sam",
-            "ERROR: Option 'I' cannot be specified more than once.",
-        ),
-        (
-            "CollectQualityYieldMetrics",
-            "I=in.sam O=m1.txt O=m2.txt BAD=1",
-            "ERROR: Option 'O' cannot be specified more than once.",
-        ),
-        (
-            "CollectQualityYieldMetrics",
-            "I=in.sam O=m1.txt BAD=1 O=m2.txt",
-            "ERROR: Unrecognized option: BAD",
-        ),
-        (
-            "CollectQualityYieldMetrics",
-            "I=in.sam O=m1.txt VALIDATION_STRINGENCY=strict",
-            "ERROR: 'strict' is not a valid value for ValidationStringency.",
-        ),
-        (
-            "CollectQualityYieldMetrics",
-            "I=in.sam O=m1.txt VALIDATION_STRINGENCY=",
-            "ERROR: '' is not a valid value for ValidationStringency.",
-        ),
-        (
-            "CollectQualityYieldMetrics",
-            "I=in.sam O=m1.txt MAX_RECORDS_IN_RAM=99999999999",
-            "ERROR: Problem constructing Integer from the string '99999999999'.",
-        ),
-        (
-            "MarkDuplicates",
-            "I=in.sam O=d.sam M=dm.txt MAX_OPTICAL_DUPLICATE_SET_SIZE=abc",
-            "ERROR: Problem constructing Long from the string 'abc'.",
-        ),
-        (
-            "DownsampleSam",
-            "I=in.sam O=d.sam PROBABILITY=abc",
-            "ERROR: Problem constructing Double from the string 'abc'.",
-        ),
-    ];
-    for (tool, line, message) in cases {
-        let words: Vec<String> = line.split(' ').map(str::to_string).collect();
-        let refused = answer(tool, &words).unwrap_or_else(|| panic!("{tool} {line}: not refused"));
-        assert_eq!(refused.exit, 1, "{tool} {line}");
+        let named = rows("named", &own);
+        let given = |name: &&&String| {
+            let option = named.iter().find(|f| f[5] == name.trim_start_matches('-'));
+            let legacy = option.expect("a declared name")[6];
+            let value = vec!["x".to_string()];
+            (legacy, value)
+        };
+        let parsed = Parsed {
+            given: names
+                .iter()
+                .map(|name| given(&name))
+                .map(|(name, values)| Given {
+                    name,
+                    values,
+                    typed: None,
+                })
+                .collect(),
+            positional: vec!["a.bam".to_string(), "b.bam".to_string()],
+            ..Parsed::default()
+        };
+        let refused = validate(&own, &parsed)
+            .err()
+            .map(|stop| format!("{stop:?}"));
         assert!(
             refused
-                .stderr
-                .contains(&format!("\n{message}\n\nUSAGE: {tool} ")),
-            "{tool} {line}:\n{}",
-            refused.stderr
+                .as_ref()
+                .is_none_or(|r| r.contains("in conjunction with")),
+            "{tool}: {refused:?}"
         );
-        assert!(
-            refused.stderr.contains(&format!(
-                "{tool} -{}",
-                line.split(' ').next().unwrap().replace('=', " ")
-            )),
-            "{tool} {line}: the banner prints the words as typed"
-        );
-    }
-    for (tool, line) in [
-        ("SortSam", "I= in.sam O= s.sam SORT_ORDER=coordinate"),
-        ("DownsampleSam", "I=in.sam O=d.sam PROBABILITY=1e-1d"),
-        ("CollectAlignmentSummaryMetrics", "I=in.sam O=a.txt R=null"),
-        (
-            "CollectAlignmentSummaryMetrics",
-            "I=in.sam O=a.txt ADAPTER_SEQUENCE=A ADAPTER_SEQUENCE=C",
-        ),
-    ] {
-        let words: Vec<String> = line.split(' ').map(str::to_string).collect();
-        assert_eq!(answer(tool, &words), None, "{tool} {line}");
     }
 }

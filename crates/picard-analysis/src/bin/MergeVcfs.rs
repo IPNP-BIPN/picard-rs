@@ -23,7 +23,7 @@ use picard_analysis::metrics_cli::normalized_absolute;
 use picard_analysis::vcf_io::{
     add_other_meta_data_line, die, fail_all, header_dictionary, is_compressed_vcf,
     parse_sam_dictionary, sample_names_in_order, set_sequence_dictionary, unroll_paths, Record,
-    Sequence, VcfReader, VcfWriter,
+    Sequence, VcfReader, VcfWriter, VCF_LIST,
 };
 
 const SEQ_DICT_REQUIRED: &str = "A sequence dictionary must be available (either through the \
@@ -68,7 +68,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         None => None,
     };
 
-    let paths = unroll_paths(&inputs).unwrap_or_else(|exception| die(&exception));
+    let paths = unroll_paths(&inputs, &VCF_LIST).unwrap_or_else(|exception| die(&exception));
     let mut files: Vec<VcfReader> = Vec::with_capacity(paths.len());
     let mut comparator: Option<VariantContextComparator> = None;
     let mut sample_list: Vec<String> = Vec::new();

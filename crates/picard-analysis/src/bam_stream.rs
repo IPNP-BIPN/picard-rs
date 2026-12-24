@@ -114,6 +114,20 @@ impl InputError {
     }
 }
 
+/// What `SAMLineParser.parseLine` throws at the first line of `text` with too few fields, `fields`
+/// of them, whatever the stringency.
+fn not_enough_fields(path: &str, text: &str, fields: usize) -> String {
+    let count = |line: &str| line.strip_suffix('\t').unwrap_or(line).split('\t').count();
+    let (at, line) = (1..)
+        .zip(text.lines())
+        .find(|(_, line)| !line.is_empty() && !line.starts_with('@') && count(line) == fields)
+        .unwrap_or_default();
+    format!(
+        "htsjdk.samtools.SAMFormatException: Error parsing text SAM file. Not enough fields; \
+         File {path}; Line {at}\nLine: {line}"
+    )
+}
+
 /// One record's line of `write_sam`, without its newline, or `None` for a record the text form
 /// cannot carry: a writer can then stream the file `write_sam` builds whole.
 pub fn sam_line(header: &SamHeader, record: &BamRecord) -> Option<String> {
@@ -161,6 +175,10 @@ impl Input {
         stringency: ValidationStringency,
         checked: bool,
     ) -> Result<Input, InputError> {
+        // Every tool asserts this of its input before it opens it.
+        crate::stream_output::check_file_is_readable(path)
+            .unwrap_or_else(|e| crate::metrics_cli::thrown(&e));
+        let (named, path) = (path, &at_rest(path).map_err(InputError::Io)?);
         let mut head = Vec::new();
         File::open(path)
             .and_then(|f| f.take(4).read_to_end(&mut head))
@@ -184,7 +202,22 @@ impl Input {
                 .and_then(|mut f| f.read_to_end(&mut raw))
                 .map_err(InputError::Io)?;
             let text = String::from_utf8(raw).map_err(InputError::Utf8)?;
-            let (header, records) = read_sam_with(&text, stringency).map_err(InputError::Sam)?;
+            let (header, mut records) = read_sam_with(&text, stringency).map_err(|e| match e {
+                ParseError::NotEnoughFields(fields) => {
+                    crate::metrics_cli::thrown(&not_enough_fields(named, &text, fields))
+                }
+                e => InputError::Sam(e),
+            })?;
+            // `SAMRecord.setReadString` runs `SAMUtils.normalizeBases`: upper case, `.` as `N`. A
+            // BAM's 4-bit bases are upper case already.
+            for record in &mut records {
+                for base in &mut record.read_bases {
+                    *base = match base.to_ascii_uppercase() {
+                        b'.' => b'N',
+                        upper => upper,
+                    };
+                }
+            }
             // shortcut: a SAM is not validated; SAMLineParser's checks are their own port.
             return Ok(Input {
                 header,
@@ -211,7 +244,7 @@ impl Input {
     /// opened as it was the first time.
     pub fn reopen(path: &str, streamed: bool) -> Result<Input, InputError> {
         if streamed {
-            stream(path)
+            stream(&at_rest(path).map_err(InputError::Io)?)
         } else {
             Input::open(path)
         }
@@ -1431,6 +1464,46 @@ fn validate(validator: Option<&mut Validator>, record: &BamRecord, passed: bool)
     }
 }
 
+/// `path`, or where it is not a file, as `/dev/stdin` is not, the copy of what it gave: an input is
+/// opened several times, and a pipe gives its bytes once. The copies go when the process ends.
+// shortcut: the copy is on disk, in TMP_DIR; read a pipe as it comes once that is too slow or large.
+fn at_rest(path: &str) -> io::Result<String> {
+    static COPIES: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+    extern "C" fn remove() {
+        let copies = COPIES
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        copies
+            .iter()
+            .for_each(|(_, copy)| drop(std::fs::remove_file(copy)));
+    }
+    // Opened again, `/dev/stdin` goes on from where it was on macOS, a file given with `<` or not.
+    let goes_on = cfg!(target_os = "macos") && path == "/dev/stdin";
+    if !goes_on && std::fs::metadata(path)?.is_file() {
+        return Ok(path.to_string());
+    }
+    let mut copies = COPIES.lock().expect("no thread has failed");
+    if let Some((_, copy)) = copies.iter().find(|(of, _)| of == path) {
+        return Ok(copy.clone());
+    }
+    let dir = crate::sort_sam::tmp_dir(&crate::args::process());
+    let name = format!("picard-rs-input-{}-{}", std::process::id(), copies.len());
+    let copy = dir.join(name).display().to_string();
+    let mut file = File::options().write(true).create_new(true).open(&copy)?;
+    if copies.is_empty() {
+        // SAFETY: the handler takes nothing and unwinds nowhere.
+        unsafe { libc::atexit(remove) };
+    }
+    copies.push((path.to_string(), copy.clone()));
+    io::copy(&mut File::open(path)?, &mut file)?;
+    Ok(copy)
+}
+
+/// The file at `path`, which may be a pipe that [`Input::open`] is given too.
+pub fn open_file(path: &str) -> io::Result<File> {
+    File::open(at_rest(path)?)
+}
+
 /// The second pass, over a file the first has vouched for.
 fn stream(path: &str) -> Result<Input, InputError> {
     let mut stream = RecordStream::new(inflater(Blocks::new(BufReader::new(
@@ -1456,14 +1529,8 @@ fn stream(path: &str) -> Result<Input, InputError> {
 /// inflating anything; `None` when the file cannot be read. `Some(false)` is a file that
 /// [`Input::open`] refuses.
 pub fn structure_clean(path: &str) -> Option<bool> {
-    let file = File::open(path).ok()?;
+    let file = open_file(path).ok()?;
     let metadata = file.metadata().ok()?;
-    if !metadata.is_file() {
-        // A pipe has no positions to skip to.
-        let mut blocks = Blocks::new(BufReader::new(file));
-        io::copy(&mut blocks, &mut io::sink()).ok()?;
-        return Some(!blocks.damaged);
-    }
     // Those checks read the block headers only, so the blocks' bodies stay on the disk, to be read
     // once, by the pass that inflates them.
     let length = metadata.len();
@@ -1501,7 +1568,7 @@ pub(crate) fn block_length(h: &[u8]) -> Option<usize> {
 /// The whole-file read, for a BAM the first pass could not vouch for.
 fn whole(path: &str) -> Result<Input, InputError> {
     let mut raw = Vec::new();
-    File::open(path)
+    open_file(path)
         .and_then(|mut f| f.read_to_end(&mut raw))
         .map_err(InputError::Io)?;
     let raw = crate::cram_input::uncram(raw);
@@ -1523,7 +1590,7 @@ fn whole(path: &str) -> Result<Input, InputError> {
 /// anything else, which the caller answers by reading the file whole, as before. Holds no more
 /// than the header and a few blocks, for a tool that only needs the header and copies the blocks.
 pub fn header_if_clean(path: &str) -> Option<SamHeader> {
-    let file = File::open(path).ok()?;
+    let file = open_file(path).ok()?;
     let mut stream = RecordStream::new(inflater(Blocks::new(BufReader::new(file))));
     let header = stream.header().ok()?;
     let mut inflater = stream.into_inner();
@@ -1609,7 +1676,7 @@ fn read_up_to(inner: &mut impl Read, out: &mut Vec<u8>, n: usize) -> io::Result<
 /// htsjdk. `None` when the header itself does not read, for the caller's whole-file read to give
 /// the refusal it gave.
 pub fn header_only(path: &str) -> Option<SamHeader> {
-    let file = File::open(path).ok()?;
+    let file = open_file(path).ok()?;
     RecordStream::new(BufReader::new(htsjdk_bgzf::BgzfReader::new(
         BufReader::new(file),
     )))
@@ -2271,8 +2338,9 @@ mod tests {
         for keep in [Some(&[b"OQ"][..]), None, Some(&[])] {
             how.keep = keep;
             let used = decode_over(&raw, &how, &mut scratch, &mut record);
-            // Where all the tags are read none is looked at on its own.
-            assert_eq!(used, Some((raw.len(), keep.map(|_| 1))));
+            // Where all the tags are read none is looked at on its own; of two groups with one id the
+            // last is the header's.
+            assert_eq!(used, Some((raw.len(), keep.map(|_| 2))));
             let mut whole = BamRecord::decode(&raw).unwrap().unwrap().0;
             for key in [b"OQ", b"RG", b"XA", b"NM", b"XB", b"XF"] {
                 let tag = Tag::new(key);

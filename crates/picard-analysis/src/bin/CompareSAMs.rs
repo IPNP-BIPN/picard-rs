@@ -32,7 +32,7 @@ enum Input {
 
 fn read(path: &str) -> Result<Input, Box<dyn std::error::Error + Send + Sync>> {
     let mut raw = Vec::new();
-    std::fs::File::open(path)?.read_to_end(&mut raw)?;
+    bam_stream::open_file(path)?.read_to_end(&mut raw)?;
     let raw = picard_analysis::cram_input::uncram(raw);
     if !raw.starts_with(&[0x1f, 0x8b]) {
         return Ok(Input::Text(String::from_utf8(raw)?));
@@ -57,7 +57,7 @@ fn streamed(
 ) -> Option<SamComparisonMetric> {
     for path in files {
         let mut magic = Vec::new();
-        std::fs::File::open(path)
+        bam_stream::open_file(path)
             .ok()?
             .take(2)
             .read_to_end(&mut magic)
@@ -152,10 +152,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .into_iter()
         .skip(1)
         .collect();
-    let files: Vec<&String> = args.iter().filter(|a| !a.contains('=')).collect();
-    if files.len() != 2 {
+    let files = picard_analysis::args::positional();
+    let [left, right] = files.as_slice() else {
         return Err("exactly two SAM files are required".into());
-    }
+    };
     let flag = |key: &str| {
         arg(&args, key)
             .map(|v| v.eq_ignore_ascii_case("true"))
@@ -180,10 +180,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .unwrap_or_else(|_| path.to_string())
         }
     };
-    let (left_name, right_name) = (absolute(files[0]), absolute(files[1]));
-    let metric = match streamed([files[0], files[1]], [&left_name, &right_name], &options) {
+    let (left_name, right_name) = (absolute(left), absolute(right));
+    let metric = match streamed([left, right], [&left_name, &right_name], &options) {
         Some(metric) => metric,
-        None => whole([files[0], files[1]], [&left_name, &right_name], &options)?,
+        None => whole([left, right], [&left_name, &right_name], &options)?,
     };
     if let Some(exception) = &metric.thrown {
         for line in &metric.report {

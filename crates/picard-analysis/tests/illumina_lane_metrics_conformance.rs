@@ -149,3 +149,143 @@ fn lane_metrics_match_the_golden() {
     );
     dump.check("illumina_lane_metrics");
 }
+
+/// A run directory whose `InterOp` holds the files given, and what a run on it says and writes.
+fn nova_seq(name: &str, files: &[(&str, Vec<u8>)]) -> (common::Ran, Vec<String>) {
+    let dir = std::env::temp_dir().join(format!("lane-metrics-{name}-{}", std::process::id()));
+    for (file, bytes) in files {
+        let file = dir.join("run/InterOp").join(file);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, bytes).unwrap();
+    }
+    std::fs::create_dir_all(dir.join("out")).unwrap();
+    let mut ran = run(
+        env!("CARGO_BIN_EXE_CollectIlluminaLaneMetrics"),
+        &[
+            format!("RUN_DIRECTORY={}/run", dir.display()),
+            format!("OUTPUT_DIRECTORY={}/out", dir.display()),
+            "OUTPUT_PREFIX=o".to_string(),
+            "READ_STRUCTURE=3T2B3T".to_string(),
+        ],
+    );
+    ran.said = ran.said.replace(&dir.display().to_string(), "{}");
+    let rows = written(&dir.join("out"))
+        .iter()
+        .flat_map(|file| {
+            let table = std::fs::read_to_string(dir.join("out").join(file)).unwrap();
+            let rows = table
+                .lines()
+                .filter(|line| !line.starts_with('#') && !line.is_empty());
+            rows.skip(1).map(str::to_string).collect::<Vec<_>>()
+        })
+        .collect();
+    std::fs::remove_dir_all(&dir).unwrap();
+    (ran, rows)
+}
+
+/// A version-three tile metrics file of density 2: a lane, a tile, a type and a value a record.
+fn version_three(records: &[(u16, i32, u8, f32)]) -> Vec<u8> {
+    let mut bytes = vec![3u8, 15];
+    bytes.extend_from_slice(&2.0f32.to_le_bytes());
+    for (lane, tile, kind, value) in records {
+        bytes.extend_from_slice(&lane.to_le_bytes());
+        bytes.extend_from_slice(&tile.to_le_bytes());
+        bytes.push(*kind);
+        bytes.extend_from_slice(&value.to_le_bytes());
+        bytes.extend_from_slice(&[0; 4]);
+    }
+    bytes
+}
+
+/// `EmpiricalPhasingMetricsOut.bin` for the two tiles of lane 1.
+fn weights(tiles: [(f32, f32); 2]) -> Vec<u8> {
+    let mut bytes = vec![2u8, 16];
+    for (tile, (phasing, prephasing)) in [1101i32, 1102].iter().zip(tiles) {
+        bytes.extend_from_slice(&1u16.to_le_bytes());
+        bytes.extend_from_slice(&tile.to_le_bytes());
+        bytes.extend_from_slice(&1u16.to_le_bytes());
+        bytes.extend_from_slice(&phasing.to_le_bytes());
+        bytes.extend_from_slice(&prephasing.to_le_bytes());
+    }
+    bytes
+}
+
+/// A NovaSeq run: `parseClusterRecordsFromTileMetrics` (TileMetricsUtil.java:110) takes the first
+/// file that counts clusters, from the last cycle down, and of a tile's records the last; a read's
+/// phasing is the slope of `computeLinearFit` over the cycles that have a file, not a percentage.
+#[test]
+fn a_run_of_version_three_fits_its_phasing() {
+    const T: u8 = b't';
+    const R: u8 = b'r';
+    let phasing = "EmpiricalPhasingMetricsOut.bin";
+    let files = [
+        (
+            "C8.1/TileMetricsOut.bin",
+            version_three(&[(1, 1101, R, 9.0)]),
+        ),
+        (
+            "C3.1/TileMetricsOut.bin",
+            version_three(&[
+                (0, 0, 0, 0.0),
+                (1, 1101, R, 9.0),
+                (1, 1101, T, 1000.0),
+                (1, 1102, T, 3000.0),
+                (2, 1101, T, 5000.0),
+                (2, 1101, R, 9.0),
+            ]),
+        ),
+        (
+            &format!("C1.1/{phasing}"),
+            weights([(1.0, 0.5), (2.0, 0.0)]),
+        ),
+        (
+            &format!("C2.1/{phasing}"),
+            weights([(2.0, 0.5), (4.0, 1.0)]),
+        ),
+        (
+            &format!("C3.1/{phasing}"),
+            weights([(3.0, 0.5), (6.0, 2.0)]),
+        ),
+        (
+            &format!("C6.1/{phasing}"),
+            weights([(1.0, 4.0), (1.0, 8.0)]),
+        ),
+        (
+            &format!("C8.1/{phasing}"),
+            weights([(2.0, 3.0), (4.0, 5.0)]),
+        ),
+    ];
+    let (ran, rows) = nova_seq("three", &files);
+    assert_eq!(ran.code, 0, "{}", ran.said);
+    assert_eq!(rows, ["2\t1", "1\tFIRST\t1.5\t0.5", "1\tSECOND\t1\t-1"]);
+}
+
+/// `determineTileMetricsVersion` (CollectIlluminaLaneMetrics.java:177) names the first file whose
+/// version is not the first file's, as `testMismatchedMetricsVersions` has it.
+#[test]
+fn files_of_two_versions_are_refused() {
+    let files = [
+        ("C8.1/TileMetricsOut.bin", vec![2u8, 10]),
+        ("C2.1/TileMetricsOut.bin", version_three(&[])),
+    ];
+    let (ran, rows) = nova_seq("mixed", &files);
+    assert_eq!((ran.code, rows.len()), (1, 0));
+    let mut said = ran
+        .said
+        .lines()
+        .skip_while(|line| !line.starts_with("ERROR\t"));
+    let said = [said.next().unwrap(), said.next().unwrap()];
+    assert!(
+        said[0].ends_with(
+            "\tIlluminaLaneMetricsCollector\tFile {}/run/InterOp/C2.1/TileMetricsOut.bin \
+                 version 3 does not match expected version 2."
+        ),
+        "{}",
+        said[0]
+    );
+    assert_eq!(
+        said[1],
+        "Exception in thread \"main\" picard.PicardException: Not all tile metrics files match \
+         expected version: 2"
+    );
+}

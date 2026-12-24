@@ -83,6 +83,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         };
         opts.optional.push((tag, value));
     }
+    // `customCommandLineValidation`: `checkTagValue`, for every tag that holds free text.
+    let refused: Vec<String> = [
+        "RGID", "RGLB", "RGPL", "RGPU", "RGSM", "RGCN", "RGDS", "RGKS", "RGFO", "RGPG", "RGPM",
+    ]
+    .iter()
+    .filter_map(|name| Some((name, arg(&args, &format!("{name}="))?)))
+    .filter(|(_, value)| value.is_empty() || !value.bytes().all(|b| matches!(b, b' '..=b'~')))
+    .map(|(name, value)| {
+        format!(
+            "The values of tags in a SAM header must adhere to the regular expression '^[ -~]+$',\
+             but the value provided for {name}, '{value}', doesn't."
+        )
+    })
+    .collect();
+    if !refused.is_empty() {
+        picard_analysis::metrics_cli::refuse_validation("AddOrReplaceReadGroups", &refused);
+    }
     let create_index = arg(&args, "CREATE_INDEX=")
         .map(|value| picard_analysis::args::is_true(&value))
         .unwrap_or(false);
@@ -94,7 +111,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     let mut magic = Vec::new();
-    std::fs::File::open(&input)?
+    picard_analysis::bam_stream::open_file(&input)?
         .take(4)
         .read_to_end(&mut magic)?;
     // A CRAM's reader hands out plain `SAMRecord`s, as SAM text's does.

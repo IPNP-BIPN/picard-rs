@@ -1,4 +1,5 @@
 import java.io.ByteArrayOutputStream;
+import java.io.File;
 import java.io.InputStream;
 import java.lang.management.ManagementFactory;
 import java.nio.charset.StandardCharsets;
@@ -11,6 +12,8 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.regex.Pattern;
+
+import org.broadinstitute.barclay.argparser.NamedArgumentDefinition;
 
 /**
  * What Picard prints, and exits with, for a command line it does not run.
@@ -33,7 +36,12 @@ import java.util.regex.Pattern;
  *   takes, since a `-` word turns the legacy parser off;
  * * `barclay_unknown`, `barclay_embedded`: an undeclared `--NAME value` and `--NAME=value`, which
  *   Barclay refuses with two different messages;
- * * `mixed_help`: a `NAME=value` with `-h`, which Picard reads as Barclay syntax after warning.
+ * * `mixed_help`: a `NAME=value` with `-h`, which Picard reads as Barclay syntax after warning;
+ * * `legacy_missing`: a legacy line left short, whose usage lacks the common options, as the one
+ *   after a bare word does. Only the tool with positional words has no `legacy_word`, so it is
+ *   probed only there;
+ * * `help_hidden`: `-h --showHidden`, whose usage has the hidden arguments. It is `help_short`
+ *   again for a tool that hides none, so it is probed only on the others.
  *
  * Two fields are a clock: the second htsjdk's `Log` stamps a line with, and the millisecond log4j
  * stamps one with. Both are replaced, and nothing else is. One is the heap, and the probes' JVM
@@ -54,6 +62,8 @@ public class CommandLineDump {
         {"barclay_unknown", "--PICARD_RS_PROBE", "1"},
         {"barclay_embedded", "--PICARD_RS_PROBE=1"},
         {"mixed_help", "PICARD_RS_PROBE=1", "-h"},
+        {"legacy_missing", "VERBOSITY=INFO"},
+        {"help_hidden", "-h", "--showHidden"},
     };
 
     static final Pattern LOG_TIME =
@@ -61,6 +71,40 @@ public class CommandLineDump {
     static final Pattern LOG4J_TIME = Pattern.compile("(?m)^\\d{2}:\\d{2}:\\d{2}\\.\\d{3} ");
 
     public static void main(final String[] args) throws Exception {
+        final List<String> jvm = jvm();
+        final ExecutorService pool = Executors.newFixedThreadPool(Runtime.getRuntime().availableProcessors());
+        final List<Future<String>> rows = new ArrayList<>();
+        for (final Map.Entry<String, Class<?>> entry : Declarations.tools().entrySet()) {
+            final String tool = entry.getKey();
+            final boolean positional = Declarations.takesPositional(Declarations.legacy(entry.getValue()));
+            final boolean hides = Declarations.barclay(entry.getValue()).getNamedArgumentDefinitions().stream()
+                .anyMatch(NamedArgumentDefinition::isHidden);
+            for (final String[] probe : PROBES) {
+                final boolean asked;
+                switch (probe[0]) {
+                    case "legacy_word": case "word": asked = !positional; break;
+                    case "legacy_missing": asked = positional; break;
+                    case "help_hidden": asked = hides; break;
+                    default: asked = true;
+                }
+                if (!asked) {
+                    continue;
+                }
+                final List<String> command = new ArrayList<>(jvm);
+                command.add(tool);
+                command.addAll(Arrays.asList(probe).subList(1, probe.length));
+                rows.add(pool.submit(() -> run(tool, probe[0], command)));
+            }
+        }
+        System.out.println("# CommandLineDump: what Picard prints and exits with for a command line it does not run");
+        for (final Future<String> row : rows) {
+            System.out.println(row.get());
+        }
+        pool.shutdown();
+    }
+
+    /** `java -jar picard.jar`, with this JVM's `-D` flags. */
+    static List<String> jvm() {
         final List<String> jvm = new ArrayList<>();
         jvm.add("java");
         for (final String flag : ManagementFactory.getRuntimeMXBean().getInputArguments()) {
@@ -79,31 +123,17 @@ public class CommandLineDump {
         jvm.add("-XX:-UsePerfData");
         jvm.add("-jar");
         jvm.add(System.getenv("PICARD_JAR"));
-
-        final ExecutorService pool = Executors.newFixedThreadPool(Runtime.getRuntime().availableProcessors());
-        final List<Future<String>> rows = new ArrayList<>();
-        for (final Map.Entry<String, Class<?>> entry : Declarations.tools().entrySet()) {
-            final String tool = entry.getKey();
-            final boolean positional = Declarations.takesPositional(Declarations.legacy(entry.getValue()));
-            for (final String[] probe : PROBES) {
-                if ((probe[0].equals("legacy_word") || probe[0].equals("word")) && positional) {
-                    continue;
-                }
-                final List<String> command = new ArrayList<>(jvm);
-                command.add(tool);
-                command.addAll(Arrays.asList(probe).subList(1, probe.length));
-                rows.add(pool.submit(() -> run(tool, probe[0], command)));
-            }
-        }
-        System.out.println("# CommandLineDump: what Picard prints and exits with for a command line it does not run");
-        for (final Future<String> row : rows) {
-            System.out.println(row.get());
-        }
-        pool.shutdown();
+        return jvm;
     }
 
     static String run(final String tool, final String probe, final List<String> command) throws Exception {
-        final Process process = new ProcessBuilder(command).start();
+        final String[] answer = answer(command, null);
+        return String.join("\t", "run", tool, probe, answer[0], escape(answer[1]), escape(answer[2]));
+    }
+
+    /** What `command` exits with and prints on each stream, the clocks replaced, run in `directory`. */
+    static String[] answer(final List<String> command, final File directory) throws Exception {
+        final Process process = new ProcessBuilder(command).directory(directory).start();
         process.getOutputStream().close();
         // Both streams are drained at once, or a child that fills one pipe while the dump reads the
         // other never exits. The executor is shut down here: its thread is not a daemon, and one
@@ -114,11 +144,10 @@ public class CommandLineDump {
         final byte[] err = drain(process.getErrorStream());
         if (!process.waitFor(300, TimeUnit.SECONDS)) {
             process.destroyForcibly();
-            throw new IllegalStateException(tool + " " + probe + " did not exit");
+            throw new IllegalStateException(command + " did not exit");
         }
-        return String.join("\t", "run", tool, probe, Integer.toString(process.exitValue()),
-            escape(clock(new String(out.get(), StandardCharsets.UTF_8))),
-            escape(clock(new String(err, StandardCharsets.UTF_8))));
+        return new String[] {Integer.toString(process.exitValue()),
+            clock(new String(out.get(), StandardCharsets.UTF_8)), clock(new String(err, StandardCharsets.UTF_8))};
     }
 
     static byte[] drain(final InputStream stream) throws Exception {

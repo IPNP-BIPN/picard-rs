@@ -32,6 +32,7 @@ use htsjdk_bam::header::SamHeader;
 use htsjdk_bam::record::BamRecord;
 use htsjdk_metrics::file::MetricsFile;
 use picard_analysis::alignment_summary::{LevelCollectors, Options as AlignmentSummaryOptions};
+use picard_analysis::argument_check::{parse, rows, Stop};
 use picard_analysis::bam_stream::AsRead;
 use picard_analysis::cycle::{CollectBaseDistributionByCycle, MeanQualityByCycle};
 use picard_analysis::fasta_records::{span, Piece, Reference, Stretch};
@@ -157,7 +158,6 @@ struct Shared<'a> {
     outext: &'a str,
     input: &'a str,
     reference: Option<&'a str>,
-    levels: &'a [String],
     db_snp: Option<&'a str>,
     intervals: Option<&'a str>,
     refflat: Option<&'a str>,
@@ -181,12 +181,6 @@ fn instance(program: Program, s: &Shared) -> (Vec<String>, Vec<String>) {
     // The shared pass made the sort check already; the programs are told the input is sorted.
     let sorted = "ASSUME_SORTED=true".to_string();
     let stop = format!("STOP_AFTER={}", s.stop_after);
-    let levels = |args: &mut Vec<String>| {
-        args.push("METRIC_ACCUMULATION_LEVEL=null".to_string());
-        for level in s.levels {
-            args.push(format!("METRIC_ACCUMULATION_LEVEL={level}"));
-        }
-    };
     let mut output = |args: &mut Vec<String>, name: &str, extension: &str| {
         let path = format!("{ob}{extension}{ext}");
         args.push(format!("{name}={path}"));
@@ -198,11 +192,6 @@ fn instance(program: Program, s: &Shared) -> (Vec<String>, Vec<String>) {
             if !s.skip_plotting {
                 args.push(format!("HISTOGRAM_FILE={ob}.read_length_histogram.pdf"));
             }
-            // This port appends to its ALL_READS default and has no `null`; the set it is given
-            // always holds ALL_READS here, which is the same set.
-            for level in s.levels {
-                args.push(format!("METRIC_ACCUMULATION_LEVEL={level}"));
-            }
             // The shared pass stops every program at once, this one included.
             args.push(stop);
         }
@@ -211,7 +200,6 @@ fn instance(program: Program, s: &Shared) -> (Vec<String>, Vec<String>) {
             if !s.skip_plotting {
                 args.push(format!("Histogram_FILE={ob}.insert_size_histogram.pdf"));
             }
-            levels(&mut args);
             args.extend([sorted, stop]);
         }
         Program::QualityScoreDistribution => {
@@ -241,7 +229,6 @@ fn instance(program: Program, s: &Shared) -> (Vec<String>, Vec<String>) {
             if !s.skip_plotting {
                 args.push(format!("CHART_OUTPUT={ob}.gc_bias.pdf"));
             }
-            levels(&mut args);
             args.extend([
                 "SCAN_WINDOW_SIZE=100".to_string(),
                 "MINIMUM_GENOME_FRACTION=1.0E-5".to_string(),
@@ -256,7 +243,6 @@ fn instance(program: Program, s: &Shared) -> (Vec<String>, Vec<String>) {
             if !s.skip_plotting {
                 args.push(format!("CHART_OUTPUT={ob}.rna_coverage.pdf"));
             }
-            levels(&mut args);
             if let Some(i) = s.intervals {
                 args.push(format!("RIBOSOMAL_INTERVALS={i}"));
             }
@@ -301,6 +287,46 @@ fn instance(program: Program, s: &Shared) -> (Vec<String>, Vec<String>) {
     (args, outputs)
 }
 
+/// The option a `NAME=value` word sets.
+fn name_of(word: &str) -> &str {
+    word.split('=').next().unwrap_or_default()
+}
+
+/// What `EXTRA_ARGUMENT` words set, as the program's own parser reads them, or its refusal. The four
+/// options `makeItSo` reads from this tool rather than from the program are left out.
+fn extra_arguments(program: Program, words: &[String]) -> Vec<String> {
+    let mut log = String::new();
+    let parsed = parse(program.port(), words, &mut log);
+    eprint!("{log}");
+    let parsed = parsed.unwrap_or_else(|stop| {
+        let exception = |class: &str, message: &str| -> ! {
+            thrown(&format!(
+                "org.broadinstitute.barclay.argparser.{class}: {message}"
+            ))
+        };
+        match stop {
+            Stop::Refused(class, message) => exception(class, &message),
+            Stop::Thrown(message) => thrown(&message),
+            // shortcut: the usage shows the program's own defaults, where Picard shows what this
+            // tool has set in their place; render it if a caller reads that.
+            stop => {
+                let answer = stop.answer(program.port(), false);
+                print!("{}", answer.stdout);
+                eprint!("{}", answer.stderr);
+                let (words, name) = (words.join(","), program.name());
+                exception(
+                    "CommandLineException",
+                    &format!("Failed to parse arguments [{words}] for {name}"),
+                )
+            }
+        }
+    });
+    let mut words = parsed.words();
+    let shared = ["INPUT", "REFERENCE_SEQUENCE", "ASSUME_SORTED", "STOP_AFTER"];
+    words.retain(|word| !shared.contains(&name_of(word)));
+    words
+}
+
 fn main() {
     picard_analysis::argument_check::check("CollectMultipleMetrics");
     picard_analysis::output::install();
@@ -318,7 +344,7 @@ fn main() {
     let reference = args.get("REFERENCE_SEQUENCE").map(str::to_string);
     let assume_sorted = args.bool("ASSUME_SORTED", true);
     let stop_after = args.int("STOP_AFTER", 0);
-    let levels = {
+    let mut levels = {
         let mut out: Vec<String> = Vec::new();
         for level in args.collection("METRIC_ACCUMULATION_LEVEL", &["ALL_READS"]) {
             if !matches!(
@@ -399,7 +425,24 @@ fn main() {
         refuse_validation(TOOL, &messages);
     }
 
-    // doWork, before the pass.
+    let here: PathBuf = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(PathBuf::from))
+        .unwrap_or_default();
+    let shared = Shared {
+        skip_plotting,
+        outbase: &output,
+        outext: file_extension.as_deref().unwrap_or(""),
+        input: &input,
+        reference: reference.as_deref(),
+        db_snp: db_snp.as_deref(),
+        intervals: intervals.as_deref(),
+        refflat: refflat.as_deref(),
+        ignore_sequence: &ignore_sequence,
+        include_unpaired,
+        stop_after,
+    };
+    let mut runs = Vec::new();
     for program in &programs {
         if program.needs_reference_sequence() && reference.is_none() {
             thrown(&format!(
@@ -414,6 +457,47 @@ fn main() {
                  set REF_FLAT in the command line",
                 program.name()
             ));
+        }
+        let binary = program.port();
+        let (mut program_args, outputs) = instance(*program, &shared);
+        if let Some((_, words)) = extra.iter().find(|(p, _)| p == program) {
+            let extra = extra_arguments(*program, words);
+            // What the program's own parser is given takes the place of what this tool set, but for
+            // a list, which it adds to.
+            let lists = rows("option", binary);
+            let list = |name: &str| lists.iter().any(|o| o[2] == name && o[3] == "true");
+            let given = |name: &str| extra.iter().any(|word| name_of(word) == name);
+            program_args.retain(|word| {
+                let name = name_of(word).to_uppercase();
+                list(&name) || !given(&name)
+            });
+            // `makeInstance` hands every program the one set of levels, so what one is given here is
+            // given to all, those before it included (CollectMultipleMetrics.java:740, 751).
+            let (level, others): (Vec<String>, Vec<String>) = extra
+                .into_iter()
+                .partition(|word| name_of(word) == "METRIC_ACCUMULATION_LEVEL");
+            for word in level {
+                match &word["METRIC_ACCUMULATION_LEVEL=".len()..] {
+                    "null" => levels.clear(),
+                    level if levels.iter().any(|l| l == level) => {}
+                    level => levels.push(level.to_string()),
+                }
+            }
+            program_args.extend(others);
+        }
+        runs.push((*program, binary, program_args, outputs));
+    }
+    for (_, binary, args, _) in &mut runs {
+        if rows("option", binary)
+            .iter()
+            .any(|o| o[2] == "METRIC_ACCUMULATION_LEVEL")
+        {
+            args.push("METRIC_ACCUMULATION_LEVEL=null".to_string());
+            args.extend(
+                levels
+                    .iter()
+                    .map(|l| format!("METRIC_ACCUMULATION_LEVEL={l}")),
+            );
         }
     }
 
@@ -431,61 +515,6 @@ fn main() {
                 .map(|(p, list)| format!("{}::[{}]", p.name(), list.join(", ")))
                 .collect::<String>()
         ));
-    }
-
-    let here: PathBuf = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(PathBuf::from))
-        .unwrap_or_default();
-    let shared = Shared {
-        skip_plotting,
-        outbase: &output,
-        outext: file_extension.as_deref().unwrap_or(""),
-        input: &input,
-        reference: reference.as_deref(),
-        levels: &levels,
-        db_snp: db_snp.as_deref(),
-        intervals: intervals.as_deref(),
-        refflat: refflat.as_deref(),
-        ignore_sequence: &ignore_sequence,
-        include_unpaired,
-        stop_after,
-    };
-    let mut runs = Vec::new();
-    for program in &programs {
-        let binary = program.port();
-        let (mut program_args, outputs) = instance(*program, &shared);
-        // The program's own parser takes its extra arguments over what this tool set, except the
-        // four `makeItSo` reads from this tool rather than from the program.
-        if let Some((_, words)) = extra.iter().find(|(p, _)| p == program) {
-            let mut given: Vec<String> = Vec::new();
-            let mut words = words.iter().peekable();
-            while let Some(word) = words.next() {
-                let pair = match word.strip_prefix("--") {
-                    Some(name) if !name.contains('=') => {
-                        format!("{name}={}", words.next().cloned().unwrap_or_default())
-                    }
-                    Some(name) => name.to_string(),
-                    None => word.clone(),
-                };
-                let name = pair.split('=').next().unwrap_or_default();
-                if !matches!(
-                    name,
-                    "INPUT"
-                        | "I"
-                        | "REFERENCE_SEQUENCE"
-                        | "R"
-                        | "ASSUME_SORTED"
-                        | "AS"
-                        | "STOP_AFTER"
-                ) {
-                    given.push(pair);
-                }
-            }
-            given.append(&mut program_args);
-            program_args = given;
-        }
-        runs.push((*program, binary, program_args, outputs));
     }
     let existed: Vec<Vec<bool>> = runs
         .iter()
