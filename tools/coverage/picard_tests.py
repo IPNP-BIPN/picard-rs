@@ -30,8 +30,8 @@ its pages, since the port draws them with scripts of its own (docs/plots.md). A 
 time stamp is masked. A row that differs is run once more by the reference with HotSpot's `Math`
 intrinsics off, which is Java's fdlibm on every other platform and the port's on all of them
 (htsjdk-rs decision 0052): one that matches then is counted, and counted again as `fdlibm`. All four
-are declared in `run_array.NORMALISATIONS`, and `normalised` lists the rules a row or a tool went
-through.
+are declared in `run_array.NORMALISATIONS`; `normalised` lists the rules a row went through, and for
+a tool counts the rows each went over.
 
     # the captured blobs, by content digest (two release assets; see the workflow's job)
     python3 tools/coverage/picard_tests.py run --picard picard-src --inputs picard-inputs \
@@ -517,15 +517,15 @@ def run(options):
 def fold(results, tools):
     """Per tool: what Picard's tests ran, what was replayed, matched, and why the rest was not. A
     row the reference did not reproduce is `unreproduced`, never matched; `fdlibm` counts the matched
-    ones whose reference ran with fdlibm's Math, and `normalised` lists the declared rules the tool's
-    answers went through. A tool no test runs from its command line is `{}`."""
+    ones whose reference ran with fdlibm's Math, and `normalised` counts the rows each declared rule
+    changed something in. A tool no test runs from its command line is `{}`."""
     data = json.loads(INVOCATIONS.read_text())
     excluded = exclusions()
     folded, unattributed = {}, []
 
     def entry(tool):
         return folded.setdefault(tool, {"extracted": 0, "replayed": 0, "matched": 0, "excluded": 0, "unextracted": 0,
-                                        "inapplicable": 0, "diverged": [], "unreproduced": [], "normalised": []})
+                                        "inapplicable": 0, "diverged": [], "unreproduced": [], "normalised": {}})
 
     for row in invocations():
         if row["tool"] in tools:
@@ -540,7 +540,8 @@ def fold(results, tools):
     for result in results:
         found = entry(result["tool"])
         found["replayed"] += 1
-        found["normalised"] = sorted({*found["normalised"], *result.get("normalised", [])})
+        for rule in result.get("normalised", []):
+            found["normalised"][rule] = found["normalised"].get(rule, 0) + 1
         if not result.get("reproduced", True):
             found["unreproduced"].append(result["id"])
         elif result["matched"]:
@@ -552,6 +553,7 @@ def fold(results, tools):
     for found in folded.values():
         found["diverged"].sort()
         found["unreproduced"].sort()
+        found["normalised"] = dict(sorted(found["normalised"].items()))
     # No test class, or test classes that only call the tool's Java methods (ViewSamTest's
     # writeSamText, GtcToVcfTest's helpers): no command line to replay.
     for tool in sorted((set(data.get("untested", [])) | set(data["classes"].values())) & tools):
@@ -653,6 +655,8 @@ def self_check():
     ends = [bam_index(raw, {0: 0, size: 100, 2 * size: 200}) for raw, size in zip(two, (30, 28))]
     assert ends[0] == ends[1] != bam_index(two[0], {0: 0, 28: 100, 56: 200})
     assert pdf_pages(b"%PDF-1.4 /Type /Pages /MediaBox [0 0 504 504] /Type /Page\n/Type /Page\n") == "PDF pages=2 sizes=['0 0 504 504']"
+    twice = [{"id": "T#t.0", "tool": "SortSam", "matched": True, "normalised": ["b", "a"][:n]} for n in (1, 2)]
+    assert fold(twice, {"SortSam"})["tools"]["SortSam"]["normalised"] == {"a": 1, "b": 2}
 
 
 def main(argv):
