@@ -1,0 +1,12 @@
+name: Mask proof
+on:
+  push:
+    branches: [measure/picard-mask-proof]
+jobs:
+  masks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: docker build --platform linux/amd64 -t picard-rs-oracle:3.5.0 tools/oracle
+      - run: python3 tools/coverage/run_array.py --build-fixtures /tmp/corpus
+      - run: python3 tools/coverage/prove_masks.py --fixtures-dir /tmp/corpus
