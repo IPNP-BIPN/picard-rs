@@ -63,7 +63,7 @@ def main(argv):
     # Not a TemporaryDirectory: what the container wrote is root's, and its cleanup raises on them.
     workdir = Path(tempfile.mkdtemp(prefix="picard-rs-masks-"))
     try:
-        fixtures = options.fixtures_dir or run_array.build_fixtures(workdir)
+        fixtures = options.fixtures_dir / "fixtures" if options.fixtures_dir else run_array.build_fixtures(workdir)
         for rule, (tool, number, _) in WITNESSES.items():
             bare = answers(rule, False, workdir, fixtures)
             run_array.FIRED.clear()

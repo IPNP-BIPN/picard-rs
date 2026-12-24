@@ -1,0 +1,1408 @@
+{
+ "source": {
+  "repository": "broadinstitute/picard",
+  "tag": "3.5.0",
+  "sha": "a53d7ebd975606b79ca0eaddb7bf93f555ec4db4",
+  "classes": 237
+ },
+ "tools": {
+  "AccumulateQualityYieldMetrics": {
+   "extracted": 1,
+   "replayed": 1,
+   "matched": 1,
+   "excluded": 0,
+   "unextracted": 0,
+   "inapplicable": 0,
+   "diverged": [],
+   "unreproduced": [],
+   "normalised": {}
+  },
+  "AccumulateVariantCallingMetrics": {
+   "extracted": 2,
+   "replayed": 2,
+   "matched": 2,
+   "excluded": 0,
+   "unextracted": 0,
+   "inapplicable": 0,
+   "diverged": [],
+   "unreproduced": [],
+   "normalised": {
+    "start-time": 2
+   }
+  },
+  "AddCommentsToBam": {
+   "extracted": 3,
+   "replayed": 3,
+   "matched": 3,
+   "excluded": 0,
+   "unextracted": 0,
+   "inapplicable": 0,
+   "diverged": [],
+   "unreproduced": [],
+   "normalised": {
+    "bgzf-content": 1,
+    "error-log-time": 2
+   }
+  },
+  "AddOATag": {
+   "extracted": 4,
+   "replayed": 4,
+   "matched": 4,
+   "excluded": 0,
+   "unextracted": 0,
+   "inapplicable": 0,
+   "diverged": [],
+   "unreproduced": [],
+   "normalised": {
+    "bgzf-content": 4
+   }
+  },
+  "AddOrReplaceReadGroups": {
+   "extracted": 3,
+   "replayed": 3,
+   "matched": 3,
+   "excluded": 0,
+   "unextracted": 0,
+   "inapplicable": 0,
+   "diverged": [],
+   "unreproduced": [],
+   "normalised": {
+    "error-log-time": 1
+   }
+  },
+  "BaitDesigner": {},
+  "BamIndexStats": {},
+  "BamToBfq": {
+   "extracted": 2,
+   "replayed": 2,
+   "matched": 2,
+   "excluded": 0,
+   "unextracted": 0,
+   "inapplicable": 0,
+   "diverged": [],
+   "unreproduced": [],
+   "normalised": {
+    "bgzf-content": 2
+   }
+  },
+  "BedToIntervalList": {
+   "extracted": 24,
+   "replayed": 24,
+   "matched": 24,
+   "excluded": 0,
+   "unextracted": 0,
+   "inapplicable": 0,
+   "diverged": [],
+   "unreproduced": [],
+   "normalised": {
+    "error-log-time": 9
+   }
+  },
+  "BpmToNormalizationManifestCsv": {},
+  "BuildBamIndex": {
+   "extracted": 3,
+   "replayed": 3,
+   "matched": 3,
+   "excluded": 0,
+   "unextracted": 0,
+   "inapplicable": 0,
+   "diverged": [],
+   "unreproduced": [],
+   "normalised": {
+    "error-log-time": 2
+   }
+  },
+  "CalculateFingerprintMetrics": {
+   "extracted": 5,
+   "replayed": 5,
+   "matched": 5,
+   "excluded": 0,
+   "unextracted": 0,
+   "inapplicable": 0,
+   "diverged": [],
+   "unreproduced": [],
+   "normalised": {
+    "start-time": 5
+   }
+  },
+  "CalculateReadGroupChecksum": {},
+  "CheckDuplicateMarking": {
+   "extracted": 10,
+   "replayed": 10,
+   "matched": 10,
+   "excluded": 0,
+   "unextracted": 0,
+   "inapplicable": 0,
+   "diverged": [],
+   "unreproduced": [],
+   "normalised": {
+    "error-log-time": 8
+   }
+  },
+  "CheckFingerprint": {
+   "extracted": 17,
+   "replayed": 17,
+   "matched": 17,
+   "excluded": 0,
+   "unextracted": 0,
+   "inapplicable": 0,
+   "diverged": [],
+   "unreproduced": [],
+   "normalised": {
+    "error-log-time": 8,
+    "run-frame": 4,
+    "start-time": 8
+   }
+  },
+  "CheckIlluminaDirectory": {
+   "extracted": 20,
+   "replayed": 20,
+   "matched": 20,
+   "excluded": 0,
+   "unextracted": 0,
+   "inapplicable": 0,
+   "diverged": [],
+   "unreproduced": [],
+   "normalised": {
+    "error-log-time": 20,
+    "hashset-order": 1,
+    "stderr-frame": 20
+   }
+  },
+  "CheckTerminatorBlock": {},
+  "CleanSam": {
+   "extracted": 15,
+   "replayed": 15,
+   "matched": 15,
+   "excluded": 0,
+   "unextracted": 0,
+   "inapplicable": 0,
+   "diverged": [],
+   "unreproduced": [],
+   "normalised": {
+    "error-log-time": 1
+   }
+  },
+  "ClusterCrosscheckMetrics": {
+   "extracted": 2,
+   "replayed": 2,
+   "matched": 2,
+   "excluded": 0,
+   "unextracted": 0,
+   "inapplicable": 0,
+   "diverged": [],
+   "unreproduced": [],
+   "normalised": {
+    "start-time": 2
+   }
+  },
+  "CollectAlignmentSummaryMetrics": {
+   "extracted": 16,
+   "replayed": 16,
+   "matched": 16,
+   "excluded": 0,
+   "unextracted": 0,
+   "inapplicable": 0,
+   "diverged": [],
+   "unreproduced": [],
+   "normalised": {
+    "error-log-time": 2,
+    "hashset-order": 1,
+    "pdf-pages": 4,
+    "start-time": 14
+   }
+  },
+  "CollectArraysVariantCallingMetrics": {
+   "extracted": 3,
+   "replayed": 3,
+   "matched": 3,
+   "excluded": 0,
+   "unextracted": 0,
+   "inapplicable": 0,
+   "diverged": [],
+   "unreproduced": [],
+   "normalised": {
+    "start-time": 3
+   }
+  },
+  "CollectBaseDistributionByCycle": {
+   "extracted": 3,
+   "replayed": 3,
+   "matched": 3,
+   "excluded": 0,
+   "unextracted": 0,
+   "inapplicable": 0,
+   "diverged": [],
+   "unreproduced": [],
+   "normalised": {
+    "error-log-time": 1,
+    "pdf-pages": 1,
+    "start-time": 2
+   }
+  },
+  "CollectDuplicateMetrics": {
+   "extracted": 61,
+   "replayed": 50,
+   "matched": 50,
+   "excluded": 11,
+   "unextracted": 0,
+   "inapplicable": 41,
+   "diverged": [],
+   "unreproduced": [],
+   "normalised": {
+    "start-time": 50
+   }
+  },
+  "CollectGcBiasMetrics": {
+   "extracted": 7,
+   "replayed": 7,
+   "matched": 7,
+   "excluded": 0,
+   "unextracted": 0,
+   "inapplicable": 0,
+   "diverged": [],
+   "unreproduced": [],
+   "normalised": {
+    "error-log-time": 1,
+    "hashset-order": 6,
+    "pdf-pages": 5,
+    "start-time": 6
+   }
+  },
+  "CollectHiSeqXPfFailMetrics": {},
+  "CollectHsMetrics": {
+   "extracted": 17,
+   "replayed": 17,
+   "matched": 17,
+   "excluded": 0,
+   "unextracted": 0,
+   "inapplicable": 0,
+   "diverged": [],
+   "unreproduced": [],
+   "normalised": {
+    "start-time": 17
+   }
+  },
+  "CollectIlluminaBasecallingMetrics": {
+   "extracted": 4,
+   "replayed": 4,
+   "matched": 4,
+   "excluded": 0,
+   "unextracted": 0,
+   "inapplicable": 0,
+   "diverged": [],
+   "unreproduced": [],
+   "normalised": {
+    "start-time": 4
+   }
+  },
+  "CollectIlluminaLaneMetrics": {
+   "extracted": 24,
+   "replayed": 24,
+   "matched": 24,
+   "excluded": 0,
+   "unextracted": 0,
+   "inapplicable": 0,
+   "diverged": [],
+   "unreproduced": [],
+   "normalised": {
+    "error-log-time": 4,
+    "start-time": 20
+   }
+  },
+  "CollectIndependentReplicateMetrics": {
+   "extracted": 13,
+   "replayed": 13,
+   "matched": 13,
+   "excluded": 0,
+   "unextracted": 0,
+   "inapplicable": 0,
+   "diverged": [],
+   "unreproduced": [],
+   "normalised": {
+    "start-time": 13
+   }
+  },
+  "CollectInsertSizeMetrics": {
+   "extracted": 7,
+   "replayed": 7,
+   "matched": 7,
+   "excluded": 0,
+   "unextracted": 0,
+   "inapplicable": 0,
+   "diverged": [],
+   "unreproduced": [],
+   "normalised": {
+    "error-log-time": 1,
+    "hashset-order": 4,
+    "pdf-pages": 5,
+    "start-time": 6
+   }
+  },
+  "CollectJumpingLibraryMetrics": {
+   "extracted": 1,
+   "replayed": 1,
+   "matched": 1,
+   "excluded": 0,
+   "unextracted": 0,
+   "inapplicable": 0,
+   "diverged": [],
+   "unreproduced": [],
+   "normalised": {
+    "start-time": 1
+   }
+  },
+  "CollectMultipleMetrics": {
+   "extracted": 16,
+   "replayed": 16,
+   "matched": 16,
+   "excluded": 0,
+   "unextracted": 0,
+   "inapplicable": 0,
+   "diverged": [],
+   "unreproduced": [],
+   "normalised": {
+    "error-log-time": 11,
+    "pdf-pages": 4,
+    "start-time": 5
+   }
+  },
+  "CollectOxoGMetrics": {
+   "extracted": 5,
+   "replayed": 5,
+   "matched": 5,
+   "excluded": 0,
+   "unextracted": 0,
+   "inapplicable": 0,
+   "diverged": [],
+   "unreproduced": [],
+   "normalised": {
+    "start-time": 5
+   }
+  },
+  "CollectQualityYieldMetrics": {
+   "extracted": 1,
+   "replayed": 1,
+   "matched": 1,
+   "excluded": 0,
+   "unextracted": 0,
+   "inapplicable": 0,
+   "diverged": [],
+   "unreproduced": [],
+   "normalised": {
+    "start-time": 1
+   }
+  },
+  "CollectQualityYieldMetricsFlow": {
+   "extracted": 1,
+   "replayed": 1,
+   "matched": 1,
+   "excluded": 0,
+   "unextracted": 0,
+   "inapplicable": 0,
+   "diverged": [],
+   "unreproduced": [],
+   "normalised": {
+    "start-time": 1
+   }
+  },
+  "CollectQualityYieldMetricsSNVQ": {
+   "extracted": 1,
+   "replayed": 1,
+   "matched": 1,
+   "excluded": 0,
+   "unextracted": 0,
+   "inapplicable": 0,
+   "diverged": [],
+   "unreproduced": [],
+   "normalised": {
+    "start-time": 1
+   }
+  },
+  "CollectRawWgsMetrics": {},
+  "CollectRnaSeqMetrics": {
+   "extracted": 11,
+   "replayed": 11,
+   "matched": 11,
+   "excluded": 0,
+   "unextracted": 0,
+   "inapplicable": 0,
+   "diverged": [],
+   "unreproduced": [],
+   "normalised": {
+    "error-log-time": 2,
+    "hashset-order": 1,
+    "start-time": 9
+   }
+  },
+  "CollectRrbsMetrics": {
+   "extracted": 4,
+   "replayed": 4,
+   "matched": 4,
+   "excluded": 0,
+   "unextracted": 0,
+   "inapplicable": 0,
+   "diverged": [],
+   "unreproduced": [],
+   "normalised": {
+    "error-log-time": 1,
+    "pdf-pages": 2,
+    "start-time": 3
+   }
+  },
+  "CollectSamErrorMetrics": {
+   "extracted": 41,
+   "replayed": 41,
+   "matched": 41,
+   "excluded": 0,
+   "unextracted": 0,
+   "inapplicable": 0,
+   "diverged": [],
+   "unreproduced": [],
+   "normalised": {
+    "error-log-time": 1,
+    "start-time": 40
+   }
+  },
+  "CollectSequencingArtifactMetrics": {
+   "extracted": 10,
+   "replayed": 10,
+   "matched": 10,
+   "excluded": 0,
+   "unextracted": 0,
+   "inapplicable": 0,
+   "diverged": [],
+   "unreproduced": [],
+   "normalised": {
+    "start-time": 10
+   }
+  },
+  "CollectTargetedPcrMetrics": {
+   "extracted": 4,
+   "replayed": 4,
+   "matched": 4,
+   "excluded": 0,
+   "unextracted": 0,
+   "inapplicable": 0,
+   "diverged": [],
+   "unreproduced": [],
+   "normalised": {
+    "start-time": 4
+   }
+  },
+  "CollectUmiPrevalenceMetrics": {
+   "extracted": 1,
+   "replayed": 1,
+   "matched": 1,
+   "excluded": 0,
+   "unextracted": 0,
+   "inapplicable": 0,
+   "diverged": [],
+   "unreproduced": [],
+   "normalised": {
+    "start-time": 1
+   }
+  },
+  "CollectVariantCallingMetrics": {
+   "extracted": 3,
+   "replayed": 3,
+   "matched": 3,
+   "excluded": 0,
+   "unextracted": 0,
+   "inapplicable": 0,
+   "diverged": [],
+   "unreproduced": [],
+   "normalised": {
+    "start-time": 3
+   }
+  },
+  "CollectWgsMetrics": {
+   "extracted": 17,
+   "replayed": 17,
+   "matched": 17,
+   "excluded": 0,
+   "unextracted": 0,
+   "inapplicable": 0,
+   "diverged": [],
+   "unreproduced": [],
+   "normalised": {
+    "error-log-time": 1,
+    "start-time": 16
+   }
+  },
+  "CollectWgsMetricsWithNonZeroCoverage": {
+   "extracted": 6,
+   "replayed": 6,
+   "matched": 6,
+   "excluded": 0,
+   "unextracted": 0,
+   "inapplicable": 0,
+   "diverged": [],
+   "unreproduced": [],
+   "normalised": {
+    "error-log-time": 1,
+    "pdf-pages": 4,
+    "start-time": 5
+   }
+  },
+  "CombineGenotypingArrayVcfs": {
+   "extracted": 2,
+   "replayed": 2,
+   "matched": 2,
+   "excluded": 0,
+   "unextracted": 0,
+   "inapplicable": 0,
+   "diverged": [],
+   "unreproduced": [],
+   "normalised": {
+    "error-log-time": 1,
+    "tribble-time": 1
+   }
+  },
+  "CompareGtcFiles": {},
+  "CompareMetrics": {
+   "extracted": 25,
+   "replayed": 25,
+   "matched": 25,
+   "excluded": 0,
+   "unextracted": 0,
+   "inapplicable": 0,
+   "diverged": [],
+   "unreproduced": [],
+   "normalised": {
+    "error-log-time": 17
+   }
+  },
+  "CompareSAMs": {
+   "extracted": 88,
+   "replayed": 88,
+   "matched": 88,
+   "excluded": 0,
+   "unextracted": 0,
+   "inapplicable": 0,
+   "diverged": [],
+   "unreproduced": [],
+   "normalised": {
+    "start-time": 88
+   }
+  },
+  "ConvertHaplotypeDatabaseToVcf": {
+   "extracted": 1,
+   "replayed": 1,
+   "matched": 1,
+   "excluded": 0,
+   "unextracted": 0,
+   "inapplicable": 0,
+   "diverged": [],
+   "unreproduced": [],
+   "normalised": {
+    "tribble-time": 1
+   }
+  },
+  "ConvertSequencingArtifactToOxoG": {
+   "extracted": 2,
+   "replayed": 2,
+   "matched": 2,
+   "excluded": 0,
+   "unextracted": 0,
+   "inapplicable": 0,
+   "diverged": [],
+   "unreproduced": [],
+   "normalised": {
+    "start-time": 2
+   }
+  },
+  "CreateBafRegressMetricsFile": {
+   "extracted": 2,
+   "replayed": 2,
+   "matched": 2,
+   "excluded": 0,
+   "unextracted": 0,
+   "inapplicable": 0,
+   "diverged": [],
+   "unreproduced": [],
+   "normalised": {
+    "error-log-time": 1,
+    "start-time": 1
+   }
+  },
+  "CreateExtendedIlluminaManifest": {},
+  "CreateSequenceDictionary": {
+   "extracted": 9,
+   "replayed": 9,
+   "matched": 9,
+   "excluded": 0,
+   "unextracted": 0,
+   "inapplicable": 1,
+   "diverged": [],
+   "unreproduced": [],
+   "normalised": {
+    "error-log-time": 1
+   }
+  },
+  "CreateVerifyIDIntensityContaminationMetricsFile": {
+   "extracted": 2,
+   "replayed": 2,
+   "matched": 2,
+   "excluded": 0,
+   "unextracted": 0,
+   "inapplicable": 0,
+   "diverged": [],
+   "unreproduced": [],
+   "normalised": {
+    "error-log-time": 1,
+    "start-time": 1
+   }
+  },
+  "CrosscheckFingerprints": {
+   "extracted": 285,
+   "replayed": 285,
+   "matched": 285,
+   "excluded": 0,
+   "unextracted": 0,
+   "inapplicable": 0,
+   "diverged": [],
+   "unreproduced": [],
+   "normalised": {
+    "error-log-time": 31,
+    "fdlibm-math": 80,
+    "start-time": 254
+   },
+   "fdlibm": 80
+  },
+  "CrosscheckReadGroupFingerprints": {
+   "extracted": 32,
+   "replayed": 32,
+   "matched": 32,
+   "excluded": 0,
+   "unextracted": 0,
+   "inapplicable": 0,
+   "diverged": [],
+   "unreproduced": [],
+   "normalised": {
+    "error-log-time": 5,
+    "fdlibm-math": 12,
+    "start-time": 12
+   },
+   "fdlibm": 12
+  },
+  "DownsampleSam": {
+   "extracted": 183,
+   "replayed": 159,
+   "matched": 159,
+   "excluded": 24,
+   "unextracted": 0,
+   "inapplicable": 2,
+   "diverged": [],
+   "unreproduced": [],
+   "normalised": {
+    "bam-index-content": 156,
+    "bgzf-content": 156,
+    "error-log-time": 1
+   }
+  },
+  "EstimateLibraryComplexity": {
+   "extracted": 10,
+   "replayed": 10,
+   "matched": 10,
+   "excluded": 0,
+   "unextracted": 0,
+   "inapplicable": 0,
+   "diverged": [],
+   "unreproduced": [],
+   "normalised": {
+    "start-time": 10
+   }
+  },
+  "ExtractFingerprint": {},
+  "ExtractIlluminaBarcodes": {
+   "extracted": 14,
+   "replayed": 14,
+   "matched": 14,
+   "excluded": 0,
+   "unextracted": 0,
+   "inapplicable": 0,
+   "diverged": [],
+   "unreproduced": [],
+   "normalised": {
+    "bgzf-content": 1,
+    "error-log-time": 1,
+    "start-time": 13
+   }
+  },
+  "ExtractSequences": {},
+  "FastqToSam": {
+   "extracted": 47,
+   "replayed": 47,
+   "matched": 47,
+   "excluded": 0,
+   "unextracted": 0,
+   "inapplicable": 0,
+   "diverged": [],
+   "unreproduced": [],
+   "normalised": {
+    "error-log-time": 24
+   }
+  },
+  "FifoBuffer": {
+   "extracted": 0,
+   "replayed": 0,
+   "matched": 0,
+   "excluded": 0,
+   "unextracted": 0,
+   "inapplicable": 1,
+   "diverged": [],
+   "unreproduced": [],
+   "normalised": {}
+  },
+  "FilterSamReads": {
+   "extracted": 48,
+   "replayed": 48,
+   "matched": 48,
+   "excluded": 0,
+   "unextracted": 0,
+   "inapplicable": 0,
+   "diverged": [],
+   "unreproduced": [],
+   "normalised": {
+    "bgzf-content": 2,
+    "error-log-time": 34
+   }
+  },
+  "FilterVcf": {
+   "extracted": 16,
+   "replayed": 16,
+   "matched": 16,
+   "excluded": 0,
+   "unextracted": 0,
+   "inapplicable": 0,
+   "diverged": [],
+   "unreproduced": [],
+   "normalised": {
+    "bgzf-content": 10,
+    "error-log-time": 1,
+    "tribble-time": 4
+   }
+  },
+  "FindMendelianViolations": {
+   "extracted": 1,
+   "replayed": 1,
+   "matched": 1,
+   "excluded": 0,
+   "unextracted": 0,
+   "inapplicable": 0,
+   "diverged": [],
+   "unreproduced": [],
+   "normalised": {
+    "start-time": 1
+   }
+  },
+  "FixMateInformation": {
+   "extracted": 5,
+   "replayed": 5,
+   "matched": 5,
+   "excluded": 0,
+   "unextracted": 0,
+   "inapplicable": 0,
+   "diverged": [],
+   "unreproduced": [],
+   "normalised": {
+    "bgzf-content": 1,
+    "error-log-time": 2
+   }
+  },
+  "FixVcfHeader": {
+   "extracted": 8,
+   "replayed": 8,
+   "matched": 8,
+   "excluded": 0,
+   "unextracted": 0,
+   "inapplicable": 0,
+   "diverged": [],
+   "unreproduced": [],
+   "normalised": {
+    "error-log-time": 2,
+    "tribble-time": 6
+   }
+  },
+  "GatherBamFiles": {
+   "extracted": 5,
+   "replayed": 5,
+   "matched": 5,
+   "excluded": 0,
+   "unextracted": 0,
+   "inapplicable": 0,
+   "diverged": [],
+   "unreproduced": [],
+   "normalised": {
+    "bgzf-content": 2,
+    "error-log-time": 1
+   }
+  },
+  "GatherVcfs": {
+   "extracted": 10,
+   "replayed": 10,
+   "matched": 10,
+   "excluded": 0,
+   "unextracted": 0,
+   "inapplicable": 0,
+   "diverged": [],
+   "unreproduced": [],
+   "normalised": {
+    "bgzf-content": 2,
+    "error-log-time": 6,
+    "tribble-time": 2
+   }
+  },
+  "GenotypeConcordance": {
+   "extracted": 30,
+   "replayed": 30,
+   "matched": 30,
+   "excluded": 0,
+   "unextracted": 0,
+   "inapplicable": 0,
+   "diverged": [],
+   "unreproduced": [],
+   "normalised": {
+    "bgzf-content": 13,
+    "start-time": 30
+   }
+  },
+  "GtcToVcf": {},
+  "IdentifyContaminant": {},
+  "IlluminaBasecallsToFastq": {
+   "extracted": 34,
+   "replayed": 34,
+   "matched": 34,
+   "excluded": 0,
+   "unextracted": 0,
+   "inapplicable": 0,
+   "diverged": [],
+   "unreproduced": [],
+   "normalised": {
+    "start-time": 14
+   }
+  },
+  "IlluminaBasecallsToSam": {
+   "extracted": 125,
+   "replayed": 125,
+   "matched": 125,
+   "excluded": 0,
+   "unextracted": 0,
+   "inapplicable": 0,
+   "diverged": [],
+   "unreproduced": [],
+   "normalised": {
+    "error-log-time": 12,
+    "start-time": 34
+   }
+  },
+  "IntervalListToBed": {
+   "extracted": 3,
+   "replayed": 3,
+   "matched": 3,
+   "excluded": 0,
+   "unextracted": 0,
+   "inapplicable": 0,
+   "diverged": [],
+   "unreproduced": [],
+   "normalised": {}
+  },
+  "IntervalListTools": {
+   "extracted": 128,
+   "replayed": 128,
+   "matched": 128,
+   "excluded": 0,
+   "unextracted": 0,
+   "inapplicable": 3,
+   "diverged": [],
+   "unreproduced": [],
+   "normalised": {}
+  },
+  "LiftOverHaplotypeMap": {
+   "extracted": 1,
+   "replayed": 1,
+   "matched": 1,
+   "excluded": 0,
+   "unextracted": 0,
+   "inapplicable": 0,
+   "diverged": [],
+   "unreproduced": [],
+   "normalised": {}
+  },
+  "LiftOverIntervalList": {},
+  "LiftoverVcf": {
+   "extracted": 18,
+   "replayed": 18,
+   "matched": 18,
+   "excluded": 0,
+   "unextracted": 0,
+   "inapplicable": 0,
+   "diverged": [],
+   "unreproduced": [],
+   "normalised": {
+    "error-log-time": 3,
+    "tribble-time": 14
+   }
+  },
+  "MakeSitesOnlyVcf": {},
+  "MakeVcfSampleNameMap": {
+   "extracted": 2,
+   "replayed": 2,
+   "matched": 2,
+   "excluded": 0,
+   "unextracted": 0,
+   "inapplicable": 0,
+   "diverged": [],
+   "unreproduced": [],
+   "normalised": {
+    "error-log-time": 1
+   }
+  },
+  "MarkDuplicates": {
+   "extracted": 754,
+   "replayed": 754,
+   "matched": 754,
+   "excluded": 0,
+   "unextracted": 0,
+   "inapplicable": 18,
+   "diverged": [],
+   "unreproduced": [],
+   "normalised": {
+    "error-log-time": 1,
+    "start-time": 753
+   }
+  },
+  "MarkDuplicatesWithMateCigar": {
+   "extracted": 88,
+   "replayed": 88,
+   "matched": 88,
+   "excluded": 0,
+   "unextracted": 0,
+   "inapplicable": 1,
+   "diverged": [],
+   "unreproduced": [],
+   "normalised": {
+    "error-log-time": 3,
+    "start-time": 85
+   }
+  },
+  "MarkIlluminaAdapters": {
+   "extracted": 3,
+   "replayed": 3,
+   "matched": 3,
+   "excluded": 0,
+   "unextracted": 0,
+   "inapplicable": 0,
+   "diverged": [],
+   "unreproduced": [],
+   "normalised": {
+    "error-log-time": 1,
+    "start-time": 2
+   }
+  },
+  "MeanQualityByCycle": {
+   "extracted": 3,
+   "replayed": 3,
+   "matched": 3,
+   "excluded": 0,
+   "unextracted": 0,
+   "inapplicable": 0,
+   "diverged": [],
+   "unreproduced": [],
+   "normalised": {
+    "error-log-time": 1,
+    "pdf-pages": 1,
+    "start-time": 2
+   }
+  },
+  "MergeBamAlignment": {
+   "extracted": 88,
+   "replayed": 88,
+   "matched": 88,
+   "excluded": 0,
+   "unextracted": 0,
+   "inapplicable": 0,
+   "diverged": [],
+   "unreproduced": [],
+   "normalised": {
+    "bgzf-content": 1,
+    "error-log-time": 7
+   }
+  },
+  "MergePedIntoVcf": {
+   "extracted": 1,
+   "replayed": 1,
+   "matched": 1,
+   "excluded": 0,
+   "unextracted": 0,
+   "inapplicable": 0,
+   "diverged": [],
+   "unreproduced": [],
+   "normalised": {
+    "tribble-time": 1
+   }
+  },
+  "MergeSamFiles": {
+   "extracted": 11,
+   "replayed": 11,
+   "matched": 11,
+   "excluded": 0,
+   "unextracted": 0,
+   "inapplicable": 0,
+   "diverged": [],
+   "unreproduced": [],
+   "normalised": {
+    "bam-index-content": 8,
+    "bgzf-content": 8,
+    "error-log-time": 1
+   }
+  },
+  "MergeVcfs": {
+   "extracted": 7,
+   "replayed": 7,
+   "matched": 7,
+   "excluded": 0,
+   "unextracted": 0,
+   "inapplicable": 0,
+   "diverged": [],
+   "unreproduced": [],
+   "normalised": {
+    "error-log-time": 3,
+    "tribble-time": 1
+   }
+  },
+  "NonNFastaSize": {
+   "extracted": 2,
+   "replayed": 2,
+   "matched": 2,
+   "excluded": 0,
+   "unextracted": 0,
+   "inapplicable": 0,
+   "diverged": [],
+   "unreproduced": [],
+   "normalised": {}
+  },
+  "NormalizeFasta": {},
+  "PositionBasedDownsampleSam": {
+   "extracted": 24,
+   "replayed": 24,
+   "matched": 24,
+   "excluded": 0,
+   "unextracted": 0,
+   "inapplicable": 0,
+   "diverged": [],
+   "unreproduced": [],
+   "normalised": {
+    "bam-index-content": 8,
+    "bgzf-content": 11,
+    "error-log-time": 11
+   }
+  },
+  "QualityScoreDistribution": {
+   "extracted": 3,
+   "replayed": 3,
+   "matched": 3,
+   "excluded": 0,
+   "unextracted": 0,
+   "inapplicable": 0,
+   "diverged": [],
+   "unreproduced": [],
+   "normalised": {
+    "error-log-time": 1,
+    "pdf-pages": 1,
+    "start-time": 2
+   }
+  },
+  "RenameSampleInVcf": {},
+  "ReorderSam": {
+   "extracted": 25,
+   "replayed": 25,
+   "matched": 25,
+   "excluded": 0,
+   "unextracted": 0,
+   "inapplicable": 0,
+   "diverged": [],
+   "unreproduced": [],
+   "normalised": {
+    "bgzf-content": 14,
+    "error-log-time": 10
+   }
+  },
+  "ReplaceSamHeader": {
+   "extracted": 3,
+   "replayed": 3,
+   "matched": 3,
+   "excluded": 0,
+   "unextracted": 0,
+   "inapplicable": 0,
+   "diverged": [],
+   "unreproduced": [],
+   "normalised": {
+    "error-log-time": 1
+   }
+  },
+  "RevertOriginalBaseQualitiesAndAddMateCigar": {
+   "extracted": 3,
+   "replayed": 3,
+   "matched": 3,
+   "excluded": 0,
+   "unextracted": 0,
+   "inapplicable": 0,
+   "diverged": [],
+   "unreproduced": [],
+   "normalised": {
+    "error-log-time": 1
+   }
+  },
+  "RevertSam": {
+   "extracted": 19,
+   "replayed": 19,
+   "matched": 19,
+   "excluded": 0,
+   "unextracted": 0,
+   "inapplicable": 1,
+   "diverged": [],
+   "unreproduced": [],
+   "normalised": {
+    "bgzf-content": 1,
+    "error-log-time": 5
+   }
+  },
+  "SamFormatConverter": {
+   "extracted": 1,
+   "replayed": 1,
+   "matched": 1,
+   "excluded": 0,
+   "unextracted": 0,
+   "inapplicable": 0,
+   "diverged": [],
+   "unreproduced": [],
+   "normalised": {
+    "bgzf-content": 1
+   }
+  },
+  "SamToFastq": {
+   "extracted": 24,
+   "replayed": 24,
+   "matched": 24,
+   "excluded": 0,
+   "unextracted": 0,
+   "inapplicable": 0,
+   "diverged": [],
+   "unreproduced": [],
+   "normalised": {
+    "bgzf-content": 4,
+    "error-log-time": 4
+   }
+  },
+  "SamToFastqWithTags": {
+   "extracted": 13,
+   "replayed": 13,
+   "matched": 13,
+   "excluded": 0,
+   "unextracted": 0,
+   "inapplicable": 0,
+   "diverged": [],
+   "unreproduced": [],
+   "normalised": {
+    "error-log-time": 4
+   }
+  },
+  "ScatterIntervalsByNs": {},
+  "SetNmAndUqTags": {},
+  "SetNmMdAndUqTags": {
+   "extracted": 7,
+   "replayed": 7,
+   "matched": 7,
+   "excluded": 0,
+   "unextracted": 0,
+   "inapplicable": 0,
+   "diverged": [],
+   "unreproduced": [],
+   "normalised": {
+    "bgzf-content": 6
+   }
+  },
+  "SimpleMarkDuplicatesWithMateCigar": {
+   "extracted": 82,
+   "replayed": 82,
+   "matched": 82,
+   "excluded": 0,
+   "unextracted": 0,
+   "inapplicable": 1,
+   "diverged": [],
+   "unreproduced": [],
+   "normalised": {
+    "error-log-time": 2,
+    "start-time": 80
+   }
+  },
+  "SortGff": {
+   "extracted": 17,
+   "replayed": 17,
+   "matched": 17,
+   "excluded": 0,
+   "unextracted": 0,
+   "inapplicable": 0,
+   "diverged": [],
+   "unreproduced": [],
+   "normalised": {}
+  },
+  "SortSam": {
+   "extracted": 18,
+   "replayed": 18,
+   "matched": 18,
+   "excluded": 0,
+   "unextracted": 0,
+   "inapplicable": 0,
+   "diverged": [],
+   "unreproduced": [],
+   "normalised": {
+    "bgzf-content": 14,
+    "error-log-time": 2
+   }
+  },
+  "SortVcf": {
+   "extracted": 11,
+   "replayed": 11,
+   "matched": 11,
+   "excluded": 0,
+   "unextracted": 0,
+   "inapplicable": 0,
+   "diverged": [],
+   "unreproduced": [],
+   "normalised": {
+    "error-log-time": 3
+   }
+  },
+  "SplitSamByLibrary": {
+   "extracted": 6,
+   "replayed": 6,
+   "matched": 6,
+   "excluded": 0,
+   "unextracted": 0,
+   "inapplicable": 0,
+   "diverged": [],
+   "unreproduced": [],
+   "normalised": {
+    "error-log-time": 2
+   }
+  },
+  "SplitSamByNumberOfReads": {
+   "extracted": 8,
+   "replayed": 8,
+   "matched": 8,
+   "excluded": 0,
+   "unextracted": 0,
+   "inapplicable": 0,
+   "diverged": [],
+   "unreproduced": [],
+   "normalised": {
+    "error-log-time": 1
+   }
+  },
+  "SplitVcfs": {
+   "extracted": 1,
+   "replayed": 1,
+   "matched": 1,
+   "excluded": 0,
+   "unextracted": 0,
+   "inapplicable": 0,
+   "diverged": [],
+   "unreproduced": [],
+   "normalised": {
+    "tribble-time": 1
+   }
+  },
+  "UmiAwareMarkDuplicatesWithMateCigar": {
+   "extracted": 105,
+   "replayed": 105,
+   "matched": 105,
+   "excluded": 0,
+   "unextracted": 0,
+   "inapplicable": 1,
+   "diverged": [],
+   "unreproduced": [],
+   "normalised": {
+    "error-log-time": 4,
+    "start-time": 101
+   }
+  },
+  "UpdateVcfSequenceDictionary": {
+   "extracted": 3,
+   "replayed": 3,
+   "matched": 3,
+   "excluded": 0,
+   "unextracted": 0,
+   "inapplicable": 0,
+   "diverged": [],
+   "unreproduced": [],
+   "normalised": {
+    "bgzf-content": 1
+   }
+  },
+  "ValidateSamFile": {
+   "extracted": 95,
+   "replayed": 95,
+   "matched": 95,
+   "excluded": 0,
+   "unextracted": 0,
+   "inapplicable": 0,
+   "diverged": [],
+   "unreproduced": [],
+   "normalised": {
+    "error-log-time": 1
+   }
+  },
+  "VcfFormatConverter": {
+   "extracted": 8,
+   "replayed": 8,
+   "matched": 8,
+   "excluded": 0,
+   "unextracted": 0,
+   "inapplicable": 0,
+   "diverged": [],
+   "unreproduced": [],
+   "normalised": {
+    "bgzf-content": 1,
+    "tribble-time": 7
+   }
+  },
+  "VcfToAdpc": {
+   "extracted": 6,
+   "replayed": 6,
+   "matched": 6,
+   "excluded": 0,
+   "unextracted": 0,
+   "inapplicable": 0,
+   "diverged": [],
+   "unreproduced": [],
+   "normalised": {}
+  },
+  "VcfToIntervalList": {
+   "extracted": 2,
+   "replayed": 2,
+   "matched": 2,
+   "excluded": 0,
+   "unextracted": 0,
+   "inapplicable": 0,
+   "diverged": [],
+   "unreproduced": [],
+   "normalised": {}
+  },
+  "ViewSam": {}
+ },
+ "unattributed": [
+  "AbstractAlignmentMergerTest#testUnmapBacterialContamination",
+  "GCloudTestUtilsUnitTest#testDownload",
+  "GCloudTestUtilsUnitTest#testUpload",
+  "IlluminaDataProviderTest#testIlluminaDataProviderBclMethod",
+  "MMapBackedIteratorFactoryTest#testValidConfigurations",
+  "PicardBucketUtilsTest#testGetTempFilePath",
+  "PicardBucketUtilsTest#testIsEligibleForPrefetching",
+  "PicardHtsPathUnitTest#testReplaceExtension",
+  "PicardHtsPathUnitTest#testReplaceExtensionFailure",
+  "PosParserTest#multiTileDataTest"
+ ]
+}
